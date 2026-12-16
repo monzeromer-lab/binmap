@@ -112,6 +112,8 @@ fn capabilities_for(kind: &TargetKind, wasm: bool) -> Capabilities {
         // DWARF maps its addresses to source, which is the same lookup crash
         // analysis and the profiler both go through.
         found.push(Capability::SourceMapping);
+        // Judged by what it does to the size, so there has to be one.
+        found.push(Capability::SourceChange);
     }
 
     // Only a binary can produce a core dump: a library does not run, and

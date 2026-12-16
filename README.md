@@ -110,8 +110,10 @@ The plan asks for these and they are not here.
   speed where `binmap.toml` has a benchmark. With `--make`, and
   `allow_source_patches = true` at the top of `binmap.toml`, one that passed
   with its tests run is made in the project. Nothing writes such a change,
-  nothing opens a pull request with it, it is for Rust only, and none of it is
-  in the application.
+  nothing opens a pull request with it, and it is for Rust only. The
+  application tries one too (Try a change, under the list) and shows all of it
+  before anything in it is run. It does not make it: it gives you the command
+  that does.
 - **Agents over ACP.** The message shapes are there; nothing starts an agent.
   An agent can reach Binmap the other way, over MCP.
 - **Keys anywhere but a Linux keyring.** A model's key is kept in the desktop's
@@ -124,7 +126,7 @@ The plan asks for these and they are not here.
   17.1 does not record a few instructions, so a value that passed through one,
   such as `popcnt` or `bsf`, can be lost on the way back.
 - **In a profile:** no hardware counters, so no cache or branch misses.
-- **Pictures of every state.** `scripts/pictures.sh` draws eleven pages with
+- **Pictures of every state.** `scripts/pictures.sh` draws thirteen pages with
   made-up results, at one window size, and compares each with the picture kept
   of it. Hovering, scrolling, other sizes and error states are not compared.
 

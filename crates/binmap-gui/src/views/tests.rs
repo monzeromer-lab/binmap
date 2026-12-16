@@ -9,6 +9,7 @@ use binmap_core::attribution::Owner;
 use binmap_core::config::TrustTier;
 use binmap_core::crash::{FrameConfidence, StackEntry};
 use binmap_core::facade::Engine;
+use binmap_core::gate::GateResult;
 use binmap_core::worklist::Question;
 use gpui_kit::size;
 use std::rc::Rc;
@@ -21,6 +22,7 @@ const EVERYTHING: &[Capability] = &[
     Capability::CrashAnalysis,
     Capability::ReplayDebugging,
     Capability::LoadTime,
+    Capability::SourceChange,
 ];
 
 fn control() -> Control {
@@ -81,10 +83,18 @@ fn changes_nothing(state: &AppState, action: &Action) -> bool {
 
 fn places(control: &Control) -> Vec<Place> {
     let cases = control.state.list.cases.iter().map(|case| Place::Case(case.id.clone()));
-    [Place::Summary, Place::Map, Place::Settings, Place::Speed, Place::Machine, Place::Log]
-        .into_iter()
-        .chain(cases)
-        .collect()
+    [
+        Place::Summary,
+        Place::Map,
+        Place::Settings,
+        Place::Speed,
+        Place::Machine,
+        Place::Log,
+        Place::Change,
+    ]
+    .into_iter()
+    .chain(cases)
+    .collect()
 }
 
 fn missing(state: &AppState) -> Vec<Action> {
@@ -252,4 +262,86 @@ fn a_file_somebody_sent_is_read_and_offers_nothing_that_needs_the_project() {
     control.act(Action::MeasureAgain);
     assert!(engine.started.lock().unwrap().is_empty());
     assert!(control.state.notice.as_ref().unwrap().bad);
+}
+
+#[test]
+fn a_change_is_read_before_it_is_tried_and_copied_only_where_it_passed() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().canonicalize().unwrap().join("smaller.diff");
+    let text = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-old\n+new\n";
+    std::fs::write(&path, text).unwrap();
+    for (tests, size) in [
+        (GateResult::Passed, Some(460_000)),
+        (GateResult::Skipped { reason: "there are none".into() }, Some(460_000)),
+        (GateResult::Failed, Some(460_000)),
+        (GateResult::Failed, None),
+    ] {
+        let can = [Capability::SizeAttribution, Capability::SourceChange];
+        let engine = Arc::new(
+            ScriptedEngine::new()
+                .with_target("app::app", "bin", &can)
+                .finding_change(size, tests.clone())
+                .finishing(),
+        );
+        let started = || engine.started.lock().unwrap().len();
+        let mut control = Control::new(Arc::clone(&engine) as Arc<dyn Engine>, "app");
+        let try_it = Action::Go(Place::Change);
+        assert!(offered(&control.state).contains(&try_it));
+        control.act(try_it);
+        assert!(!offered(&control.state).contains(&Action::TryChange), "there is none yet");
+        assert_eq!(missing(&control.state), []);
+
+        control.act(Action::ReadChange(path.clone()));
+        assert_eq!(started(), 0, "reading it runs nothing");
+        assert!(offered(&control.state).contains(&Action::TryChange));
+        assert_eq!(missing(&control.state), []);
+
+        // Somebody edits it between the reading and the trying.
+        std::fs::write(&path, text.replace("new", "other")).unwrap();
+        control.act(Action::TryChange);
+        assert_eq!(started(), 0, "what would run is not what was read");
+        assert!(control.state.change.as_ref().unwrap().text.contains("other"));
+        std::fs::write(&path, text).unwrap();
+        control.act(Action::TryChange);
+
+        control.act(Action::TryChange);
+        assert_eq!(started(), 1);
+        assert_eq!(control.state.place, Place::Change);
+        assert_eq!(control.state.notice, None, "the page says it");
+        let copies = offered(&control.state).contains(&Action::CopyChange);
+        assert_eq!(copies, tests != GateResult::Failed, "{tests:?}");
+        assert_eq!(control.act(Action::CopyChange).is_some(), copies);
+        assert_eq!(missing(&control.state), []);
+
+        // Somebody who went elsewhere is told that it ended.
+        control.act(Action::Go(Place::Summary));
+        control.act(Action::TryChange);
+        let told = control.state.notice.as_ref().unwrap().text.clone();
+        assert_eq!(told.contains("passed your checks"), copies, "{told}");
+
+        // Another reading of it is another change until it is tried.
+        control.act(Action::ReadChange(path.clone()));
+        assert_eq!(control.state.tried(), None);
+    }
+}
+
+#[test]
+fn a_file_that_is_no_change_is_refused_and_a_page_is_not_offered_one() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("notes.txt");
+    std::fs::write(&path, "buy milk\n").unwrap();
+    let can = [Capability::SizeAttribution, Capability::SourceChange];
+    let engine = ScriptedEngine::new().with_target("app::app", "bin", &can).with_target(
+        "web::shop",
+        "bundle",
+        &[Capability::SizeAttribution],
+    );
+    let mut control = Control::new(Arc::new(engine), "app");
+    control.act(Action::ReadChange(path));
+    assert!(control.state.notice.as_ref().unwrap().text.contains("not a change"));
+    assert_eq!(control.state.change, None);
+    control.act(Action::Go(Place::Change));
+    control.act(Action::SelectTarget("web::shop".into()));
+    assert_eq!(control.state.place, Place::Summary);
+    assert!(!offered(&control.state).contains(&Action::Go(Place::Change)));
 }

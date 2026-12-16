@@ -47,7 +47,10 @@ pub fn list(ui: &Ui, s: &AppState) -> Div {
         .border_t_1()
         .border_color(c.line)
         .child(quiet_button(ui, "machine", "This computer", Action::Go(Place::Machine)))
-        .child(quiet_button(ui, "log", "What was run", Action::Go(Place::Log)));
+        .child(quiet_button(ui, "log", "What was run", Action::Go(Place::Log)))
+        .when(s.can_try_a_change(), |foot| {
+            foot.child(quiet_button(ui, "change", "Try a change", Action::Go(Place::Change)))
+        });
     panel(ui).flex_none().w(px(372.)).child(rows).child(foot)
 }
 

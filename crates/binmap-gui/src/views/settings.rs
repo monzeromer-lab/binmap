@@ -8,7 +8,7 @@ use crate::theme::MONO;
 use crate::widgets::{self, button, heading, mono, primary, quiet_button, row, swatch};
 use binmap_core::config::TrustTier;
 use binmap_core::facade::{Measurement, Product, SweepSummary};
-use binmap_core::gate::{Gate, GateResult};
+use binmap_core::gate::{Gate, GateOutcome, GateResult};
 use binmap_core::worklist::{bytes, cost_of, duration, signed_bytes};
 use gpui_kit::prelude::*;
 use gpui_kit::{Div, FontWeight, SharedString, Stateful, div, px, relative, solid_background};
@@ -420,9 +420,13 @@ fn table(ui: &Ui, sweep: &SweepSummary, shown: Option<&str>, all: bool) -> Div {
 
 /// What the selected build was put through.
 pub fn checks(ui: &Ui, s: &AppState) -> Div {
-    let c = ui.c;
     let Some((_, m)) = shown(s) else { return div() };
-    let outcomes = &m.gates.outcomes;
+    outcomes(ui, &m.gates.outcomes)
+}
+
+/// Each check, and what came of it.
+pub fn outcomes(ui: &Ui, outcomes: &[GateOutcome]) -> Div {
+    let c = ui.c;
     div().flex().flex_col().child(heading(ui, "Your checks").mb(px(8.))).children(
         outcomes.iter().map(|outcome| {
             let (mark, word, colour) = match &outcome.result {
@@ -439,7 +443,7 @@ pub fn checks(ui: &Ui, s: &AppState) -> Div {
                 .flex()
                 .gap(px(12.))
                 .child(div().flex_none().text_color(colour).child(mark))
-                .child(div().flex_none().text_color(c.ink).child(check(outcome.gate)))
+                .child(div().flex_none().text_color(c.ink).child(check(outcome)))
                 .child(
                     div().flex().flex_1().justify_end().min_w_0().text_color(colour).child(word),
                 );
@@ -546,38 +550,57 @@ pub fn actions(ui: &Ui, s: &AppState) -> Div {
 }
 
 fn diff(ui: &Ui, text: &str) -> Stateful<Div> {
-    let c = ui.c;
-    div()
-        .id("diff")
-        .w_full()
+    // The two lines naming the file are for `patch`. The heading above has
+    // already named it.
+    let lines = text.lines().filter(|l| !l.starts_with("+++") && !l.starts_with("---"));
+    sheet(ui)
         .max_h(px(220.))
         .overflow_y_scroll()
-        .py(px(8.))
-        .rounded(px(10.))
-        .bg(c.well)
-        .border_1()
-        .border_color(c.line)
-        // The two lines naming the file are for `patch`. The heading above
-        // has already named it.
-        .children(text.lines().filter(|l| !l.starts_with("+++") && !l.starts_with("---")).map(
-            |line| {
-                let (wash, ink) = match line.as_bytes().first() {
-                    Some(b'+') => (Some(c.act.opacity(0.14)), c.ink),
-                    Some(b'-') => (Some(c.bad_wash), c.ink),
-                    _ => (None, c.quiet),
-                };
-                mono(SharedString::from(line.to_string()))
-                    .px(px(14.))
-                    .h(px(20.))
-                    .whitespace_nowrap()
-                    .text_color(ink)
-                    .when_some(wash, |line, wash| line.bg(wash))
-            },
-        ))
+        .children(lines.map(|line| changed(ui, line.to_string()).h(px(20.)).whitespace_nowrap()))
 }
 
-fn check(gate: Gate) -> &'static str {
-    match gate {
+/// All of a change, with nothing left out, cut off or hidden in it.
+pub fn whole_diff(ui: &Ui, text: &str) -> Stateful<Div> {
+    sheet(ui).children(text.lines().map(|line| changed(ui, shown_whole(line)).min_h(px(20.))))
+}
+
+fn sheet(ui: &Ui) -> Stateful<Div> {
+    let c = ui.c;
+    let sheet = div().id("diff").w_full().py(px(8.)).rounded(px(10.));
+    sheet.bg(c.well).border_1().border_color(c.line)
+}
+
+fn changed(ui: &Ui, line: String) -> Div {
+    let c = ui.c;
+    let (wash, ink) = match line.as_bytes().first() {
+        Some(b'+') => (Some(c.act.opacity(0.14)), c.ink),
+        Some(b'-') => (Some(c.bad_wash), c.ink),
+        _ => (None, c.quiet),
+    };
+    mono(SharedString::from(line))
+        .px(px(14.))
+        .text_color(ink)
+        .when_some(wash, |line, wash| line.bg(wash))
+}
+
+/// Characters that are not drawn, or that turn the ones after them round, can
+/// make code look like other code. They are spelt out.
+fn shown_whole(line: &str) -> String {
+    let hides = |letter: char| {
+        (letter.is_control() && letter != '\t')
+            || matches!(letter, '\u{ad}' | '\u{61c}' | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+    };
+    let spelt = line.chars().map(|letter| match hides(letter) {
+        true => letter.escape_unicode().to_string(),
+        false => letter.to_string(),
+    });
+    spelt.collect()
+}
+
+fn check(outcome: &GateOutcome) -> &'static str {
+    match outcome.gate {
+        Gate::SizeNotWorse if outcome.result == GateResult::Failed => "Not larger",
         Gate::Builds => "Builds",
         Gate::TestsPass => "Tests pass",
         Gate::NoNewWarnings => "No new warnings",
@@ -662,6 +685,12 @@ mod tests {
             "Smallest code, full LTO, abort on panic"
         );
         assert_eq!(set(&[("target-cpu", "x86-64-v3")]), "Target-cpu x86-64-v3");
+    }
+
+    #[test]
+    fn nothing_hides_in_a_change_that_is_about_to_be_run() {
+        assert_eq!(shown_whole("+\tlet a = \"é\";"), "+\tlet a = \"é\";");
+        assert_eq!(shown_whole("+// \u{202e}safe\u{200b}"), "+// \\u{202e}safe\\u{200b}");
     }
 
     #[test]

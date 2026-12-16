@@ -10,7 +10,7 @@ use binmap_core::crash::{CrashReport, Grounding};
 use binmap_core::event::{Cancellation, EngineEvent, EventSink, RunId};
 use binmap_core::evidence::Evidence;
 use binmap_core::facade::{
-    Engine, Measurement, Probe, ProbeStatus, Product, Proposal, Request, SweepSummary,
+    Engine, Measurement, Probe, ProbeStatus, Product, Proposal, Request, SweepSummary, TriedPatch,
 };
 use binmap_core::finding::Finding;
 use binmap_core::gate::{Gate, GateOutcome, GateResult, VerificationReport};
@@ -35,6 +35,9 @@ struct Held {
     next_load: Option<LoadReport>,
     load: Option<LoadReport>,
     next_replay: Option<ReplayReport>,
+    /// What the next change will do.
+    next_patch: Option<TriedPatch>,
+    patch: Option<TriedPatch>,
     replay: Option<ReplayReport>,
     watched: Option<ReplayReport>,
     tier: TrustTier,
@@ -131,6 +134,12 @@ impl ScriptedEngine {
         self
     }
 
+    /// What the next change to be tried will have done, whichever it is.
+    pub fn finding_change(self, size: Option<u64>, tests: GateResult) -> Self {
+        self.held().next_patch = Some(tried(size, tests));
+        self
+    }
+
     /// A sweep with `passing` builds that passed, each smaller than the one
     /// before it, and then `rejected` smaller ones that did not.
     pub fn with_sweep(self, target: &str, passing: usize, rejected: usize) -> Self {
@@ -212,6 +221,29 @@ impl ScriptedEngine {
     pub fn finishing(self) -> Self {
         self.script(vec![started(None), finished("Done.")]);
         self
+    }
+}
+
+/// A change that left the program this size, with its tests ending so.
+pub fn tried(size: Option<u64>, tests: GateResult) -> TriedPatch {
+    let passed = |gate| GateOutcome::new(gate, GateResult::Passed, "");
+    TriedPatch {
+        patch: "/app/smaller.diff".into(),
+        files: vec!["src/lib.rs".into()],
+        before: 480_000,
+        after: size,
+        report: VerificationReport {
+            candidate: "a change".into(),
+            outcomes: vec![
+                passed(Gate::Builds),
+                GateOutcome::new(Gate::TestsPass, tests, "41 pass where 42 did"),
+                passed(Gate::NoNewWarnings),
+                passed(Gate::SizeNotWorse),
+            ],
+        },
+        by_hand: "cd '/app' && GIT_CEILING_DIRECTORIES='/' git apply -p1 '/app/smaller.diff'"
+            .into(),
+        undo: None,
     }
 }
 
@@ -393,6 +425,13 @@ impl Engine for ScriptedEngine {
                 let mut held = self.held();
                 held.replay = held.next_replay.take();
             }
+            Request::TryPatch { patch, .. } => {
+                let mut held = self.held();
+                held.patch = held.next_patch.clone();
+                if let Some(tried) = &mut held.patch {
+                    tried.patch = patch.clone();
+                }
+            }
             Request::Watch { variable, .. } => {
                 self.held().watched = Some(changes(variable));
             }
@@ -439,6 +478,10 @@ impl Engine for ScriptedEngine {
 
     fn crash(&self, _: &str) -> Option<CrashReport> {
         self.held().crash.clone()
+    }
+
+    fn tried_patch(&self, _: &str) -> Option<TriedPatch> {
+        self.held().patch.clone()
     }
 
     fn load(&self, _: &str) -> Option<LoadReport> {

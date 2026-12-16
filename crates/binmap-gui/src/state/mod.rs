@@ -11,7 +11,7 @@ use binmap_core::capability::{Capabilities, Capability};
 use binmap_core::config::TrustTier;
 use binmap_core::event::EngineEvent;
 use binmap_core::evidence::Evidence;
-use binmap_core::facade::{Probe, Product, Proposal, SweepSummary};
+use binmap_core::facade::{Probe, Product, Proposal, SweepSummary, TriedPatch};
 use binmap_core::map::Lens;
 use binmap_core::profile::{FlameFrame, Listing, ProfileReport};
 use binmap_core::reasoner::{ProviderKeys, Reasoner, ReasonerChoice, Secret};
@@ -38,6 +38,15 @@ pub enum Place {
     Machine,
     /// Every command behind what is shown, and what each one said.
     Log,
+    /// A change to the source, and what it did to a copy.
+    Change,
+}
+
+/// A change to the source, as it was when it was read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    pub path: PathBuf,
+    pub text: String,
 }
 
 /// What floats over the page. One at a time.
@@ -85,6 +94,14 @@ pub enum Action {
     CheckCrash(PathBuf),
     /// Look for a core dump with the file dialog.
     ChooseCore,
+    /// Look for a change to the source with the file dialog.
+    ChooseChange,
+    /// Show one. Nothing is run.
+    ReadChange(PathBuf),
+    /// Build and test a copy of the project with the one that is shown.
+    TryChange,
+    /// Copy the command that makes it.
+    CopyChange,
     /// Repeat whatever has been checked.
     MeasureAgain,
     /// Go on with a sweep that was stopped.
@@ -161,6 +178,11 @@ impl Action {
             Action::Check(_)
                 | Action::CheckCrash(_)
                 | Action::ChooseCore
+                | Action::ChooseChange
+                | Action::ReadChange(_)
+                | Action::TryChange
+                | Action::CopyChange
+                | Action::Go(Place::Change)
                 | Action::MeasureAgain
                 | Action::CarryOn
                 | Action::Record
@@ -249,6 +271,10 @@ pub struct AppState {
     configuration: Option<String>,
     pub proposal: Option<Proposal>,
 
+    pub change: Option<Change>,
+    /// What `change` did, once it was tried.
+    pub change_did: Option<TriedPatch>,
+
     pub tier: TrustTier,
     pub cores: Vec<PathBuf>,
     pub probes: Vec<Probe>,
@@ -287,6 +313,16 @@ impl AppState {
     /// A page has no areas to draw, and a map that can never fill is a dead end.
     pub fn has_map(&self) -> bool {
         self.can(Capability::SizeAttribution)
+    }
+
+    pub fn can_try_a_change(&self) -> bool {
+        self.shared.is_none() && self.can(Capability::SourceChange)
+    }
+
+    /// What the change in view did. Not what another one did.
+    pub fn tried(&self) -> Option<&TriedPatch> {
+        let shown = &self.change.as_ref()?.path;
+        self.change_did.as_ref().filter(|tried| &tried.patch == shown)
     }
 
     /// Take in everything measured about the selected target.
@@ -328,6 +364,7 @@ impl AppState {
         match &self.place {
             Place::Case(id) if self.list.case(id).is_none() => self.place = Place::Summary,
             Place::Map if !self.has_map() => self.place = Place::Summary,
+            Place::Change if !self.can_try_a_change() => self.place = Place::Summary,
             Place::Speed if self.holdings.profile.is_none() => self.place = Place::Summary,
             Place::Settings if self.holdings.sweep.is_none() => self.place = Place::Summary,
             _ => {}
@@ -433,6 +470,7 @@ impl AppState {
             Place::Speed => self.holdings.profile.is_some(),
             Place::Settings => self.holdings.sweep.is_some(),
             Place::Map => self.has_map(),
+            Place::Change => self.can_try_a_change(),
             Place::Summary | Place::Machine | Place::Log => true,
         };
         if exists && self.place != place {

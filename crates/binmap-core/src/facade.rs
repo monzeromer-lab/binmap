@@ -292,6 +292,10 @@ pub enum Request {
     Replay { target: String },
     /// Record the crash again and list every change to one variable (`F4.3`).
     Watch { target: String, variable: String },
+    /// Build and test a copy of the project without a change to its source
+    /// and with it (`A1.5`). Runs what the change contains. The project itself
+    /// stays as it is.
+    TryPatch { target: String, patch: std::path::PathBuf },
     /// Ask the selected reasoner a question about a target (`A1.1`, `U1.3`).
     ///
     /// The engine decides whether a model is called at all: `§2.4` is that the
@@ -299,6 +303,37 @@ pub enum Request {
     /// orchestration chooses how to answer it. A reasoner of "none" is a
     /// legitimate answer to that choice.
     Reason { target: String, question: String, reasoner: String },
+}
+
+/// What a change to the source did to a copy of the project.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TriedPatch {
+    pub patch: std::path::PathBuf,
+    /// The files it changes, from the top of the project.
+    pub files: Vec<String>,
+    pub before: u64,
+    /// `None` where the changed source does not build.
+    pub after: Option<u64>,
+    pub report: crate::gate::VerificationReport,
+    /// The command that makes the change in the project.
+    pub by_hand: String,
+    /// Where it was made in the project too, the command that takes it out.
+    pub undo: Option<String>,
+}
+
+impl TriedPatch {
+    /// How much smaller it made the program, in percent.
+    pub fn smaller_by(&self) -> Option<f64> {
+        let (before, after) = (self.before as f64, self.after? as f64);
+        (before > 0.0).then(|| (before - after) / before * 100.0)
+    }
+
+    /// Whether the project's tests ran and passed with it. A project without
+    /// any passes everything else and says nothing about what it does.
+    pub fn was_tested(&self) -> bool {
+        let tests = self.report.outcome(crate::gate::Gate::TestsPass);
+        tests.is_some_and(|tests| tests.result == crate::gate::GateResult::Passed)
+    }
 }
 
 /// What the interface may ask of the engine.
@@ -454,6 +489,11 @@ pub trait Engine: Send + Sync {
     /// because a pane that opens after the analysis finished still needs it —
     /// the same reason `findings` and `attribution` are here.
     fn crash(&self, _target: &str) -> Option<crate::crash::CrashReport> {
+        None
+    }
+
+    /// What the last change tried on a target did, in this session.
+    fn tried_patch(&self, _target: &str) -> Option<TriedPatch> {
         None
     }
 

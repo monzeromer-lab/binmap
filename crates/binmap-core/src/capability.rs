@@ -35,6 +35,8 @@ pub enum Capability {
     LoadTime,
     /// Execution can be recorded and replayed.
     ReplayDebugging,
+    /// A change to the source can be tried in a copy of the project.
+    SourceChange,
 }
 
 impl Capability {
@@ -52,6 +54,7 @@ impl Capability {
             Capability::PerformanceAttribution => "attribute samples to source lines",
             Capability::LoadTime => "measure load time",
             Capability::ReplayDebugging => "record and replay execution",
+            Capability::SourceChange => "try a change to the source",
         }
     }
 }
@@ -134,7 +137,9 @@ impl Capability {
     pub fn arrives_in(self) -> &'static str {
         match self {
             Capability::ConfigurationSweep => "0",
-            Capability::SizeAttribution | Capability::Monomorphization => "1",
+            Capability::SizeAttribution
+            | Capability::Monomorphization
+            | Capability::SourceChange => "1",
             Capability::CompressedSize | Capability::LoadTime => "1.5",
             Capability::SourceMapping | Capability::CrashAnalysis | Capability::Disassembly => "2",
             Capability::PerformanceAttribution => "3",

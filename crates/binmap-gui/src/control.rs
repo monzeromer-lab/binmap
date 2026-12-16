@@ -4,7 +4,7 @@
 //! only a window can do come back as an [`Effect`]. So a test can press every
 //! button in the application against a scripted engine.
 
-use crate::state::{Action, AppState, AtKeys, Overlay, Place, Progress};
+use crate::state::{Action, AppState, AtKeys, Change, Overlay, Place, Progress};
 use binmap_core::config::TrustTier;
 use binmap_core::configuration::BuildConfiguration;
 use binmap_core::event::{Cancellation, EngineEvent, EventSink, RunId};
@@ -13,7 +13,7 @@ use binmap_core::reasoner::{ProviderKeys, Reasoner, Secret};
 use binmap_core::traits::opens_on;
 use binmap_core::worklist::{Question, Subject};
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
@@ -24,6 +24,7 @@ pub enum Effect {
     ChooseFolder,
     ChooseSession,
     ChooseCore,
+    ChooseChange,
     OpenProject(PathBuf),
 }
 
@@ -36,6 +37,8 @@ enum Purpose {
     Reason,
     /// Drawn on the page of the crash it was asked on.
     Record,
+    /// A change to the source, which has a page of its own.
+    Try,
 }
 
 struct Active {
@@ -75,6 +78,23 @@ struct Keyring {
     outcome: Option<Result<String, String>>,
     keys: ProviderKeys,
     reasoners: Vec<Reasoner>,
+}
+
+/// Longer than anyone would read before running it.
+const LONGEST_CHANGE: u64 = 100_000;
+
+fn read_change(path: &Path) -> Result<Change, String> {
+    let name = path.display();
+    let cannot = |error: std::io::Error| format!("{name} cannot be read: {error}");
+    let path = path.canonicalize().map_err(cannot)?;
+    if std::fs::metadata(&path).map_err(cannot)?.len() > LONGEST_CHANGE {
+        return Err(format!("{name} is too long to be read before it is run"));
+    }
+    let text = std::fs::read_to_string(&path).map_err(cannot)?;
+    if !text.lines().any(|line| line.starts_with("+++ ") || line.starts_with("diff --git ")) {
+        return Err(format!("{name} is not a change to any file. `git diff` writes one"));
+    }
+    Ok(Change { path, text })
 }
 
 impl Control {
@@ -246,6 +266,17 @@ impl Control {
                 self.state.go(Place::Case("crash".into()));
                 self.follow_frame();
             }
+            (Some(Purpose::Try), Some(_)) => {
+                let target = self.state.selected_target.as_deref();
+                self.state.change_did = target.and_then(|id| self.engine.tried_patch(id));
+                if self.state.place != Place::Change
+                    && let Some(tried) = self.state.tried()
+                {
+                    let how = if tried.report.passed() { "passed your checks" } else { "failed" };
+                    let said = format!("The change was tried, and {how}. Its page says more.");
+                    self.state.say(said);
+                }
+            }
             (_, None) => self.queue.clear(),
             _ => {}
         }
@@ -357,6 +388,7 @@ impl Control {
                     self.state.selected_target = Some(id);
                     self.state.region = None;
                     self.state.question = None;
+                    self.state.change_did = None;
                     // What was said was about the other program.
                     self.state.transcript = Default::default();
                     self.state.cost = Default::default();
@@ -381,6 +413,53 @@ impl Control {
             Action::ChooseCore => {
                 self.state.overlay = None;
                 return Some(Effect::ChooseCore);
+            }
+            Action::ChooseChange => {
+                self.state.overlay = None;
+                return Some(Effect::ChooseChange);
+            }
+            Action::ReadChange(path) => {
+                if self.active.is_some() {
+                    self.state.warn("Wait for what is running before choosing another change.");
+                    return None;
+                }
+                match read_change(&path) {
+                    Ok(change) => {
+                        self.state.change = Some(change);
+                        self.state.change_did = None;
+                        self.state.notice = None;
+                        self.state.go(Place::Change);
+                    }
+                    Err(reason) => self.state.warn(reason),
+                }
+            }
+            Action::TryChange => {
+                self.state.overlay = None;
+                let target = self.state.selected_target.clone()?;
+                let shown = self.state.change.clone()?;
+                // What runs has to be what was read.
+                match read_change(&shown.path) {
+                    Ok(now) if now == shown => {}
+                    Ok(now) => {
+                        self.state.change = Some(now);
+                        self.state.change_did = None;
+                        self.state
+                            .warn("The file is not as it was. Read it again, and try it then.");
+                        return None;
+                    }
+                    Err(reason) => {
+                        self.state.warn(reason);
+                        return None;
+                    }
+                }
+                let request = Request::TryPatch { target, patch: shown.path };
+                self.start(Purpose::Try, "Trying a change to the source", request);
+            }
+            Action::CopyChange => {
+                let command = self.state.tried().filter(|tried| tried.report.passed())?;
+                let command = command.by_hand.clone();
+                self.state.say("It is on the clipboard.");
+                return Some(Effect::Copy(command));
             }
             Action::MeasureAgain => {
                 let held = &self.state.holdings;

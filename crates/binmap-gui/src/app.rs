@@ -202,6 +202,9 @@ impl Binmap {
             Some(Effect::ChooseCore) => {
                 choose(cx, false, "Read this core dump", Action::CheckCrash);
             }
+            Some(Effect::ChooseChange) => {
+                choose(cx, false, "Read this change", Action::ReadChange);
+            }
         }
         cx.notify();
     }

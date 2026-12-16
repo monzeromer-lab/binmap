@@ -9,15 +9,17 @@
 //! Both builds are of one copy in one place, because where a program was built
 //! is written into it and would otherwise be part of the difference.
 
-use super::BinmapEngine;
+use super::{BinmapEngine, Inner};
 use crate::cargo::CargoBuildSystem;
 use crate::lock::ProjectLock;
 use crate::unsafety::Unsafety;
 use binmap_core::config::{BenchmarkCommand, TrustTier};
 use binmap_core::configuration::BuildConfiguration;
 use binmap_core::error::{Error, Result};
+use binmap_core::event::{Cancellation, EngineEvent, EventSink, RunId};
 use binmap_core::evidence::{EvidenceStore, ToolInvocation};
-use binmap_core::gate::{Gate, GateOutcome, GateResult, VerificationReport};
+pub use binmap_core::facade::TriedPatch;
+use binmap_core::gate::{Gate, GateOutcome, GateResult};
 use binmap_core::tool::ToolRunner;
 use binmap_core::traits::{BuildSystem, Target};
 use binmap_measure::benchmark::ARTIFACT;
@@ -27,34 +29,13 @@ use cargo_metadata::MetadataCommand;
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
-/// What a change to the source did.
-#[derive(Debug, Clone)]
-pub struct TriedPatch {
-    /// The files it changes, from the top of the project.
-    pub files: Vec<String>,
-    pub before: u64,
-    /// `None` where the changed source does not build.
-    pub after: Option<u64>,
-    pub report: VerificationReport,
-    /// Where it was made in the project too, the command that takes it out.
-    pub undo: Option<String>,
-}
-
-impl TriedPatch {
-    /// How much smaller it made the program, in percent.
-    pub fn smaller_by(&self) -> Option<f64> {
-        let (before, after) = (self.before as f64, self.after? as f64);
-        (before > 0.0).then(|| (before - after) / before * 100.0)
-    }
-}
-
 impl BinmapEngine {
     /// Build and test a copy of the project without `patch` and then with it.
     ///
     /// It runs what the patch contains, as building and testing any change
     /// does, so it is for a patch the user chose.
     pub fn try_patch(&self, target: &Target, patch: &Path) -> Result<TriedPatch> {
-        self.patched(target, patch, false)
+        self.inner.patched(target, patch, false, &mut |_| Ok(()))
     }
 
     /// The same, and make the change in the project if it passed.
@@ -74,18 +55,71 @@ impl BinmapEngine {
                     .into(),
             ));
         }
-        self.patched(target, patch, true)
+        self.inner.patched(target, patch, true, &mut |_| Ok(()))
+    }
+}
+
+/// What is done to judge a change, in order.
+const STEPS: [&str; 5] = [
+    "Copying the project",
+    "Building the copy as it is",
+    "Testing the copy as it is",
+    "Building it with the change",
+    "Checking it with the change",
+];
+
+impl Inner {
+    /// Try a change, keep what it did, and say how it went.
+    pub(super) fn run_patch(
+        &self,
+        run: RunId,
+        target: &Target,
+        patch: &Path,
+        events: &dyn EventSink,
+        cancellation: &Cancellation,
+    ) {
+        events.emit(EngineEvent::Started {
+            run: run.clone(),
+            description: "Trying a change to the source".into(),
+            total: Some(STEPS.len()),
+        });
+        let tried = self.patched(target, patch, false, &mut |step| {
+            cancellation.check()?;
+            events.emit(EngineEvent::Progress {
+                run: run.clone(),
+                completed: step,
+                message: STEPS[step].into(),
+            });
+            Ok(())
+        });
+        events.emit(match tried {
+            Ok(tried) => {
+                let summary = tried.report.summary();
+                self.patches.lock().expect("patches poisoned").insert(target.id.clone(), tried);
+                EngineEvent::Finished { run, summary }
+            }
+            Err(Error::Cancelled) => EngineEvent::Cancelled { run, completed: 0 },
+            Err(error) => EngineEvent::Failed { run, error: error.to_string() },
+        });
     }
 
-    fn patched(&self, target: &Target, patch: &Path, make: bool) -> Result<TriedPatch> {
+    /// `step` is told before each of [`STEPS`], and can end it there.
+    fn patched(
+        &self,
+        target: &Target,
+        patch: &Path,
+        make: bool,
+        step: &mut dyn FnMut(usize) -> Result<()>,
+    ) -> Result<TriedPatch> {
         let patch = patch.canonicalize().map_err(|source| Error::io(patch, source))?;
-        let config = self.inner.config.read().expect("config poisoned").clone();
+        let config = self.config.read().expect("config poisoned").clone();
         let root = config.root.canonicalize().map_err(|source| Error::io(&config.root, source))?;
         let project = Project::read(&root)?;
-        let store = self.inner.runner.store().clone();
+        let store = self.runner.store().clone();
 
         let products = root.join(&config.target_directory);
         let _lock = ProjectLock::acquire(&products)?;
+        step(0)?;
         let copy = Copy::of(&project, &products)?;
         let there = copy.source.join(root.strip_prefix(&project.top).unwrap_or(Path::new("")));
 
@@ -96,9 +130,10 @@ impl BinmapEngine {
         let builder = CargoBuildSystem::new(runner.clone(), copy.folder.join("build"))
             .with_profile(config.profile.clone());
         let release = BuildConfiguration::default_release();
-        let (mut plan, _) = self.inner.gates_here();
+        let (mut plan, _) = self.gates_here();
         plan.env.extend(builder.build_environment(&release));
 
+        step(1)?;
         let built = builder.build(target, &release)?;
         let said = |id| store.get(&id).map(|evidence| evidence.output).unwrap_or_default();
         let Some(artifact) = built.artifact else {
@@ -113,6 +148,7 @@ impl BinmapEngine {
         let (size, measured_before) = measure_size(&runner, &artifact)?;
         let before = size.total_bytes;
         plan.baseline_warnings = built.warnings;
+        step(2)?;
         let tests_before = match &plan.test {
             Some(test) => {
                 let output = runner.run_with_env(test.clone(), &plan.env)?;
@@ -133,6 +169,7 @@ impl BinmapEngine {
         change.apply(&store, &copy, &tried_on)?;
         let unsafe_after = change.unsafety(&copy);
 
+        step(3)?;
         let mut candidate = Candidate::new(patch.display().to_string())
             .touching_unsafe(unsafe_before.present || unsafe_after.present)
             .citing([measured_before]);
@@ -147,6 +184,7 @@ impl BinmapEngine {
                 candidate_bytes: size.total_bytes,
             });
         }
+        step(4)?;
         let significance = plan.significance;
         let mut report = Harness::new(&runner, plan).verify(&candidate);
         // Last, as a change that fails anything else need not be timed.
@@ -172,12 +210,20 @@ impl BinmapEngine {
                 _ => {}
             }
         }
-        let tested = report.outcome(Gate::TestsPass).map(|outcome| &outcome.result);
-        let undo = match make && report.passed() && tested == Some(&GateResult::Passed) {
-            true => Some(change.make(&store, &copy, &project, &tried_on)?),
-            false => None,
+        let mut tried = TriedPatch {
+            by_hand: change.command(&project, false),
+            files: change.files.clone(),
+            patch,
+            before,
+            after,
+            report,
+            undo: None,
         };
-        Ok(TriedPatch { files: change.files, before, after, report, undo })
+        if make && tried.report.passed() && tried.was_tested() {
+            change.make(&store, &copy, &project, &tried_on)?;
+            tried.undo = Some(change.command(&project, true));
+        }
+        Ok(tried)
     }
 }
 
@@ -418,14 +464,14 @@ impl Change {
         self.files.iter().map(|file| std::fs::read(folder.join(file)).ok()).collect()
     }
 
-    /// Make the change in the project. Returns the command that takes it out.
+    /// Make the change in the project.
     fn make(
         &self,
         store: &EvidenceStore,
         copy: &Copy,
         project: &Project,
         tried_on: &[Option<Vec<u8>>],
-    ) -> Result<String> {
+    ) -> Result<()> {
         if self.contents(&project.top) != tried_on {
             return Err(Error::Other(
                 "the change passed, and was not made: a file it changes has been edited since it \
@@ -441,13 +487,19 @@ impl Change {
                     .into(),
             ));
         }
-        Ok(format!(
-            "cd {} && GIT_CEILING_DIRECTORIES={} git apply -R -p{} {}",
+        Ok(())
+    }
+
+    /// The command that makes the change in the project, or takes it out.
+    fn command(&self, project: &Project, out: bool) -> String {
+        format!(
+            "cd {} && GIT_CEILING_DIRECTORIES={} git apply {}-p{} {}",
             quoted(&project.top),
             quoted(above(&project.top)),
+            if out { "-R " } else { "" },
             self.strip + 1,
             quoted(&self.patch)
-        ))
+        )
     }
 
     fn apply(

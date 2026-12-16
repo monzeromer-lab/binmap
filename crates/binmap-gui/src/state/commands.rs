@@ -49,6 +49,10 @@ impl AppState {
         }
         add("Go to", "What this computer has and lacks".into(), None, Action::Go(Place::Machine));
         add("Go to", "Everything Binmap ran".into(), None, Action::Go(Place::Log));
+        if self.can_try_a_change() {
+            let label = "Try a change to the source".to_string();
+            add("Go to", label, None, Action::Go(Place::Change));
+        }
 
         if self.target().is_some() && self.progress.is_none() {
             for (question, capability) in [
@@ -274,6 +278,16 @@ impl AppState {
             for (index, asked) in asked.into_iter().enumerate() {
                 add(asked.question, Action::Question(index));
             }
+        }
+        if self.place == Place::Change && self.progress.is_none() {
+            match (self.tried(), &self.change) {
+                (Some(tried), _) if tried.report.passed() => {
+                    add("Copy the command that makes the change".into(), Action::CopyChange);
+                }
+                (None, Some(_)) => add("Try the change in a copy".into(), Action::TryChange),
+                _ => {}
+            }
+            add("Choose a change to the source".into(), Action::ChooseChange);
         }
         if self.place == Place::Machine && !self.probing {
             add("Look at this computer again".into(), Action::Recheck);

@@ -31,7 +31,9 @@ use binmap_core::configuration::BuildConfiguration;
 use binmap_core::error::{Error, Result};
 use binmap_core::event::{Cancellation, EngineEvent, EventSink, RunId};
 use binmap_core::evidence::{Evidence, EvidenceStore};
-use binmap_core::facade::{Engine, Measurement, Probe, Proposal, Request, SweepSummary};
+use binmap_core::facade::{
+    Engine, Measurement, Probe, Proposal, Request, SweepSummary, TriedPatch,
+};
 use binmap_core::finding::Finding;
 use binmap_core::tool::ToolRunner;
 use binmap_core::traits::{BuildSystem, MeasurementSource, Target};
@@ -72,6 +74,8 @@ struct Inner {
     crashes: Mutex<BTreeMap<String, binmap_core::crash::CrashReport>>,
     /// Crashes followed back in this session. Never saved.
     loads: Mutex<BTreeMap<String, binmap_core::load::LoadReport>>,
+    /// The last change tried on each. Not kept: the source moves on.
+    patches: Mutex<BTreeMap<String, TriedPatch>>,
     replays: Mutex<BTreeMap<String, binmap_core::replay::ReplayReport>>,
     watched: Mutex<BTreeMap<String, binmap_core::replay::ReplayReport>>,
     /// Profiles by target, each with the one it is compared against.
@@ -203,6 +207,7 @@ impl BinmapEngine {
                 sizes: Mutex::new(BTreeMap::new()),
                 crashes: Mutex::new(BTreeMap::new()),
                 loads: Mutex::new(BTreeMap::new()),
+                patches: Mutex::new(BTreeMap::new()),
                 replays: Mutex::new(BTreeMap::new()),
                 watched: Mutex::new(BTreeMap::new()),
                 profiles: Mutex::new(BTreeMap::new()),
@@ -1494,6 +1499,19 @@ impl Engine for BinmapEngine {
                     },
                 );
             }
+            Request::TryPatch { target, patch } => {
+                let target = self.inner.target_by_id(&target)?;
+                target.capabilities.require(binmap_core::Capability::SourceChange)?;
+                let run = RunId(format!("patch-{}", target.id.replace("::", "-")));
+                return self.inner.detach(
+                    run,
+                    events,
+                    &cancellation,
+                    move |inner, run, events, cancellation| {
+                        inner.run_patch(run, &target, &patch, events, cancellation);
+                    },
+                );
+            }
             Request::Reason { target, question, reasoner } => {
                 let target = self.inner.target_by_id(&target)?;
                 let measured = Measured::of(self, &target);
@@ -1673,6 +1691,10 @@ impl Engine for BinmapEngine {
 
     fn load(&self, target: &str) -> Option<binmap_core::load::LoadReport> {
         self.inner.loads.lock().expect("loads poisoned").get(target).cloned()
+    }
+
+    fn tried_patch(&self, target: &str) -> Option<TriedPatch> {
+        self.inner.patches.lock().expect("patches poisoned").get(target).cloned()
     }
 
     fn replay_arguments(&self, target: &str) -> Vec<String> {

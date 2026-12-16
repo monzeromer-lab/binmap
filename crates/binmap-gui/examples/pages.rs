@@ -9,16 +9,17 @@ use binmap_core::Capability;
 use binmap_core::attribution::Owner;
 use binmap_core::crash::{FrameConfidence, StackEntry};
 use binmap_core::facade::ProbeStatus;
+use binmap_core::gate::GateResult;
 use binmap_core::worklist::Question;
 use binmap_gui::control::Control;
-use binmap_gui::state::{Action, AtKeys, Overlay, Place};
-use binmap_gui::testing::{ScriptedEngine, crash, load, replay};
+use binmap_gui::state::{Action, AtKeys, Change, Overlay, Place};
+use binmap_gui::testing::{ScriptedEngine, crash, load, replay, tried};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-const PAGES: [&str; 12] = [
+const PAGES: [&str; 13] = [
     "summary", "map", "settings", "bundle", "crash", "replay", "load", "machine", "log", "ask",
-    "keys", "find",
+    "keys", "find", "change",
 ];
 
 const EVERYTHING: &[Capability] = &[
@@ -28,6 +29,7 @@ const EVERYTHING: &[Capability] = &[
     Capability::CrashAnalysis,
     Capability::ReplayDebugging,
     Capability::LoadTime,
+    Capability::SourceChange,
 ];
 
 fn call(function: &str, file: &str, line: u32, confidence: FrameConfidence) -> StackEntry {
@@ -104,6 +106,12 @@ fn page(name: &str) -> Control {
     match name {
         "map" => go(&mut control, Place::Map),
         "settings" => go(&mut control, Place::Settings),
+        "change" => {
+            let text = include_str!("../../../corpus/patches/smaller.diff").to_string();
+            control.state.change = Some(Change { path: "/app/smaller.diff".into(), text });
+            control.state.change_did = Some(tried(Some(467_776), GateResult::Passed));
+            go(&mut control, Place::Change);
+        }
         "machine" => go(&mut control, Place::Machine),
         "log" => go(&mut control, Place::Log),
         "crash" | "replay" => {

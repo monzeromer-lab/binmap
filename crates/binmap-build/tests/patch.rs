@@ -3,12 +3,14 @@
 use binmap_build::engine::BinmapEngine;
 use binmap_build::engine::patch::TriedPatch;
 use binmap_core::config::ProjectConfig;
+use binmap_core::event::{EngineEvent, RecordedEvents};
 use binmap_core::evidence::ToolInvocation;
-use binmap_core::facade::Engine;
+use binmap_core::facade::{Engine, Request};
 use binmap_core::gate::{Gate, GateResult};
 use binmap_core::{config::TrustTier, traits::Target};
 use binmap_verify::GatePlan;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 fn corpus() -> PathBuf {
     let here = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -34,6 +36,17 @@ fn open(root: &Path, kind: &str) -> binmap_core::Result<(BinmapEngine, Target)> 
     Ok((engine, target))
 }
 
+/// How a run ended. They are short, and a minute is not.
+fn wait(events: &RecordedEvents) -> EngineEvent {
+    for _ in 0..6_000 {
+        if let Some(last) = events.events().into_iter().find(EngineEvent::is_terminal) {
+            return last;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("it never ended: {:?}", events.events());
+}
+
 /// One test, because one project is worked on by one run at a time.
 #[test]
 fn a_change_is_judged_by_what_it_does_and_never_made_to_the_project() {
@@ -56,6 +69,27 @@ fn a_change_is_judged_by_what_it_does_and_never_made_to_the_project() {
     assert_eq!(tried("fewer").report.rejected_by(), Some(Gate::TestsPass));
     // With colours always on, as CI has them, this once said "0 new".
     assert_eq!(tried("warns").report.rejected_by(), Some(Gate::NoNewWarnings));
+
+    // The road the application takes: started, followed and asked about after.
+    let (engine, target) = open(&stress, "bin").unwrap();
+    let events = Arc::new(RecordedEvents::new());
+    let patch = corpus().join("patches/smaller.diff");
+    let request = Request::TryPatch { target: target.id.clone(), patch: patch.clone() };
+    engine.start(request.clone(), events.clone()).unwrap();
+    let ended = wait(&events);
+    assert!(matches!(ended, EngineEvent::Finished { .. }), "{ended:?}");
+    let tried = engine.tried_patch(&target.id).unwrap();
+    assert_eq!(tried.after, smaller.after);
+    assert_eq!(tried.by_hand, smaller.by_hand);
+    assert!(tried.undo.is_none() && tried.was_tested());
+
+    // Stopped at once, it leaves what it knew and no copy.
+    let events = Arc::new(RecordedEvents::new());
+    let (_, cancellation) = engine.start(request, events.clone()).unwrap();
+    cancellation.cancel();
+    let ended = wait(&events);
+    assert!(matches!(ended, EngineEvent::Cancelled { .. }), "{ended:?}");
+    assert!(engine.tried_patch(&target.id).is_some());
 
     assert_eq!(source(), was);
     assert!(!stress.join("target/binmap/patched").exists(), "the copy was left behind");

@@ -8,6 +8,7 @@
 pub mod ask;
 pub mod browse;
 pub mod case;
+pub mod change;
 pub mod crash;
 pub mod frame;
 pub mod list;
@@ -47,6 +48,7 @@ fn place(ui: &Ui, s: &AppState) -> AnyElement {
         (Place::Settings, _) => settings::page(ui, s).into_any_element(),
         (Place::Machine, _) => machine::page(ui, s).into_any_element(),
         (Place::Log, _) => log::page(ui, s).into_any_element(),
+        (Place::Change, _) => change::page(ui, s).into_any_element(),
         _ => summary::page(ui, s).into_any_element(),
     }
 }

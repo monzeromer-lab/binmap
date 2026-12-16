@@ -609,16 +609,17 @@ fn patch(options: &PatchOptions) -> Result<bool, String> {
         export: None,
         reduction: 0.0,
     })?;
-    let target =
-        choose(&engine, options.target.as_deref(), binmap_core::Capability::SizeAttribution)?;
+    let target = choose(&engine, options.target.as_deref(), binmap_core::Capability::SourceChange)?;
     println!("building and testing a copy of {} twice, without the change and with it", target.id);
     let tried = if options.make {
         engine.set_trust_tier(binmap_core::config::TrustTier::Autonomous);
-        engine.make_patch(&target, &options.patch)
+        engine.make_patch(&target, &options.patch).map_err(|error| error.to_string())?
     } else {
-        engine.try_patch(&target, &options.patch)
+        // As the application does it.
+        let request = Request::TryPatch { target: target.id.clone(), patch: options.patch.clone() };
+        run_to_end(&engine, request)?;
+        engine.tried_patch(&target.id).ok_or("it finished without saying what the change did")?
     };
-    let tried = tried.map_err(|error| error.to_string())?;
 
     println!("\nchanges {}", tried.files.join(", "));
     for outcome in &tried.report.outcomes {
@@ -645,6 +646,7 @@ fn patch(options: &PatchOptions) -> Result<bool, String> {
             println!("not made in the project, as it did not pass with its tests run");
             return Ok(false);
         }
+        None if tried.report.passed() => println!("to make it:\n  {}", tried.by_hand),
         None => {}
     }
 
