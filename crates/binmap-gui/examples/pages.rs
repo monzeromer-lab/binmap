@@ -13,11 +13,11 @@ use binmap_core::gate::GateResult;
 use binmap_core::worklist::Question;
 use binmap_gui::control::Control;
 use binmap_gui::state::{Action, AtKeys, Change, Overlay, Place, Progress};
-use binmap_gui::testing::{ScriptedEngine, crash, load, replay, tried};
+use binmap_gui::testing::{ScriptedEngine, Way, crash, load, replay, tried};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-const PAGES: [&str; 24] = [
+const PAGES: [&str; 26] = [
     "summary",
     "map",
     "settings",
@@ -37,6 +37,8 @@ const PAGES: [&str; 24] = [
     "change-fails",
     "csharp",
     "csharp-case",
+    "csharp-settings",
+    "csharp-list",
     "small-summary",
     "small-map",
     "small-settings",
@@ -151,7 +153,7 @@ fn csharp() -> Control {
     let debug = Remark {
         id: "debug-files".into(),
         title: "Debug files ship with it".into(),
-        detail: "The program runs without its 2 .pdb files. Publishing with -p:DebugType=none \
+        detail: "The program runs without its 2 debug files. Publishing with -p:DebugType=none \
                  leaves out those of your own projects."
             .into(),
         cost: "Errors no longer say which file and line they came from.".into(),
@@ -175,6 +177,83 @@ fn csharp() -> Control {
     Control::new(Arc::new(engine), "shop")
 }
 
+/// Ways to publish one that carries .NET with it today. The figures are those
+/// of `corpus/dotnet/odd`.
+fn ways() -> Control {
+    const WARNED: &str = "4 places that may stop working. The first is IL3050 [AOT] in \
+                          Loader.Plugins.ListOf(Type): Using member \
+                          'System.Type.MakeGenericType(Type[])' which has \
+                          'RequiresDynamicCodeAttribute' can break functionality when AOT compiling.";
+    const NATIVE: &str = "It cannot make or load code while it runs, and reflection finds only \
+                          what was kept. Some libraries do not work like this.";
+    const ONE: &str = "Code that looks for a file beside its assembly does not find it.";
+    let ways = [
+        Way {
+            settings: &[("publish", "self-contained")],
+            size: Some(82_700_733),
+            seconds: 4,
+            ..Way::default()
+        },
+        Way {
+            settings: &[("publish", "framework-dependent")],
+            size: Some(99_402),
+            seconds: 3,
+            flags: "--no-self-contained",
+            gives_up: &["It needs .NET installed on the machine that runs it."],
+            wrong: None,
+        },
+        Way {
+            settings: &[("publish", "single-file")],
+            size: Some(73_693_798),
+            seconds: 4,
+            flags: "-r linux-x64 -p:PublishSingleFile=true",
+            gives_up: &[ONE],
+            wrong: None,
+        },
+        Way {
+            settings: &[("publish", "trimmed")],
+            size: Some(24_172_696),
+            seconds: 9,
+            flags: "-r linux-x64 -p:PublishTrimmed=true",
+            gives_up: &["Code that nothing seems to use is left out. Reflection is where that \
+                         goes wrong, and only when the program runs."],
+            wrong: Some(
+                "2 places that may stop working. The first is IL2057 [trim] at \
+                         Program.cs:5: Unrecognized value passed to the parameter 'typeName'.",
+            ),
+        },
+        Way {
+            settings: &[("publish", "ReadyToRun")],
+            size: Some(82_703_801),
+            seconds: 3,
+            flags: "-r linux-x64 -p:PublishReadyToRun=true",
+            gives_up: &["Your assemblies have machine code as well as their own."],
+            wrong: None,
+        },
+        Way {
+            settings: &[("publish", "NativeAOT")],
+            size: Some(6_960_048),
+            seconds: 8,
+            flags: "-r linux-x64 -p:PublishAot=true",
+            gives_up: &[NATIVE],
+            wrong: Some(WARNED),
+        },
+        Way {
+            settings: &[("publish", "NativeAOT"), ("StackTraceSupport", "false")],
+            flags: "-r linux-x64 -p:PublishAot=true -p:StackTraceSupport=false",
+            wrong: Some("it needs packages that are not on this computer"),
+            ..Way::default()
+        },
+    ];
+    let can =
+        [Capability::SizeAttribution, Capability::DeploymentSize, Capability::ConfigurationSweep];
+    let engine = ScriptedEngine::new()
+        .with_target("cs::Odd", "C# program", &can)
+        .with_publish_sweep("cs::Odd", &ways)
+        .finishing();
+    Control::new(Arc::new(engine), "odd")
+}
+
 /// A program nobody has measured yet.
 fn empty() -> Control {
     let engine = ScriptedEngine::new().with_target("app::app", "bin", EVERYTHING);
@@ -193,6 +272,7 @@ fn page(name: &str) -> Control {
     let mut control = match name {
         "bundle" => bundle(),
         "csharp" | "csharp-case" => csharp(),
+        "csharp-settings" | "csharp-list" => ways(),
         "empty" => empty(),
         _ => measured(),
     };
@@ -200,7 +280,7 @@ fn page(name: &str) -> Control {
     match name {
         "csharp-case" => go(&mut control, Place::Case("weight-debug-files".into())),
         "map" => go(&mut control, Place::Map),
-        "settings" => go(&mut control, Place::Settings),
+        "settings" | "csharp-settings" => go(&mut control, Place::Settings),
         "change" => {
             let text = include_str!("../../../corpus/patches/smaller.diff").to_string();
             control.state.change = Some(Change { path: "/app/smaller.diff".into(), text });

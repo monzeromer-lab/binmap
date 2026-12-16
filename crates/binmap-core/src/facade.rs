@@ -156,6 +156,8 @@ pub enum Product {
     Program,
     /// Scripts a page loads. Their size is what a first visit downloads.
     Page,
+    /// The folder a C# program ships as. Its size is that of every file in it.
+    Folder,
 }
 
 impl Measurement {

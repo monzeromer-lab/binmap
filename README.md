@@ -18,8 +18,8 @@ by the harness. Parts of the plan are not built, and
 | Phase 0–1 | Rust | Configuration sweeps, size attribution, monomorphization, collapse strategies |
 | Phase 1.5 | JS/TS | Source maps, bundler metadata, three-number size, per-chunk initial load |
 | Phase 2 | Rust | Core dumps, CFI unwinding across modules, crash classification; an MCP server |
-| Phase 2.5 | C# | Partly: why an item is in a NativeAOT binary, and trim and AOT warnings. From the harness only |
-| Phase 3.5 | C# | Partly: what a published program is made of, by file and by type |
+| Phase 2.5 | C# | What a native program is made of, why an item is in it, and trim and AOT warnings. The last two from the harness only |
+| Phase 3.5 | C# | Partly: what a published program is made of, and what each other way to publish it would save and cost |
 | Phase 3 | all | Sampling, flamegraphs, differential profiling, V8 profiles |
 | Phase 4 | Rust | Records a crash in gdb and follows the bad value back to the line that set it |
 | Beyond the plan | any built page | How long it takes to load in Chrome, and what on |
@@ -35,11 +35,11 @@ Phase 4   PASS  the line that set the bad value named for 65% (needs 60%)
 **What has and has not met real artifacts.** Everything Rust, JavaScript and
 TypeScript is tested against output from real toolchains — cargo, esbuild,
 gdb, node. So is what a published C# program is made of: .NET's own reader
-gives the same size for every type in the SDK's assemblies. The rest of the C#
-backend reads shapes the documentation describes, because the native compiler
-and the trimmer are packages the SDK does not come with, and `UNVERIFIED` lists the property names the design marks
-as changing across SDK versions. It says so where a reader will see it rather than in
-a footnote.
+gives the same size for every type in the SDK's assemblies, and for every type
+in what the native compiler says it made. The size it gives each function fits
+the program's own symbols, for all 15,585 in two programs. It was all done with
+SDK 10.0.405 on Linux, and no other version of the native compiler has been
+tried.
 
 **Phase 4's 65% is on our own programs.** The twenty crashes in
 `corpus/culprit` and the search that solves them were written by the same
@@ -90,12 +90,17 @@ cargo run --release -p binmap-eval -- web corpus/web-heavy
 
 The plan asks for these and they are not here.
 
-- **C#.** A program that was published to run on .NET is measured as it is, in
-  the application too. One published with NativeAOT or as a single file is
-  refused, and one that brings the runtime with it has not been tried. The ILC
-  dependency graph and a build log's trim and AOT warnings are read from the
-  harness only, and neither has met a real one. There is no sweep, so nothing
-  says what NativeAOT would save, and no crash or speed analysis.
+- **C#.** A published program is measured however it was published, and the ways
+  to publish it are compared, in the application too. A native one is measured
+  if it was published with `-p:IlcGenerateMstatFile=true`, by the code of each
+  type. Its names and constants are one area, because the compiler packs them
+  together. The settings tried on a native program are the three that made a real
+  one smaller, each alone and all together. Comparing does not run the program
+  unless you [say how](#configuring-the-rest), and downloads nothing, so a way that needs a
+  package you do not have is reported as that. Why something is in a native
+  program, and a build log's warnings, are read from the harness only. There is
+  no crash or speed analysis, and native programs for Windows and macOS are
+  refused.
 - **Web builds by anything but esbuild, Vite and webpack.** Sizes are read from
   an esbuild metafile or from source maps, whoever wrote them. Trying other
   settings needs a build script that calls one of the three directly; a
@@ -267,6 +272,10 @@ Two more settings are for the gates and for the model:
 [test]
 program = "cargo"
 arguments = ["nextest", "run", "--release"]
+# For C# this is run on each way to publish that worked, with the folder it is
+# in as BINMAP_PUBLISHED. Without it Binmap starts none of them. Such as:
+# program = "sh"
+# arguments = ["-c", "\"$BINMAP_PUBLISHED/Shop\" --version"]
 
 # Off unless set: a question to a cloud model sends it the names of your
 # functions and the figures measured about them.

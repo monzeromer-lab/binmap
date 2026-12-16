@@ -60,7 +60,10 @@ fn a_csharp_project_opens_is_measured_and_is_remembered() {
     let targets = engine.targets().unwrap();
     assert_eq!(targets.len(), 1);
     assert!(targets[0].capabilities.is_read_as_built());
-    assert!(!targets[0].capabilities.has(Capability::ConfigurationSweep));
+    assert!(targets[0].capabilities.has(Capability::ConfigurationSweep));
+    let noise = Request::NoiseFloor { target: "cs::App".into() };
+    let (sender, _) = mpsc::channel();
+    assert!(engine.start(noise, Arc::new(Sink(Mutex::new(sender)))).is_err());
     assert!(measure(&engine).unwrap_err().contains("has not been published"));
 
     // Published while it is open.

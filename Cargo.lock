@@ -810,6 +810,8 @@ name = "binmap-dotnet"
 version = "0.1.0"
 dependencies = [
  "binmap-core",
+ "flate2",
+ "object 0.40.0",
  "proptest",
  "quick-xml",
  "serde",

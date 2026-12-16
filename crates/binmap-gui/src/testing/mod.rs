@@ -211,6 +211,57 @@ impl ScriptedEngine {
         scripted
     }
 
+    /// Ways to publish a C# program: what each is called, its size, how long
+    /// it took, the command, and the check that failed. The first is how it is
+    /// published now.
+    pub fn with_publish_sweep(self, target: &str, ways: &[Way]) -> Self {
+        let scripted = self.with_sweep(target, ways.len(), 0);
+        for sweep in &mut scripted.held().sweeps {
+            sweep.product = Product::Folder;
+            sweep.baseline_bytes = ways[0].size;
+            for (build, way) in sweep.measured.iter_mut().zip(ways) {
+                build.settings =
+                    way.settings.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+                build.flags = way.flags.into();
+                build.built = way.size.is_some();
+                build.size_bytes = way.size;
+                build.size_delta =
+                    way.size.zip(ways[0].size).map(|(now, then)| now as i64 - then as i64);
+                build.build_time_nanos = way.size.map(|_| way.seconds * 1_000_000_000);
+                build.gives_up = way.gives_up.iter().map(|text| text.to_string()).collect();
+                build.by_hand = (!way.flags.is_empty())
+                    .then(|| format!("dotnet publish App/App.csproj -c Release {}", way.flags));
+                build.on_frontier = false;
+                let reason = "no [test] in binmap.toml says how to try it".to_string();
+                build.gates.outcomes = match way.size {
+                    Some(_) => vec![
+                        GateOutcome::new(Gate::Builds, GateResult::Passed, "it was published"),
+                        GateOutcome::new(
+                            Gate::NoNewWarnings,
+                            match way.wrong {
+                                Some(_) => GateResult::Failed,
+                                None => GateResult::Passed,
+                            },
+                            way.wrong.unwrap_or_default(),
+                        ),
+                        GateOutcome::new(
+                            Gate::TestsPass,
+                            GateResult::Skipped { reason },
+                            "not run",
+                        ),
+                        GateOutcome::new(Gate::SizeNotWorse, GateResult::Passed, "it was measured"),
+                    ],
+                    None => vec![GateOutcome::new(
+                        Gate::Builds,
+                        GateResult::Failed,
+                        way.wrong.unwrap_or_default(),
+                    )],
+                };
+            }
+        }
+        scripted
+    }
+
     /// What every `start` will emit from now on.
     pub fn script(&self, events: Vec<EngineEvent>) {
         *self.script.lock().expect("a test panicked while scripting") = events;
@@ -230,6 +281,17 @@ impl ScriptedEngine {
         self.script(vec![started(None), finished("Done.")]);
         self
     }
+}
+
+/// One way to publish a C# program. No size is one that does not publish.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Way {
+    pub settings: &'static [(&'static str, &'static str)],
+    pub size: Option<u64>,
+    pub seconds: u64,
+    pub flags: &'static str,
+    pub gives_up: &'static [&'static str],
+    pub wrong: Option<&'static str>,
 }
 
 /// A change that left the program this size, with its tests ending so.

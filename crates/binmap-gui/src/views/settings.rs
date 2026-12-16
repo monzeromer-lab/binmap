@@ -22,6 +22,11 @@ pub fn page(ui: &Ui, s: &AppState) -> Div {
         Product::Program => {
             format!("{} builds, {passed} passed your checks.", sweep.measured.len())
         }
+        Product::Folder => format!(
+            "{} ways to publish it, {passed} without a problem that Binmap knows of. A size is \
+             everything that ships.",
+            sweep.measured.len()
+        ),
         Product::Page => format!(
             "{} builds, {passed} worked. A size is what a first visit downloads, compressed. \
              Nothing has run them.",
@@ -31,8 +36,12 @@ pub fn page(ui: &Ui, s: &AppState) -> Div {
     if !sweep.complete {
         about += " It was stopped before the end, so there may be better ones.";
     }
+    let title = match sweep.product {
+        Product::Folder => "Every way to publish it that was tried",
+        _ => "Every build that was tried",
+    };
     let body = div()
-        .child(heading(ui, "Every build that was tried").text_size(px(21.)).line_height(px(29.)))
+        .child(heading(ui, title).text_size(px(21.)).line_height(px(29.)))
         .child(
             row()
                 .child(div().min_w_0().text_color(c.quiet).child(about))
@@ -172,6 +181,10 @@ fn ticks(from: f64, to: f64) -> Vec<f64> {
 /// Size against time. Run time where there is a benchmark, build time where
 /// there is not, and no drawing where there is neither.
 fn plot(ui: &Ui, sweep: &SweepSummary, shown: Option<&str>) -> Option<Div> {
+    let (good, bad) = match sweep.product {
+        Product::Folder => ("No problem known", "Square: has one"),
+        _ => ("Passes your checks", "Square: fails one"),
+    };
     const HEIGHT: f32 = 240.;
     const AXIS: f32 = 64.;
     let c = ui.c;
@@ -286,8 +299,8 @@ fn plot(ui: &Ui, sweep: &SweepSummary, shown: Option<&str>) -> Option<Div> {
                         div()
                             .flex()
                             .gap(px(14.))
-                            .child(swatch(ui, solid_background(c.act), "Passes your checks"))
-                            .child(swatch(ui, solid_background(c.bad), "Square: fails one"))
+                            .child(swatch(ui, solid_background(c.act), good))
+                            .child(swatch(ui, solid_background(c.bad), bad))
                             .child(swatch(ui, solid_background(c.quiet), "The size today")),
                     )
                     .child(
@@ -339,12 +352,16 @@ fn table(ui: &Ui, sweep: &SweepSummary, shown: Option<&str>, all: bool) -> Div {
         }
         let own: Vec<_> =
             m.settings.iter().filter(|setting| !shared.contains(setting)).cloned().collect();
-        let yours = sweep.product == Product::Page && m.flags.is_empty();
+        let yours = sweep.product != Product::Program && m.flags.is_empty();
         let (verdict, colour) = match m.rejected_by() {
             _ if !m.built && sweep.product == Product::Page => ("No use".to_string(), c.bad),
+            _ if !m.built && sweep.product == Product::Folder => {
+                ("Does not publish".to_string(), c.bad)
+            }
             _ if !m.built => ("Does not build".to_string(), c.bad),
             Some(gate) => (sentence(failed(gate)), c.bad),
             None if sweep.product == Product::Page => ("Builds".into(), c.quiet),
+            None if sweep.product == Product::Folder && !ran(m) => ("Publishes".into(), c.quiet),
             None => ("Passes".into(), c.good),
         };
         let row = ui
@@ -404,7 +421,7 @@ fn table(ui: &Ui, sweep: &SweepSummary, shown: Option<&str>, all: bool) -> Div {
                 .when(building, |row| row.child(head("Build takes")))
                 .child(div().flex_none().w(px(150.)).child(match sweep.product {
                     Product::Program => "Your checks",
-                    Product::Page => "Result",
+                    Product::Page | Product::Folder => "Result",
                 })),
         )
         .children(rows)
@@ -485,6 +502,16 @@ pub fn actions(ui: &Ui, s: &AppState) -> Div {
             (true, false) => bar
                 .child(primary(ui, "copy", "Copy the flags", Action::CopyPatch(m.id.clone())))
                 .child(text(format!("Add {} to your build script. Binmap does not.", m.flags))),
+        };
+    }
+    if sweep.product == Product::Folder {
+        let text = |text: String| div().flex_1().min_w_0().text_color(c.quiet).child(text);
+        return match m.by_hand.as_ref().filter(|_| m.built) {
+            Some(command) => bar
+                .child(primary(ui, "copy", "Copy the command", Action::CopyPatch(m.id.clone())))
+                .child(text(format!("Binmap does not write to a .csproj. {command}"))),
+            None if m.built => bar.child(text("This is how you publish it now.".into())),
+            None => bar.child(text("This one is no use, for the reason above.".into())),
         };
     }
     if m.by_hand.is_some() && m.passed() {
@@ -610,6 +637,11 @@ fn check(outcome: &GateOutcome) -> &'static str {
     }
 }
 
+/// Whether the user's own check ran on it.
+fn ran(m: &Measurement) -> bool {
+    m.gates.outcome(Gate::TestsPass).is_some_and(|tests| tests.result == GateResult::Passed)
+}
+
 fn failed(gate: Gate) -> &'static str {
     match gate {
         Gate::Builds => "it does not build cleanly",
@@ -652,6 +684,15 @@ pub fn words(settings: &[(String, String)]) -> String {
             ("debug", "0" | "false" | "none") => "no debug info".into(),
             ("overflow-checks", "false") => "no overflow checks".into(),
             ("overflow-checks", "true") => "overflow checks".into(),
+            ("publish", "framework-dependent") => "needs .NET installed".into(),
+            ("publish", "self-contained") => "carries .NET".into(),
+            ("publish", "single-file") => "carries .NET, in one file".into(),
+            ("publish", "trimmed") => "trimmed, carries the parts of .NET it uses".into(),
+            ("publish", "ReadyToRun") => "carries .NET, compiled ahead of time too".into(),
+            ("publish", "NativeAOT") => "native program".into(),
+            ("OptimizationPreference", "Size") => "small code".into(),
+            ("InvariantGlobalization", "true") => "no languages".into(),
+            ("StackTraceSupport", "false") => "no stack traces".into(),
             ("target", "your own") => "for the browsers you build for".into(),
             ("target", "esnext") => "for the newest browsers".into(),
             ("target", year) if year.starts_with("es20") => {

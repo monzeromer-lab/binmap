@@ -297,9 +297,9 @@ impl Control {
             return;
         }
         self.state.notice = None;
-        // The builds of a page take a moment, and are kept together or not at all.
+        // These are kept together or not at all.
         let keeps = matches!(purpose, Purpose::Check(Question::Settings))
-            && !self.state.capabilities().is_a_page();
+            && !self.state.capabilities().is_read_as_built();
         self.state.progress = Some(Progress { keeps, ..Progress::new(title.into()) });
         self.active = Some(Active { run: None, purpose, cancellation: None });
         match self.engine.start(request, Arc::new(Channel(self.sender.clone()))) {

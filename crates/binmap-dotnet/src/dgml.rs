@@ -1,28 +1,22 @@
 //! The ILC dependency graph (`TOOLING-DOTNET §2`).
 //!
-//! **This is the differentiator.** DWARF tells you what is in a binary; the
-//! ILC graph tells you *why the compiler kept it* — the chain of references
-//! from a root that stopped trimming from removing an item. `§2` is explicit
-//! that this is "a first-class answer to 'why is this in my binary,' which the
-//! native Rust backend cannot produce at all", and that it ships in the first
-//! release rather than being a nice-to-have.
+//! **This is the differentiator.** The symbols say what is in a binary. The
+//! graph the native compiler writes says *why the compiler kept it*: the chain
+//! of references from a root that stopped trimming from removing an item.
 //!
-//! The design's other instruction is the one worth repeating: **do not
-//! reverse-engineer NativeAOT's symbol mangling.** The compiler already emits
-//! structured accounting, so reading it is both easier and correct, and the
-//! mangling is not a stable interface.
+//! The design expects full C# names in it. Real ones have the names of the
+//! symbols, where `Shop.Prices.Table.At` in `Prices.dll` is
+//! `Prices_Shop_Prices_Table__At`. They are not taken apart here. `find` puts
+//! both into one form and compares, which is enough to ask about something by
+//! the name it has in the source.
 //!
-//! DGML is XML with `<Nodes>` and `<Links>`. It is read streaming rather than
-//! into a DOM because a graph for a real application has hundreds of thousands
-//! of nodes, and holding all of them to answer one question about one of them
-//! is the wrong shape.
-//!
-//! ⚠ `§2` warns that the format "has changed across .NET versions and is not
-//! covered by a compatibility guarantee", so this reads defensively: an
-//! unknown attribute is ignored, and a shape it does not recognise produces a
-//! refusal naming the file rather than a graph with silent holes in it.
+//! DGML is XML with `<Nodes>` and `<Links>`, read as a stream. The format "has
+//! changed across .NET versions and is not covered by a compatibility
+//! guarantee" (`§2`), so an unknown attribute is ignored, and a shape that is
+//! not recognised is a refusal and not a graph with holes in it.
 
 use binmap_core::error::{Error, Result};
+use quick_xml::XmlVersion;
 use quick_xml::events::Event;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -31,25 +25,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
     pub id: String,
-    /// The managed name, in full. No demangling: `§2`'s point is that the
-    /// compiler writes these out already.
+    /// What the compiler calls it, which is usually the name of its symbol.
     pub label: String,
 }
 
-impl Item {
-    /// Which assembly this belongs to, where the label says so.
-    ///
-    /// ILC labels look like `Foo.Bar.Baz::Method()`, and the namespace root is
-    /// the closest thing to an assembly the graph carries.
-    pub fn namespace(&self) -> Option<&str> {
-        let before_method = self.label.split("::").next()?;
-        before_method.rsplit_once('.').map(|(namespace, _)| namespace)
-    }
-
-    /// Whether this looks like a method rather than a type.
-    pub fn is_a_method(&self) -> bool {
-        self.label.contains("::") || self.label.contains('(')
-    }
+/// Anything that is not a letter or a digit, however many, is one `_`.
+fn plain(name: &str) -> String {
+    let parts = name.split(|c: char| !c.is_alphanumeric()).filter(|part| !part.is_empty());
+    format!("_{}_", parts.collect::<Vec<_>>().join("_"))
 }
 
 /// Why one item kept another.
@@ -93,25 +76,70 @@ impl Graph {
             return Some(Vec::new());
         }
 
-        // Breadth-first from every root, so the first chain found is the
-        // shortest.
-        let mut seen: BTreeSet<&str> = roots.iter().copied().collect();
-        let mut queue: VecDeque<(&str, Vec<&Reason>)> =
-            roots.iter().map(|root| (*root, Vec::new())).collect();
+        let mut onward: BTreeMap<&str, Vec<&Reason>> = BTreeMap::new();
+        for reason in &self.reasons {
+            onward.entry(&reason.from).or_default().push(reason);
+        }
 
-        while let Some((current, path)) = queue.pop_front() {
-            for reason in self.reasons.iter().filter(|reason| reason.from == current) {
-                let mut extended = path.clone();
-                extended.push(reason);
-                if reason.to == id {
-                    return Some(extended);
+        // Breadth-first from every root, so the first way found is the
+        // shortest. Each item remembers what it was first reached by.
+        let mut reached_by: BTreeMap<&str, &Reason> = BTreeMap::new();
+        let mut queue: VecDeque<&str> = roots.iter().copied().collect();
+        while let Some(current) = queue.pop_front() {
+            for reason in onward.get(current).into_iter().flatten() {
+                let to = reason.to.as_str();
+                if roots.contains(to) || reached_by.contains_key(to) {
+                    continue;
                 }
-                if seen.insert(reason.to.as_str()) {
-                    queue.push_back((reason.to.as_str(), extended));
+                reached_by.insert(to, reason);
+                if to == id {
+                    let back = |reason: &&Reason| reached_by.get(reason.from.as_str()).copied();
+                    let mut chain: Vec<&Reason> =
+                        std::iter::successors(Some(*reason), back).collect();
+                    chain.reverse();
+                    return Some(chain);
                 }
+                queue.push_back(to);
             }
         }
         None
+    }
+
+    /// The items a name may mean, the likeliest first. An id or a whole label
+    /// means itself. Anything else is matched as part of a C# name.
+    pub fn find(&self, name: &str) -> Vec<&Item> {
+        let exactly = self.items.values().find(|item| item.id == name || item.label == name);
+        if let Some(item) = exactly {
+            return vec![item];
+        }
+        let wanted = plain(name);
+        let mut found: Vec<(bool, usize, &Item)> = self
+            .items
+            .values()
+            .filter_map(|item| {
+                let label = plain(item.label.trim_end_matches(" constructed"));
+                (wanted.len() > 2 && label.contains(&wanted)).then_some((
+                    !label.ends_with(&wanted),
+                    label.len(),
+                    item,
+                ))
+            })
+            .collect();
+        found.sort_by_key(|(inside, length, _)| (*inside, *length));
+        found.into_iter().map(|(_, _, item)| item).collect()
+    }
+
+    /// What else it took, where an item is only kept by two things together.
+    /// The compiler writes those as an item of their own, with a `Primary`
+    /// and a `Secondary` reason.
+    fn together_with(&self, reason: &Reason) -> Option<&str> {
+        let other = match reason.because.as_str() {
+            "Primary" => "Secondary",
+            "Secondary" => "Primary",
+            _ => return None,
+        };
+        let partner = |one: &&Reason| one.to == reason.to && one.because == other;
+        self.reasons.iter().find(partner).map(|one| self.label_of(&one.from))
     }
 
     /// Why an item is here, as a sentence a reader can act on.
@@ -130,11 +158,12 @@ impl Graph {
                     if index == 0 {
                         line.push_str(self.label_of(&reason.from));
                     }
-                    line.push_str(&format!(
-                        "\n  ──{}──> {}",
-                        reason.because,
-                        self.label_of(&reason.to)
-                    ));
+                    line.push_str(&match self.together_with(reason) {
+                        Some(other) => format!("\n  ──only together with──> {other}"),
+                        None => {
+                            format!("\n  ──{}──> {}", reason.because, self.label_of(&reason.to))
+                        }
+                    });
                 }
                 line
             }
@@ -194,9 +223,11 @@ pub fn read(dgml: &[u8]) -> Result<Graph> {
                 // warns the schema is not covered by a compatibility
                 // guarantee, so a new attribute must not break the read.
                 let attribute = |wanted: &str| -> Option<String> {
-                    element.attributes().flatten().find_map(|attribute| {
-                        (attribute.key.as_ref() == wanted.as_bytes())
-                            .then(|| String::from_utf8_lossy(&attribute.value).to_string())
+                    let mut all = element.attributes().flatten();
+                    let found = all.find(|one| one.key.as_ref() == wanted.as_bytes())?;
+                    Some(match found.normalized_value(XmlVersion::Implicit1_0) {
+                        Ok(value) => value.into_owned(),
+                        Err(_) => String::from_utf8_lossy(&found.value).into_owned(),
                     })
                 };
 
@@ -214,10 +245,11 @@ pub fn read(dgml: &[u8]) -> Result<Graph> {
                             reasons.push(Reason {
                                 from,
                                 to,
-                                // ILC puts the relationship in `Label`. Absent,
-                                // the honest answer is that the graph recorded
-                                // an edge and not a reason.
-                                because: attribute("Label")
+                                // DGML itself has `Label` for this, and the
+                                // compiler writes `Reason`, sometimes empty.
+                                because: attribute("Reason")
+                                    .or_else(|| attribute("Label"))
+                                    .filter(|because| !because.is_empty())
                                     .unwrap_or_else(|| "referenced".to_string()),
                             });
                         }

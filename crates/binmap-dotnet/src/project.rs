@@ -25,8 +25,12 @@ pub struct Project {
 
 impl Project {
     pub fn target(&self) -> Target {
-        let capabilities: Capabilities =
-            [Capability::SizeAttribution, Capability::DeploymentSize].into_iter().collect();
+        let can = [
+            Capability::SizeAttribution,
+            Capability::DeploymentSize,
+            Capability::ConfigurationSweep,
+        ];
+        let capabilities: Capabilities = can.into_iter().collect();
         Target {
             id: format!("cs::{}", self.name),
             name: self.name.clone(),

@@ -1407,7 +1407,7 @@ fn sweep(options: &Options) -> Result<bool, String> {
         .map_err(|error| error.to_string())?
         .into_iter()
         .find(|target| options.target.as_ref().is_none_or(|wanted| target.id == *wanted))
-        .filter(|target| target.capabilities.is_a_page());
+        .filter(|target| target.capabilities.is_read_as_built());
     if let Some(page) = page {
         return page_sweep(&engine, options, &page);
     }
@@ -1453,13 +1453,21 @@ fn page_sweep(
         .find(|sweep| sweep.target == page.id)
         .ok_or("the sweep finished and left no result")?;
     summary.measured.sort_by_key(|build| build.size_bytes.unwrap_or(u64::MAX));
-    println!("\nfirst download, compressed, smallest first:");
+    match summary.product {
+        binmap_core::facade::Product::Folder => {
+            println!("\neverything it ships as, smallest first:")
+        }
+        _ => println!("\nfirst download, compressed, smallest first:"),
+    }
     for build in &summary.measured {
         let size = build.size_bytes.map_or("no use".into(), |size| format!("{size} bytes"));
         let flags = if build.flags.is_empty() { "your own settings" } else { &build.flags };
         println!("  {size:>16}  {flags}");
-        for gate in build.gates.outcomes.iter().filter(|_| !build.built) {
-            println!("  {:>16}  {}", "", gate.detail);
+        for gate in build.gates.outcomes.iter().filter(|gate| gate.result.is_failure()) {
+            println!("  {:>16}  {}: {}", "", gate.gate.label(), gate.detail);
+        }
+        if build.built && !build.flags.is_empty() {
+            println!("  {:>16}  {}", "", binmap_core::worklist::cost_of(&summary, build));
         }
     }
     if let Some(path) = &options.export {
@@ -2477,22 +2485,24 @@ fn dgml(options: &DgmlOptions) -> Result<bool, String> {
     println!("{}", graph.describe());
 
     if let Some(wanted) = &options.why {
-        // Accept a label as well as an id: nobody reads a DGML to find out
-        // that node 4817 is present.
-        let id = graph
-            .items
-            .values()
-            .find(|item| item.id == *wanted || item.label == *wanted)
-            .map(|item| item.id.clone())
-            .ok_or_else(|| format!("nothing in this graph is called `{wanted}`"))?;
+        let found = graph.find(wanted);
+        let item =
+            found.first().ok_or_else(|| format!("nothing in this graph is called `{wanted}`"))?;
+        let id = item.id.clone();
 
-        println!("\nwhy {wanted} is in the binary:");
+        println!("\nwhy {} is in the binary:", item.label);
         println!("{}", graph.explain(&id));
 
         let kept = graph.kept_by(&id);
         if !kept.is_empty() {
             println!("\nand it keeps {} items, including:", kept.len());
             for item in kept.iter().take(8) {
+                println!("  {}", item.label);
+            }
+        }
+        if found.len() > 1 {
+            println!("\n{} other items match `{wanted}`, such as:", found.len() - 1);
+            for item in found.iter().skip(1).take(5) {
                 println!("  {}", item.label);
             }
         }
@@ -2521,14 +2531,14 @@ fn trim_warnings(options: &TrimOptions) -> Result<bool, String> {
     println!();
     for warning in &warnings.warnings {
         println!("  ◈ {}", warning.describe());
+        if let Some(within) = &warning.within {
+            println!("    in {within}");
+        }
         println!("    {}", warning.remedy());
     }
 
-    // An AOT warning means the published binary will fail at the point it
-    // runs, which is a different thing from a build being larger than it
-    // needs to be.
-    if warnings.blocks_aot() {
-        println!("\nAOT warnings present: the published binary will fail where these run.");
+    if warnings.has_aot() {
+        println!("\nAOT warnings present: a native build can fail where these run.");
     }
     Ok(true)
 }

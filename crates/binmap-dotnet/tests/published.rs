@@ -2,9 +2,9 @@
 //! what .NET's own reader says of it, in `corpus/dotnet/reference`.
 
 use binmap_core::attribution::{Attribution, Owner};
-use binmap_dotnet::assembly;
 use binmap_dotnet::project::discover;
 use binmap_dotnet::published::attribute;
+use binmap_dotnet::{assembly, native};
 use proptest::prelude::*;
 use std::path::{Path, PathBuf};
 
@@ -123,7 +123,7 @@ fn what_cannot_be_read_is_refused() {
     assert!(measured(root.path()).unwrap_err().contains("Shop.dll cannot be read"));
 
     std::fs::remove_file(&program).unwrap();
-    assert!(measured(root.path()).unwrap_err().contains("published as one file"));
+    assert!(measured(root.path()).unwrap_err().contains("Shop starts Shop.dll"));
 
     std::fs::write(&program, &whole).unwrap();
     std::fs::remove_file(folder.join("Shop.deps.json")).unwrap();
@@ -131,6 +131,70 @@ fn what_cannot_be_read_is_refused() {
 
     std::fs::remove_dir_all(&folder).unwrap();
     assert!(measured(root.path()).unwrap_err().contains("has not been published"));
+}
+
+#[test]
+fn a_single_file_is_the_files_that_are_in_it() {
+    let (root, folder) = shop();
+    let in_a_folder = measured(root.path()).unwrap();
+    std::fs::remove_dir_all(&folder).unwrap();
+    copy(&corpus().join("single"), &folder);
+    let found = measured(root.path()).unwrap();
+
+    let files = std::fs::read_dir(&folder).unwrap().flatten();
+    let total: u64 = files.map(|file| file.metadata().unwrap().len()).sum();
+    assert_eq!((found.attributed_bytes, found.files), (total, Some(5)));
+    let size = |found: &Attribution, name: &str| {
+        found.regions.iter().find(|region| region.name == name).map(|region| region.bytes)
+    };
+    assert_eq!(size(&found, "Prices"), size(&in_a_folder, "Prices"));
+    assert!(size(&found, "Shop").is_some() && size(&found, "Phrases").is_some());
+    assert!(found.remarks.iter().any(|remark| remark.id == "translations"));
+}
+
+#[test]
+fn a_native_program_is_the_sizes_dotnet_reads_in_the_compilers_list() {
+    let packed = std::fs::File::open(corpus().join("native/Shop.mstat.gz")).unwrap();
+    let mut list = Vec::new();
+    std::io::copy(&mut flate2::read::GzDecoder::new(packed), &mut list).unwrap();
+    let mut ours = String::new();
+    for (assembly, types) in native::code(&list).unwrap() {
+        for (name, bytes) in types {
+            ours.push_str(&format!("M\t{assembly}\t{name}\t{bytes}\n"));
+        }
+    }
+    let mut ours: Vec<&str> = ours.lines().filter(|line| !line.ends_with("\t0")).collect();
+    let reference = std::fs::read_to_string(corpus().join("reference/native.tsv")).unwrap();
+    let mut theirs: Vec<&str> = reference.lines().collect();
+    ours.sort();
+    theirs.sort();
+    assert_eq!(ours, theirs);
+
+    for length in (0..list.len()).step_by(list.len() / 97) {
+        native::code(&list[..length]);
+    }
+}
+
+#[test]
+fn a_native_program_nobody_asked_about_says_how_to_ask() {
+    let (root, folder) = shop();
+    std::fs::remove_dir_all(&folder).unwrap();
+    let folder = root.path().join("App/bin/Release/net10.0/linux-x64/publish");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("Shop"), b"\x7fELF").unwrap();
+    let says = |why: &str| {
+        let error = measured(root.path()).unwrap_err();
+        assert!(error.contains(why) && error.contains("IlcGenerateMstatFile"), "{error}");
+    };
+    says("its obj folder is gone");
+    let notes = root.path().join("App/obj/Release/net10.0/linux-x64/native");
+    std::fs::create_dir_all(&notes).unwrap();
+    std::fs::write(notes.join("Shop.ilc.rsp"), "Shop.dll\n").unwrap();
+    // Left over from an earlier build, and not about this one.
+    std::fs::write(notes.join("Shop.mstat"), "old").unwrap();
+    says("was not asked");
+    std::fs::write(notes.join("Shop.ilc.rsp"), "Shop.dll\n--mstat:Shop.mstat\n").unwrap();
+    says("dotnet publish");
 }
 
 proptest! {

@@ -100,10 +100,12 @@ impl Inner {
                 .and_then(|sizes| sizes.current.as_ref())
                 .is_some_and(|current| current.delivered.is_some());
         let swept = !self.runs_of(target).is_empty()
+            || self.published.lock().expect("published poisoned").contains_key(target)
             || self.pages.lock().expect("pages poisoned").contains_key(target);
         let folder = (self.sizes.lock().expect("sizes poisoned").get(target))
             .and_then(|sizes| sizes.current.as_ref())
-            .is_some_and(|current| current.files.is_some());
+            .is_some_and(|current| current.files.is_some())
+            || self.published.lock().expect("published poisoned").contains_key(target);
         [
             has(Capability::DeploymentSize, folder),
             has(

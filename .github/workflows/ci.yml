@@ -309,21 +309,68 @@ jobs:
           test "$(grep -c "^T" /tmp/cs/ours.tsv)" -gt 10000
           cmp /tmp/cs/theirs.tsv /tmp/cs/ours.tsv
 
-      # The fixtures are the shapes TOOLING-DOTNET documents, not output from
-      # a real SDK — stated in corpus/dotnet/README.md rather than implied.
       - name: Why is this in the binary
         run: |
-          cargo run --release -p binmap-eval -- \
-            dgml corpus/dotnet/example.dgml --why App.Models.Widget | tee /tmp/dgml.out
-          grep -q "Reflection" /tmp/dgml.out \
-            || { echo "::error::the reflection edge was not reported"; exit 1; }
+          cargo run --release -p binmap-eval -- dgml \
+            corpus/dotnet/native/Shop.codegen.dgml.xml --why Shop.Prices.Table.At \
+            | tee /tmp/dgml.out
+          grep -q "only together with" /tmp/dgml.out
 
       - name: Trim and AOT warnings become findings
         run: |
           cargo run --release -p binmap-eval -- \
-            trim-warnings corpus/dotnet/publish.log | tee /tmp/trim.out
+            trim-warnings corpus/dotnet/native/each-place.log | tee /tmp/trim.out
           grep -q "JsonSerializerContext" /tmp/trim.out \
             || { echo "::error::IL3050 did not name its remedy"; exit 1; }
+          grep -q "in Loader.Plugins.ListOf" /tmp/trim.out
+
+      # With the native compiler and the trimmer, which are not in the SDK.
+      - name: What a native program is made of
+        run: |
+          cd /tmp/cs
+          sed -i 's#<clear />#<clear /><add key="nuget.org" value="https://api.nuget.org/v3/index.json" />#' \
+            nuget.config
+          rm -rf shop/App/{bin,obj} shop/Prices/{bin,obj}
+          dotnet publish shop/App -c Release -r linux-x64 -p:PublishAot=true \
+            -p:IlcGenerateMstatFile=true -p:IlcGenerateDgmlFile=true
+          cd -
+          built=/tmp/cs/shop/App/bin/Release/net10.0/linux-x64/publish
+          notes=/tmp/cs/shop/App/obj/Release/net10.0/linux-x64/native
+          "$built/Shop"
+          target/release/binmap-eval size /tmp/cs/shop | tee /tmp/cs/native.txt
+          all=$(find $built -type f -printf '%s\n' | paste -sd+ | bc)
+          grep -q "^$all bytes in 5 files" /tmp/cs/native.txt
+          /tmp/cs/reference/out/reference $notes/Shop.mstat | sort > /tmp/cs/theirs.txt
+          cargo run --release -q -p binmap-dotnet --example types -- $notes/Shop.mstat \
+            | sort > /tmp/cs/ours.txt
+          test "$(wc -l < /tmp/cs/ours.txt)" -gt 500
+          cmp /tmp/cs/theirs.txt /tmp/cs/ours.txt
+          target/release/binmap-eval dgml $notes/Shop.codegen.dgml.xml \
+            --why Shop.Prices.Table.At | tee /tmp/cs/why.txt
+          grep -q "Prices_Shop_Prices_Table__At" /tmp/cs/why.txt
+
+      # One that works every way, and one that stops when it is trimmed. The
+      # packages are fetched first, because a comparison fetches none.
+      - name: The ways to publish are compared
+        run: |
+          cd /tmp/cs
+          dotnet pack odd/Loader -c Release -o packages
+          for shape in PublishTrimmed PublishReadyToRun PublishAot; do
+            dotnet restore odd/App -r linux-x64 -p:$shape=true -p:SelfContained=true
+          done
+          rm -rf shop/App/{bin,obj} shop/Prices/{bin,obj} odd/App/obj
+          find shop odd -type f -not -path '*/obj/binmap/*' | sort | xargs sha256sum > before.txt
+          printf '[test]\nprogram = "sh"\narguments = ["-c", "$BINMAP_PUBLISHED/Odd Plugin"]\n' \
+            > odd/App/binmap.toml
+          cd -
+          target/release/binmap-eval sweep /tmp/cs/shop | tee /tmp/cs/ways.txt
+          grep -q "10 of 10 ways to publish worked" /tmp/cs/ways.txt
+          ! grep -q "NoNewWarnings" /tmp/cs/ways.txt
+          target/release/binmap-eval sweep /tmp/cs/odd/App | tee /tmp/cs/odd.txt
+          grep -A2 "PublishTrimmed=true" /tmp/cs/odd.txt | grep -q "TestsPass: Unhandled exception"
+          cd /tmp/cs && rm odd/App/binmap.toml
+          find shop odd -type f -not -path '*/obj/binmap/*' | sort | xargs sha256sum \
+            | cmp - before.txt
 
       - name: C# backend tests
         run: cargo test --release -p binmap-dotnet

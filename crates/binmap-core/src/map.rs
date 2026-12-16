@@ -330,7 +330,7 @@ fn find<T: Copy>(areas: &[(String, T)], name: &str) -> Option<T> {
     areas.iter().find(|(area, _)| area == name).map(|(_, value)| *value)
 }
 
-pub(crate) fn counted(count: u64, what: &str) -> String {
+pub fn counted(count: u64, what: &str) -> String {
     format!("{count} {what}{}", if count == 1 { "" } else { "s" })
 }
 

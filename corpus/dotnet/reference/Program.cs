@@ -1,6 +1,8 @@
-// What .NET's own reader says each type's method bodies and constants take.
-using System.Reflection.Metadata; using System.Reflection.PortableExecutable;
+// What .NET's own reader says each type's method bodies and constants take,
+// or, of a native compiler's .mstat, how much machine code each was made into.
+using System.Reflection.Metadata; using System.Reflection.Metadata.Ecma335; using System.Reflection.PortableExecutable;
 foreach (var path in args) {
+  if (path.EndsWith(".mstat")) { Native(path); continue; }
   using var f = File.OpenRead(path); using var pe = new PEReader(f);
   if (!pe.HasMetadata) { Console.WriteLine($"F\t{path}\tnative"); continue; }
   var m = pe.GetMetadataReader(); var seen = new HashSet<int>(); var by = new SortedDictionary<string,long>(StringComparer.Ordinal);
@@ -15,4 +17,26 @@ foreach (var path in args) {
   var c=pe.PEHeaders.CorHeader!; 
   Console.WriteLine($"F\t{path}\t{f.Length}\t{m.MetadataLength}\t{c.ResourcesDirectory.Size}\t{constants}\t{m.GetString(m.GetAssemblyDefinition().Name)}");
   foreach (var (k,v) in by) if (v>0) Console.WriteLine($"T\t{k}\t{v}");
+}
+
+static void Native(string path) {
+  using var pe = new PEReader(File.OpenRead(path)); var m = pe.GetMetadataReader();
+  var none = ("made by the compiler", "helpers"); var by = new SortedDictionary<string,long>(StringComparer.Ordinal);
+  (string, string) Type(EntityHandle h) {
+    if (h.Kind == HandleKind.TypeSpecification) { var b = m.GetBlobReader(m.GetTypeSpecification((TypeSpecificationHandle)h).Signature);
+      if (b.ReadByte() != 0x15) return none; b.ReadByte(); return Type(b.ReadTypeHandle()); }
+    if (h.Kind != HandleKind.TypeReference) return none;
+    var t = m.GetTypeReference((TypeReferenceHandle)h); while (t.ResolutionScope.Kind == HandleKind.TypeReference) t = m.GetTypeReference((TypeReferenceHandle)t.ResolutionScope);
+    var ns = m.GetString(t.Namespace); var n = m.GetString(t.Name);
+    return (m.GetString(m.GetAssemblyReference((AssemblyReferenceHandle)t.ResolutionScope).Name), ns == "" ? n : ns + "." + n); }
+  (string, string) Method(EntityHandle h) => h.Kind switch {
+    HandleKind.MethodSpecification => Method(m.GetMethodSpecification((MethodSpecificationHandle)h).Method),
+    HandleKind.MemberReference => Type(m.GetMemberReference((MemberReferenceHandle)h).Parent), _ => none };
+  var list = m.MethodDefinitions.Select(m.GetMethodDefinition).First(d => m.GetString(d.Name) == "Methods");
+  var il = pe.GetMethodBody(list.RelativeVirtualAddress).GetILReader();
+  int Number() { var o = il.ReadByte(); return o == 0x1f ? il.ReadSByte() : o == 0x20 ? il.ReadInt32() : o - 0x16; }
+  // Each is its token, its size, two sizes of what goes with it, and where its name is.
+  while (il.RemainingBytes > 1) { il.ReadByte(); var (a, t) = Method(MetadataTokens.EntityHandle(il.ReadInt32()));
+    var size = Number(); Number(); Number(); Number(); var k = a + "\t" + t; by[k] = by.GetValueOrDefault(k) + size; }
+  foreach (var (k, v) in by) if (v > 0) Console.WriteLine($"M\t{k}\t{v}");
 }

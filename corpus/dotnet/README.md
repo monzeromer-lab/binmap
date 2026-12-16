@@ -12,18 +12,30 @@ dotnet pack shop/Phrases -c Release -o packages "-p:PathMap=$PWD=/shop"
 dotnet publish shop/App -c Release "-p:PathMap=$PWD=/shop"
 ```
 
-## Not from a real SDK
+`single` is the same program as one file that needs .NET installed, from
+`-r linux-x64 -p:PublishSingleFile=true --no-self-contained`.
 
-`example.dgml` and `publish.log` are in the shapes `TOOLING-DOTNET` documents.
-**They were not produced by a real .NET SDK**: the native compiler and the
-trimmer are packages of their own, and were not there. `§3` marks several property names as changing across
-SDK versions, and `binmap_dotnet::configuration::UNVERIFIED` lists them.
+## Compiled to a native program
+
+These need packages that the SDK does not come with. With nuget.org added to
+`nuget.config`:
 
 ```bash
-cargo run -p binmap-eval -- dgml corpus/dotnet/example.dgml --why App.Models.Widget
-cargo run -p binmap-eval -- trim-warnings corpus/dotnet/publish.log
+dotnet publish shop/App -c Release -r linux-x64 -p:PublishAot=true -p:IlcGenerateMstatFile=true -p:IlcGenerateDgmlFile=true
 ```
 
-The graph exists to demonstrate the one question DWARF cannot answer: nobody
-asked for `Widget` to be in the binary, and the chain from `Main` through
-`Serialize` to a reflection edge is why trimming could not remove it.
+In `native`:
+
+- `Shop.mstat.gz` is what the compiler says it made, and
+  `reference/native.tsv` is what .NET's own reader finds in it.
+- `Shop.codegen.dgml.xml` is cut from the graph, which is 12 MB: the shortest
+  way to everything from `Prices` and `Phrases`, as it was written.
+- `each-place.log` and `one-for-a-package.log` are what publishing `odd` prints,
+  with `-p:TrimmerSingleWarn=false` and without. `odd` looks types up by name, and
+  so does the package it uses. It works on .NET, and stops when it is trimmed or
+  compiled.
+
+```bash
+cargo run -p binmap-eval -- dgml corpus/dotnet/native/Shop.codegen.dgml.xml --why Shop.Prices.Table.At
+cargo run -p binmap-eval -- trim-warnings corpus/dotnet/native/each-place.log
+```

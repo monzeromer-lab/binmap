@@ -11,13 +11,20 @@
 //! annotation or the source-generator alternative" is well-grounded and
 //! actionable, and needs no model to produce.
 //!
-//! One setting matters enough to name: by default these are **aggregated per
-//! assembly**, which collapses forty sites into one line and makes them
-//! unactionable. `<TrimmerSingleWarn>false</TrimmerSingleWarn>` turns that
-//! off, and a project without it gets told so rather than getting a short and
-//! useless list.
+//! One setting matters enough to name: by default the ones inside a package
+//! are **one line for the whole package**, which says nothing about where.
+//! `-p:TrimmerSingleWarn=false` turns that off, and a log without it says so.
+//!
+//! Two tools write these. The C# compiler warns about your source, and then
+//! the trimmer or the native compiler warns about the whole program, in its
+//! own words: `path(5): Trim analysis warning IL2057: Where: message`. What
+//! both saw is listed once.
 
 use serde::{Deserialize, Serialize};
+
+/// The codes that stand for everything found in one package.
+const ONE_FOR_ALL_TRIM: &str = "IL2104";
+const ONE_FOR_ALL_AOT: &str = "IL3053";
 
 /// What kind of problem a warning describes.
 /// Ordered so `Aot > Trim`: one breaks the build's output and the other makes
@@ -26,11 +33,8 @@ use serde::{Deserialize, Serialize};
 pub enum Kind {
     /// `IL2xxx`: trimming cannot prove this is safe.
     Trim,
-    /// `IL3xxx`: AOT cannot compile this at all.
-    ///
-    /// Worse than a trim warning, and worth separating: a trim warning means
-    /// the output may be larger or may break at runtime, and an AOT one means
-    /// the build does not work.
+    /// `IL3xxx`: this may need code that a native program cannot make while
+    /// it runs. It is built all the same, and fails there if it does.
     Aot,
 }
 
@@ -61,8 +65,8 @@ impl Kind {
                  happens in production, not at build time."
             }
             Kind::Aot => {
-                "AOT cannot compile this. Unlike a trim warning it is not a size question — the \
-                 published binary will fail at the point this runs."
+                "This can need code that a native program cannot make while it runs. The build \
+                 succeeds, and the program fails at this point if it does need it."
             }
         }
     }
@@ -80,6 +84,8 @@ pub struct Warning {
     pub message: String,
     /// The member it is about, where the message names one.
     pub member: Option<String>,
+    /// The method it is in, which is all there is for one in a package.
+    pub within: Option<String>,
 }
 
 impl Warning {
@@ -104,19 +110,17 @@ impl Warning {
                  is usually a source-generated alternative — `JsonSerializerContext` for \
                  System.Text.Json is the common one."
             }
-            "IL3053" => {
-                "AOT analysis found a pattern it cannot compile. The message names it; there is \
-                 rarely an annotation that helps, so this normally means changing the approach."
+            ONE_FOR_ALL_TRIM | ONE_FOR_ALL_AOT => {
+                "This is one line for everything in that package. Publish with \
+                 -p:TrimmerSingleWarn=false to see each place, and look for a newer version of \
+                 the package that supports trimming."
             }
             _ => match self.kind {
                 Kind::Trim => {
                     "Trimming cannot follow this statically. `DynamicallyAccessedMembers` or a \
                      source generator are the two routes."
                 }
-                Kind::Aot => {
-                    "AOT cannot compile this. A source-generated alternative is the usual \
-                     replacement."
-                }
+                Kind::Aot => "A source-generated alternative is the usual replacement.",
             },
         }
     }
@@ -126,12 +130,13 @@ impl Warning {
         let location = match (&self.file, self.line) {
             (Some(file), Some(line)) => {
                 let short = file.rsplit(['/', '\\']).next().unwrap_or(file);
-                format!("{short}:{line}")
+                format!("at {short}:{line}")
             }
-            (Some(file), None) => file.clone(),
-            _ => "<no location>".to_string(),
+            (Some(file), None) => format!("at {file}"),
+            // One in a package has no line of anybody's source.
+            _ => format!("in {}", self.within.as_deref().unwrap_or("a package")),
         };
-        format!("{} [{}] at {location}: {}", self.code, self.kind.label(), self.message)
+        format!("{} [{}] {location}: {}", self.code, self.kind.label(), self.message)
     }
 }
 
@@ -141,11 +146,7 @@ pub struct Warnings {
     /// AOT warnings first, then trim: one breaks the build's output and the
     /// other makes it bigger.
     pub warnings: Vec<Warning>,
-    /// Whether the warnings look aggregated per assembly.
-    ///
-    /// `§5`: the default collapses every site in an assembly into one line.
-    /// A project that has not turned it off gets a short, useless list, and
-    /// saying so is more useful than showing it.
+    /// Whether some are one line for a whole package (`§5`).
     pub looks_aggregated: bool,
 }
 
@@ -154,8 +155,8 @@ impl Warnings {
         self.warnings.iter().filter(|warning| warning.kind == kind).collect()
     }
 
-    /// Whether anything here stops the build working at all.
-    pub fn blocks_aot(&self) -> bool {
+    /// Whether a native build can fail where one of these runs.
+    pub fn has_aot(&self) -> bool {
         self.warnings.iter().any(|warning| warning.kind == Kind::Aot)
     }
 
@@ -165,68 +166,73 @@ impl Warnings {
         let mut line = format!("{aot} AOT warnings and {trim} trim warnings");
         if self.looks_aggregated {
             line.push_str(
-                ". These look aggregated per assembly, which collapses every site into one \
-                 line. Set `<TrimmerSingleWarn>false</TrimmerSingleWarn>` to get the sites.",
+                ". Some are one line for a whole package. Publish with \
+                 -p:TrimmerSingleWarn=false to see each place.",
             );
         }
         line
     }
 }
 
-/// Read warnings out of MSBuild's output.
-///
-/// The format is `path(line,col): warning ILxxxx: message`, which MSBuild has
-/// emitted unchanged for long enough to rely on — and a line that does not
-/// match is skipped rather than guessed at, because a build log contains
-/// plenty that is not a warning.
+/// Read warnings out of MSBuild's output. A line that is not one is skipped:
+/// a build log has plenty of those.
 pub fn parse(output: &str) -> Warnings {
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<Warning> = Vec::new();
 
     for line in output.lines() {
-        let Some((location, rest)) = line.split_once(": warning ") else { continue };
-        let Some((code, message)) = rest.split_once(':') else { continue };
-        let code = code.trim();
-        let Some(kind) = Kind::of(code) else { continue };
+        let Some((before, rest)) = line.split_once("warning IL") else { continue };
+        // The trimmer and the native compiler say which of them it was.
+        let whole =
+            ["Trim analysis ", "AOT analysis "].iter().find_map(|said| before.strip_suffix(said));
+        let Some(location) = whole.unwrap_or(before).trim_end().strip_suffix(':') else { continue };
+        let Some((number, message)) = rest.split_once(':') else { continue };
+        let code = format!("IL{}", number.trim());
+        let Some(kind) = Kind::of(&code) else { continue };
 
-        // `path(line,col)` — and the parenthesis is optional, because a
-        // warning about a whole assembly has no line.
-        let (file, line_number, column) = match location.rsplit_once('(') {
-            Some((path, position)) => {
-                let position = position.trim_end_matches(')');
-                let (line_number, column) = match position.split_once(',') {
-                    Some((line_number, column)) => (line_number.parse().ok(), column.parse().ok()),
-                    None => (position.parse().ok(), None),
-                };
-                (Some(path.trim().to_string()), line_number, column)
-            }
-            None => (Some(location.trim().to_string()).filter(|p| !p.is_empty()), None, None),
-        };
-
-        // MSBuild appends `[/path/to/the.csproj]` to every warning in a
-        // multi-project build. It is the same on every line, so it is noise
-        // in a list and carries nothing the file path does not.
+        let (file, line, column) = place(location.trim());
+        // `[/path/to/the.csproj]` ends those that go through MSBuild.
         let message = message.trim();
         let message = match message.rfind(" [") {
             Some(at) if message.ends_with(']') => message[..at].trim(),
             _ => message,
-        }
-        .to_string();
-        warnings.push(Warning {
-            code: code.to_string(),
+        };
+        let (within, message) = match message.split_once(": ") {
+            Some((within, message)) if whole.is_some() => (Some(within.to_string()), message),
+            _ => (None, message),
+        };
+        let found = Warning {
+            member: member_in(message),
+            message: message.to_string(),
+            code,
             kind,
             file,
-            line: line_number,
+            line,
             column,
-            member: member_in(&message),
-            message,
+            within,
+        };
+
+        let same = warnings.iter_mut().find(|known| match found.line {
+            // The second to see one gives another column, or none.
+            Some(_) => {
+                (&known.code, &known.file, known.line) == (&found.code, &found.file, found.line)
+                    && (found.within.is_some() || known.column == found.column)
+            }
+            None => {
+                (&known.code, &known.file, &known.within, &known.message)
+                    == (&found.code, &found.file, &found.within, &found.message)
+            }
         });
+        match same {
+            Some(known) => known.within = known.within.take().or(found.within),
+            None => warnings.push(found),
+        }
     }
 
-    // A warning with no line, where others have them, is the aggregated form.
-    let without_lines = warnings.iter().filter(|warning| warning.line.is_none()).count();
-    let looks_aggregated = !warnings.is_empty() && without_lines == warnings.len();
+    let looks_aggregated = warnings
+        .iter()
+        .any(|warning| [ONE_FOR_ALL_TRIM, ONE_FOR_ALL_AOT].contains(&warning.code.as_str()));
 
-    // AOT first: one breaks the output, the other makes it bigger.
+    // AOT first: one can stop the program, the other mostly makes it bigger.
     warnings.sort_by(|left, right| {
         left.kind
             .cmp(&right.kind)
@@ -236,6 +242,19 @@ pub fn parse(output: &str) -> Warnings {
     });
 
     Warnings { warnings, looks_aggregated }
+}
+
+/// `path(line,column)`, of which everything but the path may be missing. A
+/// tool gives its own name where it knows no file.
+fn place(location: &str) -> (Option<String>, Option<u32>, Option<u32>) {
+    if ["", "ILC", "ILLink"].contains(&location) {
+        return (None, None, None);
+    }
+    let position = location.strip_suffix(')').and_then(|rest| rest.rsplit_once('('));
+    let Some((path, position)) = position else { return (Some(location.into()), None, None) };
+    let mut numbers = position.split(',').map(|number| number.trim().parse().ok());
+    let (line, column) = (numbers.next().flatten(), numbers.next().flatten());
+    (Some(path.trim().to_string()), line, column)
 }
 
 /// The member a warning is about, where the message names one.

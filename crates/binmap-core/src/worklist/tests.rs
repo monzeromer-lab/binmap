@@ -441,3 +441,50 @@ fn visitors_are_not_given_up_for_next_to_nothing() {
     sweep.measured[0].size_bytes = Some(60_000);
     assert_eq!(found(&sweep), "settings-fewer-browsers");
 }
+
+/// Ways to publish a program that carries .NET today.
+fn ways(tests: GateResult) -> SweepSummary {
+    let way = |id: &str, size, flags: &str, tests| {
+        let shape = ("publish".to_string(), id.to_string());
+        Measurement { flags: flags.into(), settings: vec![shape], ..built(id, size, tests) }
+    };
+    let mut sweep = sweep(vec![
+        way("self-contained", 82_700_000, "", tests.clone()),
+        way("framework-dependent", 99_000, "--no-self-contained", tests.clone()),
+        way("trimmed", 24_000_000, "-p:PublishTrimmed=true", tests),
+    ]);
+    sweep.product = Product::Folder;
+    sweep.baseline_bytes = Some(82_700_000);
+    for build in &mut sweep.measured {
+        build.size_delta = build.size_bytes.map(|size| size as i64 - 82_700_000);
+    }
+    sweep
+}
+
+#[test]
+fn needing_dotnet_installed_is_not_a_better_way_to_carry_it() {
+    let not_run = GateResult::Skipped { reason: "there is none".into() };
+    let mut sweep = ways(not_run);
+    let found = settings(&sweep, None);
+    assert_eq!(found[0].id, "settings-trimmed");
+    assert_eq!(found[0].proof, Proof::Untried);
+    assert!(found[0].cost.contains("Nothing has run this build"), "{}", found[0].cost);
+
+    // Somebody who does not carry it today may like another of those.
+    sweep.measured[0].settings[0].1 = "framework-dependent".into();
+    assert_eq!(settings(&sweep, None)[0].id, "settings-framework-dependent");
+}
+
+#[test]
+fn a_way_to_publish_is_proven_by_the_users_own_check() {
+    let sweep = ways(GateResult::Passed);
+    let found = settings(&sweep, None);
+    assert_eq!(found[0].proof, Proof::ByHand);
+    assert!(!found[0].cost.contains("Nothing has run"), "{}", found[0].cost);
+
+    let mut sweep = ways(GateResult::Failed);
+    sweep.measured[0].gates.outcomes.clear();
+    let found = settings(&sweep, None);
+    assert_eq!(found[0].proof, Proof::Failed(Gate::TestsPass));
+    assert!(!found[0].cost.contains("Nothing has run"), "{}", found[0].cost);
+}

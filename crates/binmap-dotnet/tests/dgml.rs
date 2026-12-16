@@ -1,74 +1,54 @@
-//! The ILC dependency graph (`TOOLING-DOTNET §2`).
+//! The graph the native compiler writes (`TOOLING-DOTNET §2`).
 //!
-//! The DGML here is hand-written to the documented shape, and that is stated
-//! rather than hidden: there is no .NET SDK on this machine, so it has not
-//! been read against real ILC output. `§2` warns the schema "has changed
-//! across .NET versions and is not covered by a compatibility guarantee",
-//! which is why the reader ignores unknown attributes and refuses a shape it
-//! does not recognise instead of producing a graph with holes in it.
+//! `corpus/dotnet/native/Shop.codegen.dgml.xml` is cut from what SDK 10.0.405
+//! wrote about the corpus program: the shortest way to everything that came
+//! from its two libraries, as it was written. The graphs spelled out here are
+//! for what that piece does not have in it.
 
-use binmap_dotnet::dgml::read;
+use binmap_dotnet::dgml::{Graph, read};
 
-/// A small graph in DGML's documented shape.
-///
-/// `Main` is the root; it calls `Serialize`, which reflects over `Widget`,
-/// which is why `Widget` survived trimming. That chain is the question the
-/// whole feature exists to answer.
-const GRAPH: &str = r#"<?xml version="1.0" encoding="utf-8"?>
-<DirectedGraph xmlns="http://schemas.microsoft.com/vs/2009/dgml">
-  <Nodes>
-    <Node Id="1" Label="App.Program::Main()" />
-    <Node Id="2" Label="App.Serializer::Serialize(System.Object)" />
-    <Node Id="3" Label="App.Models.Widget" />
-    <Node Id="4" Label="App.Models.Widget::.ctor()" />
-    <Node Id="5" Label="App.Unused::Never()" />
-  </Nodes>
-  <Links>
-    <Link Source="1" Target="2" Label="Direct Call" />
-    <Link Source="2" Target="3" Label="Reflection" />
-    <Link Source="3" Target="4" Label="Constructed Type" />
-  </Links>
-</DirectedGraph>"#;
-
-#[test]
-fn nodes_and_links_are_read_with_their_managed_names() {
-    // §2: "full managed names, no demangling required" — the whole reason for
-    // reading the compiler's accounting rather than the symbol table.
-    let graph = read(GRAPH.as_bytes()).expect("a documented DGML shape");
-
-    assert_eq!(graph.items.len(), 5);
-    assert_eq!(graph.reasons.len(), 3);
-    assert_eq!(graph.items["3"].label, "App.Models.Widget");
-    assert!(graph.describe().contains("5 items"), "{}", graph.describe());
+fn shop() -> Graph {
+    let file = "../../corpus/dotnet/native/Shop.codegen.dgml.xml";
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+    read(&std::fs::read(path).unwrap()).expect("a real one is read")
 }
 
 #[test]
-fn why_an_item_is_in_the_binary_is_the_chain_from_a_root() {
-    // The differentiator. DWARF says what is in a binary and cannot say why.
-    let graph = read(GRAPH.as_bytes()).unwrap();
-
-    let chain = graph.why("3").expect("Widget is reachable");
-    assert_eq!(chain.len(), 2, "Main → Serialize → Widget");
-    assert_eq!(chain[0].from, "1");
-    assert_eq!(chain[1].because, "Reflection", "ILC's own word for it");
-
-    let explained = graph.explain("3");
-    assert!(explained.contains("App.Program::Main"), "{explained}");
-    assert!(explained.contains("Reflection"), "{explained}");
-    assert!(explained.contains("App.Models.Widget"), "{explained}");
+fn something_is_found_by_the_name_it_has_in_the_source() {
+    let shop = shop();
+    let names = |wanted: &str| -> Vec<String> {
+        shop.find(wanted).iter().map(|item| item.label.clone()).collect()
+    };
+    assert_eq!(names("Shop.Prices.Table.At")[0], "Prices_Shop_Prices_Table__At");
+    assert_eq!(names("Reflection"), ["Reflection"], "a whole label is only itself");
+    // Part of a word is not the word.
+    assert!(names("Prices.Tab").is_empty());
+    assert!(names("").is_empty());
+    assert!(names("::").is_empty());
 }
 
 #[test]
-fn a_root_is_why_other_things_are_here_rather_than_the_other_way_round() {
-    let graph = read(GRAPH.as_bytes()).unwrap();
+fn why_something_is_there_is_the_way_to_it_from_a_root() {
+    let shop = shop();
+    let id = &shop.find("Shop.Prices.Table.At")[0].id;
+    let said = shop.explain(id);
+    assert!(said.starts_with("Reflection\n"), "{said}");
+    assert!(said.contains("Reflectable method: [Shop]Program.<Main>(string[])"), "{said}");
+    assert!(said.ends_with("──reloc──> Prices_Shop_Prices_Table__At"), "{said}");
+    // It is only kept because a type is made and its interface is used. The
+    // compiler has an item for the two, and nobody knows what that is.
+    assert!(said.contains("──only together with──> VirtualMethodUse [Shop]Till+<Lines>"), "{said}");
+    assert!(!said.contains("Primary"), "{said}");
+}
 
-    let roots = graph.roots();
-    let root_ids: Vec<&str> = roots.iter().map(|item| item.id.as_str()).collect();
-    assert!(root_ids.contains(&"1"), "Main is a root: {root_ids:?}");
-    assert!(root_ids.contains(&"5"), "so is an item nothing references");
-
-    assert!(graph.why("1").expect("a root").is_empty());
-    assert!(graph.explain("1").contains("is a root"), "{}", graph.explain("1"));
+#[test]
+fn a_root_is_why_other_things_are_here() {
+    let shop = shop();
+    assert_eq!(shop.roots().len(), 17, "as many as the whole graph has");
+    let root = &shop.find("Reflection")[0].id;
+    assert!(shop.why(root).unwrap().is_empty());
+    assert!(shop.explain(root).contains("is a root"));
+    assert!(!shop.kept_by(root).is_empty());
 }
 
 #[test]
@@ -112,16 +92,6 @@ fn a_cycle_does_not_hang_the_explanation() {
 
     assert!(graph.why("c").is_some());
     assert!(graph.why("nothing-like-this").is_none());
-}
-
-#[test]
-fn what_an_item_keeps_is_the_other_direction() {
-    // "What would removing this save" — an upper bound, because something
-    // else may keep the same item.
-    let graph = read(GRAPH.as_bytes()).unwrap();
-    let kept = graph.kept_by("2");
-    assert_eq!(kept.len(), 1);
-    assert_eq!(kept[0].label, "App.Models.Widget");
 }
 
 #[test]
@@ -189,12 +159,4 @@ fn a_link_with_no_label_says_referenced_rather_than_inventing_a_reason() {
     )
     .unwrap();
     assert_eq!(graph.reasons[0].because, "referenced");
-}
-
-#[test]
-fn a_managed_name_yields_its_namespace_and_whether_it_is_a_method() {
-    let graph = read(GRAPH.as_bytes()).unwrap();
-    assert_eq!(graph.items["1"].namespace(), Some("App"));
-    assert!(graph.items["1"].is_a_method());
-    assert!(!graph.items["3"].is_a_method(), "Widget is a type");
 }

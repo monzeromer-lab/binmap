@@ -22,9 +22,12 @@
 //! structured accounting already, and the mangling is not a stable interface.
 
 pub mod assembly;
+pub mod bundle;
 pub mod configuration;
 pub mod dgml;
+pub mod native;
 pub mod project;
+pub mod publish;
 pub mod published;
 pub mod warnings;
 

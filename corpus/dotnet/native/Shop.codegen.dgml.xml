@@ -1,0 +1,100 @@
+<?xml version="1.0" encoding="utf-8"?>
+<DirectedGraph xmlns="http://schemas.microsoft.com/vs/2009/dgml">
+ <Nodes>
+  <Node Id="502" Label="__NONGCSTATICSPhrases_Phrases_Phrase" />
+  <Node Id="855" Label="__DelegateCtor_S_P_CoreLib_System_Delegate__InitializeClosedInstance__Shop_Till___c___Lines_b__0_0" />
+  <Node Id="14015" Label="_ZTV30Prices_Shop_Prices_Table_Entry constructed" />
+  <Node Id="14018" Label="_ZTV21Shop_Till__Lines_d__0 constructed" />
+  <Node Id="14042" Label="_ZTV28S_P_CoreLib_System_Exception constructed" />
+  <Node Id="16873" Label="Phrases_Phrases_Phrase___cctor" />
+  <Node Id="16874" Label="Prices_Shop_Prices_Table__At" />
+  <Node Id="16875" Label="Prices_Shop_Prices_Table_Entry__ToString" />
+  <Node Id="16876" Label="Shop_Program___Main__" />
+  <Node Id="16877" Label="Shop_Program___Main_" />
+  <Node Id="16878" Label="Shop_Program___Main___d__0__MoveNext" />
+  <Node Id="16879" Label="Shop_Till___c___Lines_b__0_0" />
+  <Node Id="16881" Label="Shop_Till__Lines_d__0__MoveNext" />
+  <Node Id="16883" Label="Shop_Till__Lines_d__0__System_Collections_Generic_IAsyncEnumerator_System_String__MoveNextAsync" />
+  <Node Id="17087" Label="S_P_CoreLib_System_AppContext__OnUnhandledException" />
+  <Node Id="17334" Label="S_P_CoreLib_System_Exception__AppendExceptionStackFrame" />
+  <Node Id="17339" Label="S_P_CoreLib_System_Exception__get_Message" />
+  <Node Id="22667" Label="S_P_CoreLib_System_Runtime_CompilerServices_AsyncMethodBuilderCore__Start&lt;Shop_Program___Main___d__0&gt;" />
+  <Node Id="22965" Label="S_P_CoreLib_System_Runtime_CompilerServices_AsyncMethodBuilderCore__Start&lt;System___Canon&gt;" />
+  <Node Id="28861" Label="Reflectable type: [Prices]Shop.Prices.Table+Entry" />
+  <Node Id="28928" Label="Reflectable method: [Shop]Program.&lt;Main&gt;(string[])" />
+  <Node Id="29626" Label="VirtualMethodUse [S.P.CoreLib]System.Exception.get_Message()" />
+  <Node Id="29666" Label="VirtualMethodUse object.ToString()" />
+  <Node Id="30070" Label="__InterfaceDispatchCell_S_P_CoreLib_System_Collections_Generic_IAsyncEnumerator_1&lt;String&gt;__MoveNextAsync_Shop_Program___Main___d__0__MoveNext" />
+  <Node Id="30089" Label="VirtualMethodUse [S.P.CoreLib]System.Collections.Generic.IAsyncEnumerator`1&lt;string&gt;.MoveNextAsync()" />
+  <Node Id="30105" Label="VirtualMethodUse [Shop]Till+&lt;Lines&gt;d__0.System.Collections.Generic.IAsyncEnumerator&lt;System.String&gt;.MoveNextAsync()" />
+  <Node Id="30897" Label="__InterfaceDispatchCell_S_P_CoreLib_System_Runtime_CompilerServices_IAsyncStateMachine__MoveNext_S_P_CoreLib_System_Runtime_CompilerServices_AsyncMethodBuilderCore__Start&lt;System___Canon&gt;" />
+  <Node Id="30937" Label="VirtualMethodUse [S.P.CoreLib]System.Runtime.CompilerServices.IAsyncStateMachine.MoveNext()" />
+  <Node Id="30939" Label="VirtualMethodUse [Shop]Till+&lt;Lines&gt;d__0.MoveNext()" />
+  <Node Id="39607" Label="ReadyToRunHeader is always generated" />
+  <Node Id="39608" Label="ModulesSection is always generated" />
+  <Node Id="39609" Label="GC StaticsRegion is always generated" />
+  <Node Id="39610" Label="ThreadStaticsRegion is always generated" />
+  <Node Id="39611" Label="EagerCctorTable is always generated" />
+  <Node Id="39612" Label="TypeManagerIndirection is always generated" />
+  <Node Id="39613" Label="FrozenSegmentRegion is always generated" />
+  <Node Id="39614" Label="Interface dispatch cell section is always generated" />
+  <Node Id="39615" Label="Module initializer list is always generated" />
+  <Node Id="39616" Label="Inlined threadstatics are used if present" />
+  <Node Id="39617" Label="Startup Code Main Method" />
+  <Node Id="39618" Label="Runtime configuration" />
+  <Node Id="39619" Label="ISA support flags" />
+  <Node Id="39620" Label="Runtime export" />
+  <Node Id="39621" Label="Native callable" />
+  <Node Id="39622" Label="Invalid IL insurance" />
+  <Node Id="39623" Label="Reflection" />
+  <Node Id="41779" Label="(_ZTV30Prices_Shop_Prices_Table_Entry constructed, VirtualMethodUse object.ToString())" />
+  <Node Id="41781" Label="(_ZTV21Shop_Till__Lines_d__0 constructed, VirtualMethodUse [Shop]Till+&lt;Lines&gt;d__0.MoveNext())" />
+  <Node Id="41783" Label="(_ZTV21Shop_Till__Lines_d__0 constructed, VirtualMethodUse [Shop]Till+&lt;Lines&gt;d__0.System.Collections.Generic.IAsyncEnumerator&lt;System.String&gt;.MoveNextAsync())" />
+  <Node Id="41972" Label="(_ZTV28S_P_CoreLib_System_Exception constructed, VirtualMethodUse [S.P.CoreLib]System.Exception.get_Message())" />
+  <Node Id="44890" Label="(_ZTV21Shop_Till__Lines_d__0 constructed, VirtualMethodUse [S.P.CoreLib]System.Collections.Generic.IAsyncEnumerator`1&lt;string&gt;.MoveNextAsync())" />
+  <Node Id="45065" Label="(_ZTV21Shop_Till__Lines_d__0 constructed, VirtualMethodUse [S.P.CoreLib]System.Runtime.CompilerServices.IAsyncStateMachine.MoveNext())" />
+ </Nodes>
+ <Links>
+  <Link Source="16878" Target="502" Reason="reloc" Stroke="#FF0000" />
+  <Link Source="16881" Target="855" Reason="reloc" Stroke="#FF0000" />
+  <Link Source="28861" Target="14015" Reason="Reflection target" Stroke="#FF0000" />
+  <Link Source="16878" Target="14018" Reason="reloc" Stroke="#FF0000" />
+  <Link Source="17334" Target="14042" Reason="reloc" Stroke="#FF0000" />
+  <Link Source="502" Target="16873" Reason="reloc" Stroke="#FF0000" />
+  <Link Source="16879" Target="16874" Reason="reloc" Stroke="#FF0000" />
+  <Link Source="14015" Target="41779" Reason="Primary" Stroke="#00FF00" />
+  <Link Source="29666" Target="41779" Reason="Secondary" Stroke="#00FF00" />
+  <Link Source="41779" Target="16875" Reason="Virtual method" Stroke="#0000FF" />
+  <Link Source="16877" Target="16876" Reason="reloc" Stroke="#FF0000" />
+  <Link Source="28928" Target="16877" Reason="Body of a reflectable method" Stroke="#FF0000" />
+  <Link Source="22667" Target="16878" Reason="reloc" Stroke="#FF0000" />
+  <Link Source="855" Target="16879" Reason="reloc" Stroke="#FF0000" />
+  <Link Source="14018" Target="41781" Reason="Primary" Stroke="#00FF00" />
+  <Link Source="30939" Target="41781" Reason="Secondary" Stroke="#00FF00" />
+  <Link Source="41781" Target="16881" Reason="Virtual method" Stroke="#0000FF" />
+  <Link Source="14018" Target="41783" Reason="Primary" Stroke="#00FF00" />
+  <Link Source="30105" Target="41783" Reason="Secondary" Stroke="#00FF00" />
+  <Link Source="41783" Target="16883" Reason="Virtual method" Stroke="#0000FF" />
+  <Link Source="39620" Target="17087" Reason="" />
+  <Link Source="39620" Target="17334" Reason="" />
+  <Link Source="14042" Target="41972" Reason="Primary" Stroke="#00FF00" />
+  <Link Source="29626" Target="41972" Reason="Secondary" Stroke="#00FF00" />
+  <Link Source="41972" Target="17339" Reason="Virtual method" Stroke="#0000FF" />
+  <Link Source="16876" Target="22667" Reason="reloc" Stroke="#FF0000" />
+  <Link Source="16883" Target="22965" Reason="reloc" Stroke="#FF0000" />
+  <Link Source="39623" Target="28861" Reason="" />
+  <Link Source="39623" Target="28928" Reason="" />
+  <Link Source="17087" Target="29626" Reason="Virtual method call" Stroke="#FF0000" />
+  <Link Source="17339" Target="29666" Reason="Virtual method call" Stroke="#FF0000" />
+  <Link Source="16878" Target="30070" Reason="reloc" Stroke="#FF0000" />
+  <Link Source="30070" Target="30089" Reason="Interface method use" Stroke="#FF0000" />
+  <Link Source="14018" Target="44890" Reason="Primary" Stroke="#00FF00" />
+  <Link Source="30089" Target="44890" Reason="Secondary" Stroke="#00FF00" />
+  <Link Source="44890" Target="30105" Reason="Interface method" Stroke="#0000FF" />
+  <Link Source="22965" Target="30897" Reason="reloc" Stroke="#FF0000" />
+  <Link Source="30897" Target="30937" Reason="Interface method use" Stroke="#FF0000" />
+  <Link Source="14018" Target="45065" Reason="Primary" Stroke="#00FF00" />
+  <Link Source="30937" Target="45065" Reason="Secondary" Stroke="#00FF00" />
+  <Link Source="45065" Target="30939" Reason="Interface method" Stroke="#0000FF" />
+ </Links>
+</DirectedGraph>

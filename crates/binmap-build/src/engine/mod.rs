@@ -37,7 +37,7 @@ use binmap_core::facade::{
 };
 use binmap_core::finding::Finding;
 use binmap_core::tool::ToolRunner;
-use binmap_core::traits::{BuildSystem, MeasurementSource, Target};
+use binmap_core::traits::{BuildSystem, MeasurementSource, Target, TargetFamily};
 use binmap_measure::HyperfineBenchmark;
 use binmap_session::SessionStore;
 use binmap_session::artifact::{SessionArtifact, TargetMetadata};
@@ -83,6 +83,8 @@ struct Inner {
     profiles: Mutex<BTreeMap<String, profile::History>>,
     /// The last sweep of each page.
     pages: Mutex<BTreeMap<String, web::PageSweep>>,
+    /// The last comparison of ways to publish, by target.
+    published: Mutex<BTreeMap<String, SweepSummary>>,
     /// The last change we made to the user's manifest.
     written: Mutex<Option<Written>>,
     next_run: AtomicU64,
@@ -216,6 +218,7 @@ impl BinmapEngine {
                 watched: Mutex::new(BTreeMap::new()),
                 profiles: Mutex::new(BTreeMap::new()),
                 pages: Mutex::default(),
+                published: Mutex::default(),
                 written: Mutex::new(None),
                 next_run: AtomicU64::new(0),
                 restored: Mutex::new(BTreeSet::new()),
@@ -319,6 +322,11 @@ impl BinmapEngine {
         }
         if let Some(Ok(page)) = outcome.artifact.run_state::<web::PageSweep>(kept::PAGE_SWEEP) {
             self.inner.pages.lock().expect("pages poisoned").insert(target_id.to_string(), page);
+            adopted += 1;
+        }
+        if let Some(Ok(sweep)) = outcome.artifact.run_state::<SweepSummary>(kept::PUBLISH_SWEEP) {
+            let mut published = self.inner.published.lock().expect("published poisoned");
+            published.insert(target_id.to_string(), sweep);
             adopted += 1;
         }
         // Each target's session has its own copy of this. Only the one that
@@ -849,6 +857,9 @@ impl Inner {
         if target.capabilities.is_a_page() {
             return self.run_page_sweep(run, target, events, cancellation);
         }
+        if target.family == TargetFamily::CSharp {
+            return self.run_publish_sweep(run, target, events, cancellation);
+        }
         let mut state =
             self.runs.lock().expect("runs poisoned").get(&run).cloned().unwrap_or_else(|| {
                 let matrix = self.config.read().expect("config poisoned").matrix.clone();
@@ -995,7 +1006,7 @@ impl Inner {
         if target.capabilities.is_a_page() {
             return self.run_page_size(run, target, events, cancellation);
         }
-        if target.family == binmap_core::TargetFamily::CSharp {
+        if target.family == TargetFamily::CSharp {
             return self.run_published_size(run, target, events, cancellation);
         }
         let analysis = crate::attribute::SizeAnalysis {
@@ -1201,6 +1212,9 @@ impl Inner {
         if let Some(page) = self.pages.lock().expect("pages poisoned").get(target) {
             artifact = artifact.with_run(kept::PAGE_SWEEP, kept::PAGE_SWEEP, page)?;
         }
+        if let Some(sweep) = self.published.lock().expect("published poisoned").get(target) {
+            artifact = artifact.with_run(kept::PUBLISH_SWEEP, kept::PUBLISH_SWEEP, sweep)?;
+        }
         Ok(artifact)
     }
 
@@ -1374,10 +1388,10 @@ impl Engine for BinmapEngine {
                 // The noise floor is measured as the baseline of any sweep, so
                 // asking for it alone is a sweep with an empty matrix.
                 let target = self.inner.target_by_id(&target)?;
-                if target.capabilities.is_a_page() {
+                if target.capabilities.is_read_as_built() {
                     return Err(Error::Other(
-                        "a page is not timed by its build settings, so there is no noise to \
-                         measure for them"
+                        "only Rust programs are timed by their build settings, so there is no \
+                         noise to measure for this"
                             .into(),
                     ));
                 }
@@ -1647,7 +1661,8 @@ impl Engine for BinmapEngine {
             }
             sweep
         });
-        runs.chain(pages).collect()
+        let published = self.inner.published.lock().expect("published poisoned");
+        runs.chain(pages).chain(published.values().cloned()).collect()
     }
 
     fn trust_tier(&self) -> TrustTier {
@@ -1811,6 +1826,13 @@ impl Engine for BinmapEngine {
         if self.inner.target_by_id(target).is_ok_and(|t| t.capabilities.is_a_page()) {
             return Err(Error::Other(
                 "Binmap does not write to package.json. Change your build script yourself".into(),
+            ));
+        }
+        if self.inner.target_by_id(target).is_ok_and(|t| t.family == TargetFamily::CSharp) {
+            return Err(Error::Other(
+                "Binmap does not write to a .csproj. Put the settings there yourself, or publish \
+                 with the command"
+                    .into(),
             ));
         }
         let (manifest, profile) = self.inner.manifest();

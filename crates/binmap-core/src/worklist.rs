@@ -625,17 +625,25 @@ fn slower(profile: &ProfileReport) -> Vec<Case> {
 
 /// The smallest build that passed, and the smaller one that did not.
 fn settings(sweep: &SweepSummary, applied: Option<&str>) -> Vec<Case> {
+    // Leaving out .NET makes a folder small by asking for it somewhere else.
+    // That is for who ships it to choose, and not a better way to do the same.
+    let needs_net = |m: &Measurement| {
+        m.settings.iter().any(|(axis, value)| axis == "publish" && value == "framework-dependent")
+    };
+    let today = sweep.measured.iter().find(|m| m.flags.is_empty());
+    let as_before = |m: &&Measurement| !needs_net(m) || today.is_none_or(needs_net);
     let smallest = |passing: bool| {
         sweep
             .measured
             .iter()
+            .filter(as_before)
             .filter(|m| m.built && m.passed() == passing)
             .filter(|m| m.size_delta.is_some_and(|delta| delta < 0))
             .min_by_key(|m| m.size_bytes)
     };
     let worth_it = |m: &&Measurement| match sweep.product {
         Product::Program => true,
-        Product::Page => {
+        Product::Page | Product::Folder => {
             let whole = sweep.baseline_bytes.unwrap_or(0) as f64;
             let saved = m.size_delta.unwrap_or(0).unsigned_abs();
             saved as f64 >= whole * WORTH_REBUILDING_SHARE
@@ -649,18 +657,20 @@ fn settings(sweep: &SweepSummary, applied: Option<&str>) -> Vec<Case> {
         sweep
             .measured
             .iter()
+            .filter(as_before)
             .filter(|m| m.built && m.passed() && m.size_delta.is_some_and(|delta| delta < 0))
             .filter(|m| m.size_bytes.is_some_and(|size| (size as f64) < limit))
             .min_by_key(|m| (m.gives_up.len(), m.size_bytes))
     };
     let best = smallest(true).filter(worth_it).and_then(|least| match sweep.product {
         Product::Program => Some(least),
-        Product::Page => nearly(least).filter(worth_it).or(Some(least)),
+        Product::Page | Product::Folder => nearly(least).filter(worth_it).or(Some(least)),
     });
     let proof = match sweep.product {
         Product::Program if best.is_some_and(|m| m.by_hand.is_some()) => Proof::ByHand,
         Product::Program => Proof::Proven,
-        Product::Page => Proof::Untried,
+        Product::Folder if best.is_some_and(was_tested) => Proof::ByHand,
+        Product::Page | Product::Folder => Proof::Untried,
     };
     let mut cases = Vec::new();
 
@@ -703,6 +713,11 @@ fn setting_case(sweep: &SweepSummary, m: &Measurement, proof: Proof) -> Case {
                         bytes(after)
                     )
                 }
+                Product::Folder => format!(
+                    "Everything it ships as is {} now and {} published this way.",
+                    bytes(before),
+                    bytes(after)
+                ),
                 Product::Page => format!(
                     "A first visit downloads {} of script and style with your build command, and \
                      {} with these settings.",
@@ -726,7 +741,14 @@ fn setting_case(sweep: &SweepSummary, m: &Measurement, proof: Proof) -> Case {
     let (group, title) = match &proof {
         Proof::Applied => (Group::Done, format!("Build settings that save {saved}")),
         Proof::Failed(_) => {
-            (Group::DidNotHold, format!("Smaller settings, but {}", failure_words(m)))
+            let smaller = match sweep.product {
+                Product::Folder => "Smaller another way",
+                _ => "Smaller settings",
+            };
+            (Group::DidNotHold, format!("{smaller}, but {}", failure_words(m)))
+        }
+        _ if sweep.product == Product::Folder => {
+            (Group::Better, format!("Publishing it another way saves {saved}"))
         }
         _ => (Group::Better, format!("Your build settings leave {saved} on the table")),
     };
@@ -737,7 +759,7 @@ fn setting_case(sweep: &SweepSummary, m: &Measurement, proof: Proof) -> Case {
         title,
         figure: signed_bytes(delta),
         unit: match (percent, sweep.product) {
-            (Some(percent), Product::Program) => percent,
+            (Some(percent), Product::Program | Product::Folder) => percent,
             (Some(percent), Product::Page) => format!("of the first download, {percent}"),
             (None, _) => "file size".into(),
         },
@@ -762,6 +784,11 @@ fn failure_words(m: &Measurement) -> &'static str {
     }
 }
 
+/// Whether the user's own check ran on this build and passed.
+fn was_tested(m: &Measurement) -> bool {
+    m.gates.outcome(Gate::TestsPass).is_some_and(|tests| tests.result == GateResult::Passed)
+}
+
 /// What a configuration gives up, from its own settings and measurements.
 pub fn cost_of(sweep: &SweepSummary, m: &Measurement) -> String {
     if !m.built {
@@ -770,6 +797,15 @@ pub fn cost_of(sweep: &SweepSummary, m: &Measurement) -> String {
     if sweep.product == Product::Page {
         let mut costs = m.gives_up.clone();
         costs.push("Nothing has run this build. Try the page before you ship it.".into());
+        return costs.join(" ");
+    }
+    if sweep.product == Product::Folder {
+        let mut costs = m.gives_up.clone();
+        let tests = m.gates.outcome(Gate::TestsPass).map(|tests| &tests.result);
+        if !matches!(tests, Some(GateResult::Passed | GateResult::Failed)) {
+            costs.push("Nothing has run this build. Try the program before you ship it.".into());
+        }
+        costs.extend(m.build_time_nanos.map(|took| format!("Building takes {}.", duration(took))));
         return costs.join(" ");
     }
     let set = |axis: &str| {
@@ -1009,6 +1045,7 @@ fn scores(readings: &Readings, can: &Capabilities) -> Vec<Score> {
                     note: match product {
                         Product::Program => "The file on disk".into(),
                         Product::Page => "Downloaded first, compressed".into(),
+                        Product::Folder => "Everything it ships as".into(),
                     },
                     better: None,
                     bars: None,
@@ -1063,7 +1100,11 @@ fn scores(readings: &Readings, can: &Capabilities) -> Vec<Score> {
                 }
             })
         });
-        scores.push(tests.unwrap_or_else(|| blank("Tests", "Run with the build settings")));
+        let how = match can.has(Capability::DeploymentSize) {
+            true => "Say how in [test] in binmap.toml",
+            false => "Run with the build settings",
+        };
+        scores.push(tests.unwrap_or_else(|| blank("Tests", how)));
     }
     if can.has(Capability::CrashAnalysis) {
         scores.push(match readings.crash {

@@ -1,44 +1,63 @@
 //! Trim and AOT warnings as findings (`TOOLING-DOTNET §5`).
 //!
-//! The lines are MSBuild's documented format. As with the DGML reader, there
-//! is no .NET SDK on this machine, so these are the shapes the documentation
-//! describes rather than ones observed from a real build — stated here rather
-//! than implied.
+//! The logs are what SDK 10.0.405 printed while it made `corpus/dotnet/odd`
+//! into a native program, with the folder it was in called `/odd`.
 
-use binmap_dotnet::warnings::{Kind, parse};
+use binmap_dotnet::warnings::{Kind, Warnings, parse};
 
-const BUILD_OUTPUT: &str = r#"
-Determining projects to restore...
-  App -> /home/x/App/bin/Release/net9.0/App.dll
-/home/x/App/Serializer.cs(42,13): warning IL2026: Using member 'System.Text.Json.JsonSerializer.Serialize(Object, Type)' which has 'RequiresUnreferencedCodeAttribute' can break functionality when trimming. [/home/x/App/App.csproj]
-/home/x/App/Serializer.cs(42,13): warning IL3050: Using member 'System.Text.Json.JsonSerializer.Serialize(Object, Type)' which has 'RequiresDynamicCodeAttribute' may break functionality when AOT compiling. [/home/x/App/App.csproj]
-/home/x/App/Plugins.cs(17,9): warning IL2057: Unrecognized value passed to the parameter 'typeName' of method 'System.Type.GetType(String)'. [/home/x/App/App.csproj]
-  App -> published
-Build succeeded.
-"#;
+const EACH_PLACE: &str = include_str!("../../../corpus/dotnet/native/each-place.log");
+const ONE_FOR_A_PACKAGE: &str = include_str!("../../../corpus/dotnet/native/one-for-a-package.log");
+
+fn places(found: &Warnings) -> Vec<(&str, Option<u32>)> {
+    found.warnings.iter().map(|one| (one.code.as_str(), one.line)).collect()
+}
 
 #[test]
-fn every_warning_becomes_a_finding_with_a_location() {
-    // §5: "a source location, a deterministic origin, and a known class of
-    // remedy" — the combination is what makes it actionable.
-    let warnings = parse(BUILD_OUTPUT);
-    assert_eq!(warnings.warnings.len(), 3, "{:?}", warnings.warnings);
-
-    for warning in &warnings.warnings {
-        assert!(warning.file.is_some(), "{warning:?}");
-        assert!(warning.line.is_some(), "{warning:?}");
-        assert!(!warning.remedy().is_empty(), "{} offers no remedy", warning.code);
-        assert!(!warning.message.is_empty());
+fn what_both_compilers_saw_is_listed_once() {
+    // Seven lines: three from the C# compiler, the same three from the native
+    // one, and one in a package that only the second looks into.
+    assert_eq!(EACH_PLACE.matches("warning IL").count(), 7);
+    let found = parse(EACH_PLACE);
+    assert_eq!(
+        places(&found),
+        [("IL3050", None), ("IL3050", Some(8)), ("IL2057", Some(5)), ("IL2026", Some(8))]
+    );
+    assert!(found.has_aot() && !found.looks_aggregated);
+    for warning in &found.warnings {
+        assert!(warning.within.is_some(), "{warning:?}");
+        assert!(!warning.message.contains(".csproj"), "{warning:?}");
+        assert!(!warning.remedy().is_empty());
+        assert_eq!(warning.describe().lines().count(), 1);
     }
 }
 
 #[test]
-fn aot_warnings_come_before_trim_ones() {
-    // One breaks the published binary and the other makes it bigger, so a
-    // list sorted the other way puts the survivable problem first.
-    let warnings = parse(BUILD_OUTPUT);
-    assert_eq!(warnings.warnings[0].kind, Kind::Aot, "{:?}", warnings.warnings[0]);
-    assert!(warnings.blocks_aot());
+fn one_in_a_package_says_which_method_it_is_in() {
+    let found = parse(EACH_PLACE);
+    let inside = &found.warnings[0];
+    assert_eq!(inside.file, None, "ILC is not a file");
+    assert_eq!(inside.within.as_deref(), Some("Loader.Plugins.ListOf(Type)"));
+    assert_eq!(inside.member.as_deref(), Some("System.Type.MakeGenericType(Type[])"));
+    assert!(inside.describe().contains("in Loader.Plugins.ListOf(Type)"));
+}
+
+#[test]
+fn one_line_for_a_whole_package_is_said_to_be_that() {
+    let found = parse(ONE_FOR_A_PACKAGE);
+    assert!(found.looks_aggregated);
+    assert!(found.describe().contains("TrimmerSingleWarn"), "{}", found.describe());
+    let package = found.warnings.iter().find(|one| one.code == "IL3053").unwrap();
+    assert!(package.file.as_ref().unwrap().ends_with("Loader.dll"));
+    assert!(package.remedy().contains("everything in that package"));
+}
+
+#[test]
+fn two_on_one_line_are_two() {
+    let found = parse(
+        "/x/A.cs(9,1): warning IL2026: Using member 'A.B()'. [/x/A.csproj]\n\
+         /x/A.cs(9,30): warning IL2026: Using member 'A.C()'. [/x/A.csproj]",
+    );
+    assert_eq!(found.warnings.len(), 2);
 }
 
 #[test]
@@ -51,32 +70,8 @@ fn the_two_classes_are_told_apart_by_their_code() {
 }
 
 #[test]
-fn an_aot_warning_says_the_build_will_fail_rather_than_merely_grow() {
-    // The distinction that decides whether someone stops what they are doing.
-    assert!(Kind::Aot.costs().contains("will fail"), "{}", Kind::Aot.costs());
-    assert!(
-        Kind::Trim.costs().contains("happens in production"),
-        "and a trim warning's worse failure is a runtime one: {}",
-        Kind::Trim.costs()
-    );
-}
-
-#[test]
-fn the_member_a_warning_is_about_is_extracted() {
-    // ILC quotes it, which is the only reliable marker — the messages
-    // themselves are prose and change between versions.
-    let warnings = parse(BUILD_OUTPUT);
-    let json =
-        warnings.warnings.iter().find(|warning| warning.code == "IL3050").expect("the AOT warning");
-    assert_eq!(
-        json.member.as_deref(),
-        Some("System.Text.Json.JsonSerializer.Serialize(Object, Type)")
-    );
-}
-
-#[test]
 fn the_remedy_for_a_known_code_names_the_actual_route_out() {
-    let warnings = parse(BUILD_OUTPUT);
+    let warnings = parse(EACH_PLACE);
 
     let requires_dynamic = warnings.warnings.iter().find(|w| w.code == "IL3050").expect("IL3050");
     assert!(
@@ -103,30 +98,6 @@ fn a_code_with_no_specific_remedy_still_gets_its_classs_advice() {
 }
 
 #[test]
-fn aggregated_warnings_are_recognised_and_the_setting_named() {
-    // §5: the default collapses every site in an assembly into one line, and
-    // a project that has not turned it off gets a short, useless list.
-    let aggregated = parse(
-        "App.dll: warning IL2104: Assembly 'App' produced trim warnings. [/x/App.csproj]\n\
-         Other.dll: warning IL2104: Assembly 'Other' produced trim warnings. [/x/App.csproj]",
-    );
-
-    assert!(aggregated.looks_aggregated);
-    assert!(
-        aggregated.describe().contains("TrimmerSingleWarn"),
-        "the setting is named: {}",
-        aggregated.describe()
-    );
-}
-
-#[test]
-fn per_site_warnings_are_not_mistaken_for_aggregated_ones() {
-    let detailed = parse(BUILD_OUTPUT);
-    assert!(!detailed.looks_aggregated);
-    assert!(!detailed.describe().contains("TrimmerSingleWarn"));
-}
-
-#[test]
 fn a_build_log_full_of_other_things_yields_only_warnings() {
     // A build log contains plenty that is not a warning, and a line that does
     // not match is skipped rather than guessed at.
@@ -142,14 +113,6 @@ fn a_build_log_full_of_other_things_yields_only_warnings() {
 }
 
 #[test]
-fn a_warning_with_no_position_still_records_its_file() {
-    let warnings = parse("App.dll: warning IL3053: AOT analysis found a problem.");
-    assert_eq!(warnings.warnings.len(), 1);
-    assert_eq!(warnings.warnings[0].file.as_deref(), Some("App.dll"));
-    assert_eq!(warnings.warnings[0].line, None);
-}
-
-#[test]
 fn a_warning_with_a_line_but_no_column_is_read() {
     let warnings = parse("/x/A.cs(42): warning IL2026: Using member 'Foo.Bar()'.");
     assert_eq!(warnings.warnings[0].line, Some(42));
@@ -161,16 +124,7 @@ fn nothing_in_produces_nothing_out_rather_than_a_false_positive() {
     let empty = parse("");
     assert!(empty.warnings.is_empty());
     assert!(!empty.looks_aggregated, "no warnings is not aggregated warnings");
-    assert!(!empty.blocks_aot());
-}
-
-#[test]
-fn every_warning_describes_itself_in_one_readable_line() {
-    for warning in parse(BUILD_OUTPUT).warnings {
-        let described = warning.describe();
-        assert_eq!(described.lines().count(), 1, "{described:?}");
-        assert!(described.contains(&warning.code));
-    }
+    assert!(!empty.has_aot());
 }
 
 #[test]

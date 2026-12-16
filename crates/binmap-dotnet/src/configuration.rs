@@ -1,346 +1,292 @@
-//! The .NET configuration matrix (`TOOLING-DOTNET §3`).
+//! The ways a C# program can be published, and what each gives up
+//! (`TOOLING-DOTNET §3`).
 //!
-//! "The richest of the three languages", and `§3.5` names the reason it is
-//! worth sweeping rather than arguing about:
+//! `§3.5` names the question: **"What would going AOT actually cost and save
+//! us?"** So the shape it ships in is the first axis. On top of the native one,
+//! the few settings that a real program got smaller by are tried as well.
 //!
-//! > **"What would going AOT actually cost and save us?"** … For a company
-//! > running C# services, that is a decision currently made by argument.
-//! > Turning it into a measurement may justify the tool internally on its own.
+//! Nothing is written into a project. Each is a command, and only says what is
+//! different from what the project says already.
 //!
-//! So `DeploymentShape` is the first axis, and it is the one a sweep should
-//! run even if it runs nothing else: framework-dependent through NativeAOT is
-//! the question, and the answer is a frontier rather than a number.
-//!
-//! The feature switches are the other half. `§3.2` calls them "exactly the
-//! folklore knobs nobody measures on their own application", and each trades
-//! functionality for size — `InvariantGlobalization` removes megabytes of ICU
-//! data and the ability to sort a Turkish string correctly. A tool that
-//! reported only the megabytes would be helping someone make a mistake, so
-//! every switch here carries what it costs.
-//!
-//! ⚠ `§3` marks several property names as unverified against a specific SDK.
-//! They are transcribed as documented and named in `UNVERIFIED` so a reader
-//! knows which ones to check rather than discovering it from a build failure.
+//! The property names and the effects were checked with SDK 10.0.405. The
+//! design has `IlcOptimizationPreference`, which that compiler ignores:
+//! `OptimizationPreference` is the one it reads.
 
 use serde::{Deserialize, Serialize};
 
-/// How the application is published.
-///
-/// The flagship axis. Ordered from smallest deployment effort to largest,
-/// which is roughly the order of increasing build time and decreasing size.
+/// The form the program ships in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum DeploymentShape {
-    /// The runtime is expected to be installed already.
+    /// .NET is expected to be installed already.
     FrameworkDependent,
-    /// The runtime ships with the application.
+    /// .NET ships with the program.
     SelfContained,
-    /// Self-contained, with unused code removed.
+    /// The same, as one file.
+    SingleFile,
+    /// Self-contained, without the code that nothing seems to use.
     Trimmed,
-    /// Trimmed and precompiled: larger on disk, faster to start.
+    /// Self-contained, with machine code beside the IL.
     ReadyToRun,
-    /// Compiled to a native binary. No runtime, no JIT.
+    /// Compiled to machine code. No runtime and no JIT.
     NativeAot,
 }
 
+use DeploymentShape::*;
+
 impl DeploymentShape {
-    pub const ALL: [Self; 5] = [
-        Self::FrameworkDependent,
-        Self::SelfContained,
-        Self::Trimmed,
-        Self::ReadyToRun,
-        Self::NativeAot,
-    ];
+    pub const ALL: [Self; 6] =
+        [FrameworkDependent, SelfContained, SingleFile, Trimmed, ReadyToRun, NativeAot];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::FrameworkDependent => "framework-dependent",
-            Self::SelfContained => "self-contained",
-            Self::Trimmed => "trimmed",
-            Self::ReadyToRun => "ReadyToRun",
-            Self::NativeAot => "NativeAOT",
+            FrameworkDependent => "framework-dependent",
+            SelfContained => "self-contained",
+            SingleFile => "single-file",
+            Trimmed => "trimmed",
+            ReadyToRun => "ReadyToRun",
+            NativeAot => "NativeAOT",
         }
     }
 
-    /// The MSBuild properties this shape sets.
-    ///
-    /// Passed on the command line rather than written into the project, for
-    /// the reason every backend here has the same rule: a sweep that edited
-    /// someone's `.csproj` and then crashed would leave their project broken.
-    pub fn properties(self) -> Vec<(&'static str, &'static str)> {
-        match self {
-            Self::FrameworkDependent => vec![("SelfContained", "false")],
-            Self::SelfContained => vec![("SelfContained", "true")],
-            Self::Trimmed => {
-                vec![("SelfContained", "true"), ("PublishTrimmed", "true"), ("TrimMode", "full")]
-            }
-            Self::ReadyToRun => vec![
-                ("SelfContained", "true"),
-                ("PublishTrimmed", "true"),
-                ("PublishReadyToRun", "true"),
-            ],
-            Self::NativeAot => vec![
-                ("PublishAot", "true"),
-                // The accounting `§2` depends on. Without these the backend
-                // has no attribution at all and falls back to symbols, which
-                // is precisely what `§2` says not to do.
-                ("IlcGenerateMstatFile", "true"),
-                ("IlcGenerateDgmlFile", "true"),
-                // Per-site trim warnings rather than one line per assembly.
-                ("TrimmerSingleWarn", "false"),
-            ],
-        }
+    /// The properties that make it this shape and not another. `None` where
+    /// the SDK decides by itself.
+    fn wants(self) -> [(Property, Option<bool>); 5] {
+        let [aot, trimmed, single, ready, carries] = match self {
+            FrameworkDependent => [false; 5].map(Some),
+            SelfContained => [false, false, false, false, true].map(Some),
+            SingleFile => [false, false, true, false, true].map(Some),
+            Trimmed => [Some(false), Some(true), Some(false), Some(false), None],
+            ReadyToRun => [false, false, false, true, true].map(Some),
+            NativeAot => [Some(true), None, Some(false), Some(false), None],
+        };
+        [
+            (Property::Aot, aot),
+            (Property::Trimmed, trimmed),
+            (Property::SingleFile, single),
+            (Property::ReadyToRun, ready),
+            (Property::SelfContained, carries),
+        ]
     }
 
-    /// What this shape costs, in terms that are not bytes.
-    ///
-    /// The trade a size tool must not hide: the smallest deployment is
-    /// frequently the one that is hardest to debug or slowest to build.
+    /// What it gives up that is not bytes.
     pub fn costs(self) -> &'static str {
         match self {
-            Self::FrameworkDependent => {
-                "Needs a matching runtime installed on the machine that runs it. Smallest to \
-                 ship, most to assume."
+            FrameworkDependent => "It needs .NET installed on the machine that runs it.",
+            SelfContained => "It carries all of .NET.",
+            SingleFile => "Code that looks for a file beside its assembly does not find it.",
+            Trimmed => {
+                "Code that nothing seems to use is left out. Reflection is where that goes wrong, \
+                 and only when the program runs."
             }
-            Self::SelfContained => {
-                "Bundles the whole runtime, which is tens of megabytes, in exchange for \
-                 depending on nothing."
+            ReadyToRun => {
+                "Your assemblies have machine code as well as their own, for a faster start and \
+                 not for size."
             }
-            Self::Trimmed => {
-                "Removes code the analyser cannot prove is reachable — which is not the same as \
-                 code that is unreachable. Reflection is where this breaks, at runtime."
-            }
-            Self::ReadyToRun => {
-                "Larger on disk for a faster start. The native code is in addition to the IL, \
-                 not instead of it."
-            }
-            Self::NativeAot => {
-                "No JIT, so no runtime code generation and no reflection over what was trimmed \
-                 away. Build times rise substantially, and some libraries simply do not work."
+            NativeAot => {
+                "It cannot make or load code while it runs, and reflection finds only what was \
+                 kept. Some libraries do not work like this."
             }
         }
     }
 }
 
-/// A feature switch: a subsystem traded for size.
-/// Serialize only, for the same reason as `Configuration`: this is a
-/// compile-time table of `&'static str`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Property {
+    Aot,
+    Trimmed,
+    SingleFile,
+    ReadyToRun,
+    SelfContained,
+}
+
+impl Property {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Aot => "PublishAot",
+            Self::Trimmed => "PublishTrimmed",
+            Self::SingleFile => "PublishSingleFile",
+            Self::ReadyToRun => "PublishReadyToRun",
+            Self::SelfContained => "SelfContained",
+        }
+    }
+}
+
+/// A part of .NET that can be left out of a native program, or another way to
+/// compile it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-pub struct FeatureSwitch {
+pub struct Switch {
     pub property: &'static str,
-    /// The value that *removes* the feature.
-    pub disabling_value: &'static str,
+    pub value: &'static str,
     /// What stops working. Never empty, because a switch shown with only its
     /// saving is one someone will flip and regret.
     pub costs: &'static str,
 }
 
-/// `§3.2`'s switches, each with what it costs.
-///
-/// These are "exactly the folklore knobs nobody measures on their own
-/// application", which is the case for sweeping them and the reason each needs
-/// its trade stated rather than assumed.
-pub const FEATURE_SWITCHES: &[FeatureSwitch] = &[
-    FeatureSwitch {
+/// `§3.2` lists more. On a native program the others are off already, or made
+/// no difference to a real one.
+pub const SWITCHES: &[Switch] = &[
+    Switch {
+        property: "OptimizationPreference",
+        value: "Size",
+        costs: "It is compiled to be small, so some of it runs slower.",
+    },
+    Switch {
         property: "InvariantGlobalization",
-        disabling_value: "true",
-        costs: "Removes several megabytes of ICU data, and with it correct casing, sorting and \
-                comparison for every culture except the invariant one. A Turkish dotted i stops \
-                behaving. The biggest single saving here and the one most likely to be regretted.",
+        value: "true",
+        costs: "Sorting, casing, dates and numbers are the same for every language, so a Turkish \
+                dotted i is wrong.",
     },
-    FeatureSwitch {
-        property: "UseSystemResourceKeys",
-        disabling_value: "true",
-        costs: "Exception messages become resource keys rather than sentences. Smaller, and \
-                every stack trace in production gets harder to read.",
-    },
-    FeatureSwitch {
-        property: "EventSourceSupport",
-        disabling_value: "false",
-        costs: "No EventSource telemetry, which most diagnostics tooling is built on.",
-    },
-    FeatureSwitch {
+    Switch {
         property: "StackTraceSupport",
-        disabling_value: "false",
-        costs: "Exceptions stop carrying usable stack traces. This is diagnosability traded \
-                directly for bytes, and is exactly the trade a tool should quantify rather than \
-                a developer guess at.",
-    },
-    FeatureSwitch {
-        property: "DebuggerSupport",
-        disabling_value: "false",
-        costs: "A debugger cannot attach to the published build.",
-    },
-    FeatureSwitch {
-        property: "MetadataUpdaterSupport",
-        disabling_value: "false",
-        costs: "No hot reload. Irrelevant in production and missed in development.",
-    },
-    FeatureSwitch {
-        property: "HttpActivityPropagationSupport",
-        disabling_value: "false",
-        costs: "Distributed tracing stops propagating across HTTP calls, so spans appear \
-                unparented.",
-    },
-    FeatureSwitch {
-        property: "UseNativeHttpHandler",
-        disabling_value: "true",
-        costs: "Uses the platform's HTTP stack instead of the managed one. Smaller, with \
-                different behaviour for proxies and certificates.",
-    },
-    FeatureSwitch {
-        property: "NullabilityInfoContextSupport",
-        disabling_value: "false",
-        costs: "Reflection can no longer read nullability annotations, which some serialisers \
-                and validators rely on.",
+        value: "false",
+        costs: "Errors no longer say which methods they came through.",
     },
 ];
 
-/// ILC's own optimisation knobs (`§3.3`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum OptimizationPreference {
-    Speed,
-    Size,
-    Blended,
+/// What a project says about how it is published, as MSBuild works it out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Own {
+    said: std::collections::BTreeMap<String, String>,
 }
 
-impl OptimizationPreference {
-    pub const ALL: [Self; 3] = [Self::Speed, Self::Size, Self::Blended];
+impl Own {
+    /// What to ask MSBuild for.
+    pub fn asked() -> Vec<String> {
+        let shapes = NativeAot.wants().map(|(property, _)| property.name());
+        let switches = SWITCHES.iter().map(|switch| switch.property);
+        let rest = ["RuntimeIdentifier", "NETCoreSdkRuntimeIdentifier"];
+        let all = shapes.into_iter().chain(switches).chain(rest);
+        all.map(|property| format!("-getProperty:{property}")).collect()
+    }
 
-    pub fn value(self) -> &'static str {
-        match self {
-            Self::Speed => "Speed",
-            Self::Size => "Size",
-            Self::Blended => "Blended",
+    /// What it answered.
+    pub fn read(answer: &str) -> Option<Self> {
+        #[derive(Deserialize)]
+        struct Answer {
+            #[serde(rename = "Properties")]
+            said: std::collections::BTreeMap<String, String>,
         }
+        // Something else may be printed before it.
+        let from = answer.find('{')?;
+        let Answer { said } = serde_json::from_str(&answer[from..]).ok()?;
+        said.contains_key("NETCoreSdkRuntimeIdentifier").then_some(Self { said })
+    }
+
+    fn says(&self, property: &str) -> &str {
+        self.said.get(property).map_or("", String::as_str)
+    }
+
+    fn has(&self, property: Property) -> bool {
+        self.says(property.name()).eq_ignore_ascii_case("true")
+    }
+
+    fn shape(&self) -> DeploymentShape {
+        match () {
+            () if self.has(Property::Aot) => NativeAot,
+            () if self.has(Property::Trimmed) => Trimmed,
+            () if self.has(Property::SingleFile) => SingleFile,
+            () if self.has(Property::ReadyToRun) => ReadyToRun,
+            () if self.has(Property::SelfContained) => SelfContained,
+            () => FrameworkDependent,
+        }
+    }
+
+    /// The project as it is.
+    pub fn configuration(&self) -> Configuration {
+        let set = |switch: &&Switch| self.says(switch.property).eq_ignore_ascii_case(switch.value);
+        Configuration { shape: self.shape(), switches: SWITCHES.iter().filter(set).collect() }
     }
 }
 
-/// Properties `§3` marks as unverified against a specific SDK.
-///
-/// Listed rather than left implicit so a reader knows which to check against
-/// their own toolchain instead of discovering it from a build failure. The
-/// design marks these with ⚠ for the same reason.
-pub const UNVERIFIED: &[&str] = &[
-    "IlcGenerateMstatFile",
-    "IlcGenerateDgmlFile",
-    "IlcOptimizationPreference",
-    "IlcFoldVirtualMethodBodies",
-    "IlcDisableReflection",
-    "StackTraceSupport",
-    "TrimmerSingleWarn",
-];
-
-/// One point in the matrix.
-/// Serialize but not Deserialize: `disabled` names switches from the static
-/// table, so a configuration that could be read back would be one a config
-/// file could invent.
+/// One way to publish.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Configuration {
     pub shape: DeploymentShape,
-    /// Switches to disable, by property name.
-    pub disabled: Vec<&'static str>,
-    pub optimization: Option<OptimizationPreference>,
+    pub switches: Vec<&'static Switch>,
 }
 
 impl Configuration {
-    /// The baseline: whatever the project already does.
-    ///
-    /// As on every other backend, it asserts nothing the toolchain would not
-    /// have done anyway. A baseline that quietly turned something off would
-    /// make every number in the product flattering.
-    pub fn baseline() -> Self {
-        Self {
-            shape: DeploymentShape::FrameworkDependent,
-            disabled: Vec::new(),
-            optimization: None,
-        }
-    }
-
-    /// The MSBuild arguments this becomes.
-    pub fn arguments(&self) -> Vec<String> {
-        let mut arguments: Vec<String> = self
+    /// What `dotnet publish` has to be told, beyond what the project says.
+    pub fn flags(&self, own: &Own) -> Vec<String> {
+        let mut flags: Vec<String> = self
             .shape
-            .properties()
+            .wants()
             .into_iter()
-            .map(|(name, value)| format!("-p:{name}={value}"))
+            .filter_map(|(property, wanted)| Some((property, wanted?)))
+            .filter(|(property, wanted)| own.has(*property) != *wanted)
+            .map(|(property, wanted)| match (property, wanted) {
+                (Property::SelfContained, true) => "--self-contained".into(),
+                (Property::SelfContained, false) => "--no-self-contained".into(),
+                _ => format!("-p:{}={wanted}", property.name()),
+            })
             .collect();
-
-        for property in &self.disabled {
-            let switch = FEATURE_SWITCHES
+        // Every shape but the first is for one platform. It may be another
+        // setting being changed that said which, so it is said again.
+        if !flags.is_empty() && self.shape != FrameworkDependent {
+            let platform = match own.says("RuntimeIdentifier") {
+                "" => own.says("NETCoreSdkRuntimeIdentifier"),
+                platform => platform,
+            };
+            flags.splice(0..0, ["-r".into(), platform.into()]);
+        }
+        let new = |switch: &&&Switch| !own.says(switch.property).eq_ignore_ascii_case(switch.value);
+        flags.extend(
+            self.switches
                 .iter()
-                .find(|switch| switch.property == *property)
-                .map(|switch| switch.disabling_value)
-                .unwrap_or("false");
-            arguments.push(format!("-p:{property}={switch}"));
-        }
-
-        if let Some(optimization) = self.optimization {
-            arguments.push(format!("-p:IlcOptimizationPreference={}", optimization.value()));
-        }
-        arguments
+                .filter(new)
+                .map(|switch| format!("-p:{}={}", switch.property, switch.value)),
+        );
+        flags
     }
 
     /// A stable name, used as a directory and a session key.
     pub fn name(&self) -> String {
-        let mut name = self.shape.label().replace(' ', "-").to_lowercase();
-        for property in &self.disabled {
-            name.push('-');
-            name.push_str(&property.to_lowercase());
-        }
-        if let Some(optimization) = self.optimization {
-            name.push('-');
-            name.push_str(&optimization.value().to_lowercase());
-        }
-        name
+        let switches = self.switches.iter().map(|switch| switch.property);
+        let parts: Vec<&str> = std::iter::once(self.shape.label()).chain(switches).collect();
+        parts.join("-").to_lowercase()
     }
 
-    /// Everything this configuration gives up, so a frontier can show the
-    /// trade rather than only the saving.
-    pub fn costs(&self) -> Vec<&'static str> {
-        let mut costs = vec![self.shape.costs()];
-        for property in &self.disabled {
-            if let Some(switch) =
-                FEATURE_SWITCHES.iter().find(|switch| switch.property == *property)
-            {
-                costs.push(switch.costs);
+    /// As the list of builds reads them.
+    pub fn settings(&self) -> Vec<(String, String)> {
+        std::iter::once(("publish", self.shape.label()))
+            .chain(self.switches.iter().map(|switch| (switch.property, switch.value)))
+            .map(|(axis, value)| (axis.into(), value.into()))
+            .collect()
+    }
+
+    /// Everything it gives up that the project as it is does not.
+    pub fn gives_up(&self, own: &Own) -> Vec<String> {
+        let today = own.configuration();
+        let mut costs = Vec::new();
+        if self.shape != today.shape {
+            costs.push(self.shape.costs().to_string());
+            if today.shape == FrameworkDependent && own.says("RuntimeIdentifier").is_empty() {
+                costs.push("Each platform needs a publish of its own.".into());
+            }
+            if today.shape == FrameworkDependent {
+                costs.push("A security update of .NET needs a new publish.".into());
             }
         }
+        let new = self.switches.iter().filter(|switch| !today.switches.contains(switch));
+        costs.extend(new.map(|switch| switch.costs.to_string()));
         costs
     }
+}
 
-    /// Whether this configuration can produce the ILC accounting `§2` needs.
-    pub fn produces_the_dependency_graph(&self) -> bool {
-        self.shape == DeploymentShape::NativeAot
+/// What to try: every shape, and then the native one with each switch and with
+/// all of them. What the project does already is not in it.
+pub fn others(own: &Own) -> Vec<Configuration> {
+    let native = |switches: Vec<&'static Switch>| Configuration { shape: NativeAot, switches };
+    let has = own.configuration().switches;
+    let left: Vec<&Switch> = SWITCHES.iter().filter(|switch| !has.contains(switch)).collect();
+    let mut all: Vec<Configuration> = DeploymentShape::ALL
+        .map(|shape| Configuration { shape, switches: has.clone() })
+        .into_iter()
+        .chain(left.iter().map(|switch| native([&has[..], &[*switch]].concat())))
+        .collect();
+    if left.len() > 1 {
+        all.push(native(SWITCHES.iter().collect()));
     }
-}
-
-/// The flagship sweep (`§3.5`).
-///
-/// Every deployment shape and nothing else — one run answering "what would
-/// going AOT actually cost and save us", which is the question that justifies
-/// the backend.
-pub fn deployment_shapes() -> Vec<Configuration> {
-    DeploymentShape::ALL
-        .iter()
-        .map(|shape| Configuration { shape: *shape, disabled: Vec::new(), optimization: None })
-        .collect()
-}
-
-/// NativeAOT with each feature switch tried on its own.
-///
-/// One at a time rather than in combination: the combinations multiply beyond
-/// what anyone will wait for, and the question a reader has is what each knob
-/// is worth, not what all five hundred subsets are worth.
-pub fn feature_switches() -> Vec<Configuration> {
-    let mut configurations = vec![Configuration {
-        shape: DeploymentShape::NativeAot,
-        disabled: Vec::new(),
-        optimization: None,
-    }];
-    configurations.extend(FEATURE_SWITCHES.iter().map(|switch| Configuration {
-        shape: DeploymentShape::NativeAot,
-        disabled: vec![switch.property],
-        optimization: None,
-    }));
-    configurations
+    all.retain(|one| !one.flags(own).is_empty());
+    all
 }

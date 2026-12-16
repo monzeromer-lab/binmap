@@ -44,7 +44,7 @@ pub fn read(data: &[u8]) -> Result<Option<Assembly>, String> {
 }
 
 /// The file, and how addresses in it map to places.
-struct Image<'a> {
+pub(crate) struct Image<'a> {
     data: &'a [u8],
     /// Address, length and place in the file of each section.
     sections: Vec<(u32, u32, u32)>,
@@ -62,7 +62,7 @@ fn u32_at(data: &[u8], at: usize) -> Option<u32> {
 }
 
 impl<'a> Image<'a> {
-    fn read(data: &'a [u8]) -> Option<Self> {
+    pub(crate) fn read(data: &'a [u8]) -> Option<Self> {
         if !data.starts_with(b"MZ") {
             return None;
         }
@@ -110,10 +110,32 @@ impl<'a> Image<'a> {
         })
     }
 
-    fn assembly(&self) -> Option<Assembly> {
+    pub(crate) fn tables(&self) -> Option<Tables<'a>> {
         let start = self.place(self.metadata.0)?;
-        let metadata = self.data.get(start..start.checked_add(self.metadata.1 as usize)?)?;
-        let tables = Tables::read(metadata)?;
+        Tables::read(self.data.get(start..start.checked_add(self.metadata.1 as usize)?)?)
+    }
+
+    /// The instructions of the method of this name, where there is only one.
+    pub(crate) fn instructions(&self, tables: &Tables, name: &str) -> Option<&'a [u8]> {
+        let method = (0..tables.rows[METHOD]).find(|row| {
+            let text = tables.cell(METHOD, *row, 3).and_then(|at| tables.string(at));
+            text.as_deref() == Some(name)
+        })?;
+        let at = self.place(tables.cell(METHOD, method, 0)?)?;
+        let first = *self.data.get(at)?;
+        let (start, length) = match first & 3 {
+            2 => (at + 1, (first >> 2) as usize),
+            3 => {
+                let header = (u16_at(self.data, at)? >> 12) as usize * 4;
+                (at + header, u32_at(self.data, at + 4)? as usize)
+            }
+            _ => return None,
+        };
+        self.data.get(start..start.checked_add(length)?)
+    }
+
+    fn assembly(&self) -> Option<Assembly> {
+        let tables = self.tables()?;
 
         // A method's code may be shared, and is there once.
         let mut counted = BTreeSet::new();
@@ -188,13 +210,28 @@ impl<'a> Image<'a> {
     }
 }
 
+const TYPE_ELSEWHERE: usize = 1;
 const TYPE: usize = 2;
 const FIELD: usize = 4;
 const METHOD: usize = 6;
+const MEMBER_ELSEWHERE: usize = 10;
 const LAYOUT: usize = 15;
+const TYPE_MADE: usize = 27;
 const FIELD_PLACE: usize = 29;
 const ASSEMBLY: usize = 32;
+const ASSEMBLY_ELSEWHERE: usize = 35;
 const NESTED: usize = 41;
+const METHOD_MADE: usize = 43;
+
+/// A number written in as few bytes as it needs (II.23.2).
+fn compressed(data: &[u8]) -> Option<u32> {
+    Some(match data {
+        [a, ..] if a & 0x80 == 0 => *a as u32,
+        [a, b, ..] if a & 0xc0 == 0x80 => u32::from_be_bytes([0, 0, a & 0x3f, *b]),
+        [a, b, c, d, ..] => u32::from_be_bytes([a & 0x1f, *b, *c, *d]),
+        _ => return None,
+    })
+}
 
 /// What a column of a table holds, which decides how wide it is.
 #[derive(Clone, Copy)]
@@ -219,7 +256,7 @@ const ANY_WITH_ATTRIBUTES: Column =
 const ELSEWHERE: Column = Any(2, &[38, 35, 39]);
 
 /// The tables up to the last one that is read, in order (II.22).
-const COLUMNS: [&[Column]; 42] = [
+const COLUMNS: [&[Column]; 44] = [
     &[Two, Text, Guid, Guid, Guid],
     &[Any(2, &[0, 26, 35, 1]), Text, Text],
     &[Four, Text, Text, A_TYPE, Row(4), Row(6)],
@@ -262,17 +299,19 @@ const COLUMNS: [&[Column]; 42] = [
     &[Four, Four, Text, Text, ELSEWHERE],
     &[Four, Four, Text, ELSEWHERE],
     &[Row(2), Row(2)],
+    &[Two, Two, Any(1, &[2, 6]), Text],
+    &[A_METHOD, Blob],
 ];
 
 /// The tables, and the heaps their columns point into.
-struct Tables<'a> {
+pub(crate) struct Tables<'a> {
     data: &'a [u8],
     strings: &'a [u8],
     blobs: &'a [u8],
     /// Which of the three heaps need four bytes to point into.
     wide: u8,
     rows: [u32; 64],
-    starts: [usize; 42],
+    starts: [usize; 44],
     /// The type each nested type is in, both counted from zero.
     inside: BTreeMap<u32, u32>,
 }
@@ -316,7 +355,7 @@ impl<'a> Tables<'a> {
             at += 4;
         }
         let mut tables =
-            Self { data, strings, blobs, wide, rows, starts: [0; 42], inside: BTreeMap::new() };
+            Self { data, strings, blobs, wide, rows, starts: [0; 44], inside: BTreeMap::new() };
         for table in 0..COLUMNS.len() {
             tables.starts[table] = at;
             at = at.checked_add(tables.width(table).checked_mul(rows[table] as usize)?)?;
@@ -379,6 +418,64 @@ impl<'a> Tables<'a> {
         Some((first, end))
     }
 
+    /// Which assembly a method is in, and the outermost type there, given the
+    /// token an instruction names it by.
+    pub(crate) fn method_home(&self, token: u32) -> Option<(String, String)> {
+        let row = (token & 0xff_ffff).checked_sub(1)?;
+        match (token >> 24) as usize {
+            // One made from a generic method: what it was made from.
+            METHOD_MADE => {
+                let from = self.cell(METHOD_MADE, row, 0)?;
+                let table = if from & 1 == 0 { METHOD } else { MEMBER_ELSEWHERE };
+                self.method_home((table as u32) << 24 | from >> 1)
+            }
+            MEMBER_ELSEWHERE => {
+                let of = self.cell(MEMBER_ELSEWHERE, row, 0)?;
+                let table = *[TYPE, TYPE_ELSEWHERE, 26, METHOD, TYPE_MADE].get(of as usize & 7)?;
+                self.type_home((table as u32) << 24 | of >> 3)
+            }
+            _ => None,
+        }
+    }
+
+    fn type_home(&self, token: u32) -> Option<(String, String)> {
+        let mut row = (token & 0xff_ffff).checked_sub(1)?;
+        match (token >> 24) as usize {
+            TYPE_ELSEWHERE => {}
+            TYPE_MADE => {
+                let blob = self.blobs.get(self.cell(TYPE_MADE, row, 0)? as usize..)?;
+                let skip = match *blob.first()? {
+                    byte if byte & 0x80 == 0 => 1,
+                    byte if byte & 0xc0 == 0x80 => 2,
+                    _ => 4,
+                };
+                // A type made from a generic one: what it was made from.
+                let [0x15, 0x11 | 0x12, rest @ ..] = blob.get(skip..)? else { return None };
+                let from = compressed(rest)?;
+                let table = *[TYPE, TYPE_ELSEWHERE, TYPE_MADE].get(from as usize & 3)?;
+                return (table != TYPE_MADE)
+                    .then(|| self.type_home((table as u32) << 24 | from >> 2))?;
+            }
+            _ => return None,
+        }
+        for _ in 0..64 {
+            let scope = self.cell(TYPE_ELSEWHERE, row, 0)?;
+            let inside = (scope >> 2).checked_sub(1)?;
+            match scope & 3 {
+                3 => row = inside,
+                2 => {
+                    let name = self.string(self.cell(TYPE_ELSEWHERE, row, 1)?)?;
+                    let space = self.string(self.cell(TYPE_ELSEWHERE, row, 2)?)?;
+                    let name = if space.is_empty() { name } else { format!("{space}.{name}") };
+                    let assembly = self.string(self.cell(ASSEMBLY_ELSEWHERE, inside, 6)?)?;
+                    return Some((assembly, name));
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     fn outermost(&self, index: u32) -> Option<String> {
         let mut index = index;
         // Nobody nests this deep. A damaged file may go round in a circle.
@@ -405,12 +502,7 @@ impl<'a> Tables<'a> {
             0x08 | 0x09 | 0x0c => 4,
             0x0a | 0x0b | 0x0d => 8,
             0x11 => {
-                let token = match rest {
-                    [a, ..] if a & 0x80 == 0 => *a as u32,
-                    [a, b, ..] if a & 0xc0 == 0x80 => u32::from_be_bytes([0, 0, a & 0x3f, *b]),
-                    [a, b, c, d, ..] => u32::from_be_bytes([a & 0x1f, *b, *c, *d]),
-                    _ => return None,
-                };
+                let token = compressed(rest)?;
                 // Only a type that is in here says how big it is.
                 if token & 3 != 0 {
                     return None;

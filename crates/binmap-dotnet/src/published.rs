@@ -3,9 +3,13 @@
 //! A program that runs on .NET is not one file. What ships is a folder, so
 //! that is what is measured: every byte of every file in it is in exactly one
 //! area. Whose a file is comes from the `.deps.json` the SDK writes beside it.
+//!
+//! Published as a single file, the same files are inside the program. Compiled
+//! to a native one there are none, and what the compiler wrote down while it
+//! was built says what it is made of.
 
-use crate::assembly;
 use crate::project::Project;
+use crate::{assembly, bundle, native};
 use binmap_core::attribution::{Attribution, Group, Owner, Region, Remark};
 use binmap_core::error::{Error, Result};
 use serde::Deserialize;
@@ -48,14 +52,33 @@ struct Library {
     kind: String,
 }
 
+/// Which area each file belongs to, and whose it is.
+type Owners = BTreeMap<String, (String, Owner)>;
+
+/// The same from what a restore wrote down, which is all that a native program
+/// leaves. It has a list for each platform too.
+#[derive(Debug, Deserialize)]
+struct Restored {
+    targets: BTreeMap<String, BTreeMap<String, Assets>>,
+    libraries: BTreeMap<String, Library>,
+}
+
 /// Which area each file named in a `.deps.json` belongs to.
-fn owners(text: &[u8]) -> Result<BTreeMap<String, (String, Owner)>> {
+fn owners(text: &[u8]) -> Result<Owners> {
     let read: Dependencies = serde_json::from_slice(text)
         .map_err(|error| Error::Other(format!("its .deps.json cannot be read: {error}")))?;
+    Ok(owners_in(read.targets.get(&read.runtime.name).into_iter().flatten(), &read.libraries))
+}
+
+fn owners_in<'a>(
+    assets: impl Iterator<Item = (&'a String, &'a Assets)>,
+    libraries: &BTreeMap<String, Library>,
+) -> Owners {
     let mut owners = BTreeMap::new();
-    for (library, assets) in read.targets.get(&read.runtime.name).into_iter().flatten() {
-        let name = library.split('/').next().unwrap_or(library).to_string();
-        let owner = match read.libraries.get(library).map(|library| library.kind.as_str()) {
+    for (library, assets) in assets {
+        let name = library.split('/').next().unwrap_or(library);
+        let name = name.strip_prefix("runtimepack.").unwrap_or(name).to_string();
+        let owner = match libraries.get(library).map(|library| library.kind.as_str()) {
             Some("project") => Owner::Yours,
             Some("runtimepack") => Owner::Std,
             _ => Owner::Dependency,
@@ -73,7 +96,7 @@ fn owners(text: &[u8]) -> Result<BTreeMap<String, (String, Owner)>> {
             own(path.clone());
         }
     }
-    Ok(owners)
+    owners
 }
 
 /// The last so many parts of a path.
@@ -93,28 +116,71 @@ pub fn attribute(project: &Project) -> Result<Attribution> {
         )));
     };
     let program = &project.assembly;
-    if !folder.join(format!("{program}.dll")).is_file() {
-        return Err(Error::Other(format!(
-            "{} was published as one file, with NativeAOT or as a single file. Binmap cannot read \
-             what is in those yet",
-            folder.display()
-        )));
-    }
-    let list = folder.join(format!("{program}.deps.json"));
-    let text = std::fs::read(&list).map_err(|source| Error::io(&list, source))?;
-    let owners = owners(&text)?;
+    let mut shipped = Shipped::default();
+    let mut one_file = None;
+    let owners = if folder.join(format!("{program}.dll")).is_file() {
+        owners(&read(&folder.join(format!("{program}.deps.json")))?)?
+    } else {
+        let path = [folder.join(program), folder.join(format!("{program}.exe"))]
+            .into_iter()
+            .find(|path| path.is_file())
+            .ok_or_else(|| Error::Other(format!("{} has no program in it", folder.display())))?;
+        let data = read(&path)?;
+        one_file = Some(path);
+        match bundle::read(&data) {
+            Some(inside) => shipped.add_bundle(&data, &inside, program)?,
+            None if bundle::is_a_host(&data) => {
+                return Err(Error::Other(format!(
+                    "{program} starts {program}.dll, and that is not in {}",
+                    folder.display()
+                )));
+            }
+            None => shipped.add_native(&data, folder, program)?,
+        }
+    };
 
     let mut paths = Vec::new();
     collect(folder, &mut paths)?;
-    let mut shipped = Shipped::default();
-    for path in &paths {
+    for path in paths.iter().filter(|path| one_file.as_ref() != Some(*path)) {
         let inside = path.strip_prefix(folder).unwrap_or(path).to_string_lossy().into_owned();
-        shipped.add(path, &inside, program, &owners)?;
+        shipped.add(&read(path)?, &inside, program, &owners)?;
     }
     Ok(shipped.into_attribution(paths.len() as u32))
 }
 
-fn collect(folder: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
+fn read(path: &Path) -> Result<Vec<u8>> {
+    std::fs::read(path).map_err(|source| Error::io(path, source))
+}
+
+/// Where the native compiler kept its notes for what was published here. The
+/// SDK gives both folders the same name under `obj` and `bin`, or under `obj`
+/// and `publish` where it puts everything in one place.
+fn notes(folder: &Path) -> Option<PathBuf> {
+    let parts: Vec<_> = folder.components().map(|part| part.as_os_str()).collect();
+    let beside = folder.file_name()? == "publish";
+    let wanted = if beside { "bin" } else { "publish" };
+    let at = parts[..parts.len() - 1].iter().rposition(|part| *part == wanted)?;
+    let last = parts.len() - usize::from(beside);
+    let mut notes: PathBuf = parts[..at].iter().collect();
+    notes.push("obj");
+    notes.extend(&parts[at + 1..last]);
+    notes.push("native");
+    Some(notes)
+}
+
+/// What was restored for a native program, from the closest folder above its
+/// notes that has it.
+fn restored(notes: &Path) -> Owners {
+    let found = notes.ancestors().take(5).find_map(|folder| {
+        let text = std::fs::read(folder.join("project.assets.json")).ok()?;
+        serde_json::from_slice::<Restored>(&text).ok()
+    });
+    let Some(found) = found else { return Owners::new() };
+    owners_in(found.targets.values().flatten(), &found.libraries)
+}
+
+/// Every file in a folder and the folders in it.
+pub fn collect(folder: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
     let entries = std::fs::read_dir(folder).map_err(|source| Error::io(folder, source))?;
     for entry in entries {
         let entry = entry.map_err(|source| Error::io(folder, source))?;
@@ -147,14 +213,61 @@ impl Shipped {
         }
     }
 
-    fn add(
+    /// The files in a program, and what carries them.
+    fn add_bundle(
         &mut self,
-        path: &Path,
-        inside: &str,
+        data: &[u8],
+        files: &[bundle::Inside],
         program: &str,
-        owners: &BTreeMap<String, (String, Owner)>,
-    ) -> Result<()> {
-        let data = std::fs::read(path).map_err(|source| Error::io(path, source))?;
+    ) -> Result<Owners> {
+        let list = format!("{program}.deps.json");
+        let list = files.iter().find(|file| file.path == list && !file.compressed);
+        let owners = match list {
+            Some(list) => owners(&data[list.place.clone()])?,
+            None => return Err(Error::Other("the single file has no .deps.json in it".into())),
+        };
+        let mut carried = 0;
+        for file in files {
+            carried += file.place.len();
+            let inside = &data[file.place.clone()];
+            match owners.get(&file.path).filter(|_| file.compressed) {
+                Some((area, owner)) => {
+                    let name = format!("{}, compressed", file.path);
+                    self.put(area, *owner, name, inside.len() as u64);
+                }
+                None => self.add(inside, &file.path, program, &owners)?,
+            }
+        }
+        let host = "the program around the files in it".to_string();
+        self.put(STARTER, Owner::Compiler, host, (data.len() - carried) as u64);
+        Ok(owners)
+    }
+
+    /// A native program, by what its compiler wrote down.
+    fn add_native(&mut self, data: &[u8], folder: &Path, program: &str) -> Result<Owners> {
+        let again = |why: &str| {
+            Error::Other(format!(
+                "{program} was published as a native program, and {why}. Run dotnet publish \
+                 again, with -p:IlcGenerateMstatFile=true, which makes the compiler write down \
+                 what it is made of"
+            ))
+        };
+        let notes = notes(folder).ok_or_else(|| again("not where the SDK puts it"))?;
+        let inputs = std::fs::read_to_string(notes.join(format!("{program}.ilc.rsp")))
+            .map_err(|_| again("its obj folder is gone"))?;
+        // A list from an earlier build may still be there.
+        if !inputs.lines().any(|line| line.starts_with("--mstat:")) {
+            return Err(again("the compiler was not asked what it is made of"));
+        }
+        let sizes = std::fs::read(notes.join(format!("{program}.mstat")))
+            .map_err(|_| again("the compiler's list of sizes is gone"))?;
+        for part in native::divide(data, &sizes, &inputs).map_err(|why| again(&why))? {
+            self.put(&part.area, part.owner, part.item, part.bytes);
+        }
+        Ok(restored(&notes))
+    }
+
+    fn add(&mut self, data: &[u8], inside: &str, program: &str, owners: &Owners) -> Result<()> {
         let bytes = data.len() as u64;
         let parts: Vec<&str> = inside.split('/').collect();
         if let ["runtimes", platform, ..] = parts[..] {
@@ -169,7 +282,7 @@ impl Shipped {
                 self.put(area, *owner, format!("{language} translation"), bytes);
                 return Ok(());
             }
-            let found = assembly::read(&data)
+            let found = assembly::read(data)
                 .map_err(|reason| Error::Other(format!("{inside} cannot be read: {reason}")))?;
             let Some(found) = found else {
                 self.put(area, *owner, inside.into(), bytes);
@@ -190,7 +303,7 @@ impl Shipped {
             ] {
                 self.put(area, *owner, name.into(), bytes);
             }
-        } else if inside.ends_with(".pdb") {
+        } else if inside.ends_with(".pdb") || inside == format!("{program}.dbg") {
             self.debug.0 += bytes;
             self.debug.1 += 1;
             self.put(DEBUG, Owner::Compiler, inside.into(), bytes);
@@ -256,9 +369,12 @@ impl Shipped {
                 id: "debug-files".into(),
                 title: "Debug files ship with it".into(),
                 detail: format!(
-                    "The program runs without its {count} .pdb {}. Publishing with \
-                     -p:DebugType=none leaves out those of your own projects.",
-                    if count == 1 { "file" } else { "files" }
+                    "The program runs without {}. Publishing with -p:DebugType=none leaves out \
+                     those of your own projects.",
+                    match count {
+                        1 => "its debug file".to_string(),
+                        _ => format!("its {count} debug files"),
+                    }
                 ),
                 cost: "Errors no longer say which file and line they came from.".into(),
                 saves_at_most: debug,

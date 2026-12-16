@@ -207,7 +207,7 @@ impl AppState {
                 let label = "Apply to Cargo.toml, after showing the lines".to_string();
                 add(label, Action::Propose(id.to_string()));
             }
-            let page = h.sweep.as_ref().is_some_and(|sweep| sweep.product == Product::Page);
+            let page = h.sweep.as_ref().is_some_and(|sweep| sweep.product != Product::Program);
             if let Some((id, text)) = self.flags_to_copy() {
                 let flags = h.sweep.iter().flat_map(|sweep| &sweep.measured);
                 let flags = flags.filter(|build| build.id == id).any(|build| build.flags == text);
