@@ -2,16 +2,16 @@
 
 use crate::dispatch::Ui;
 use crate::state::{Action, AppState};
-use crate::widgets::{button, card, code, heading, mono, row};
+use crate::widgets::{button, card, code, heading, mono, quiet_button, row};
 use binmap_core::Capability;
-use binmap_core::replay::{Moment, MomentKind, ReplayReport};
+use binmap_core::replay::{Moment, MomentKind, ReplayReport, Watched};
 use binmap_core::worklist::short_path;
 use gpui_kit::prelude::*;
 use gpui_kit::{Div, FontWeight, SharedString, div, px, relative};
 
 /// The way back where there is one, and the offer to find it where not.
 pub fn section(ui: &Ui, s: &AppState) -> Option<Div> {
-    match &s.holdings.replay {
+    match s.recording() {
         Some(replay) => Some(way_back(ui, s, replay)),
         None => s.can(Capability::ReplayDebugging).then(|| offer(ui, s)),
     }
@@ -54,6 +54,7 @@ fn way_back(ui: &Ui, s: &AppState, replay: &ReplayReport) -> Div {
         return div().mt(px(22.)).child(says);
     }
     let last = replay.moments.len() - 1;
+    let watched = replay.watched.as_ref();
     let at = s.moment;
     let step = |id: &'static str, label: &'static str, to: Option<usize>| match to {
         Some(to) => button(ui, id, label, Action::Moment(to)),
@@ -68,22 +69,89 @@ fn way_back(ui: &Ui, s: &AppState, replay: &ReplayReport) -> Div {
         .mt(px(18.))
         .child(step("earlier", "Step back", s.moment_beside(-1)))
         .child(step("later", "Step forward", s.moment_beside(1)))
-        .when(at.is_none_or(|at| at > 1) && last > 0, |row| {
+        .when(at.is_none_or(|at| at > 1) && last > 0 && watched.is_none(), |row| {
             row.child(button(ui, "cause", "Jump to what set it", Action::Moment(0)))
         })
         .children(says.map(|says| {
             div().min_w_0().font_weight(FontWeight::SEMIBOLD).text_color(c.ink).child(says)
         }));
 
-    div().flex().flex_col().mt(px(22.)).child(track(ui, replay, at)).child(controls).when_some(
+    let stops = match watched {
+        Some(watched) => changes(ui, s, replay, watched, at),
+        None => track(ui, replay, at),
+    };
+    div().flex().flex_col().mt(px(22.)).child(stops).child(controls).when_some(
         at.and_then(|index| replay.moments.get(index)),
         |page, moment| {
             page.children(s.source.as_ref().map(|listing| {
                 code::listing(ui, s.root.as_deref(), listing, Some(moment.line), None).mt(px(18.))
             }))
-            .child(values(ui, moment))
+            .child(values(ui, s, moment))
         },
     )
+}
+
+/// One row for each change: there can be forty, which is too many side by
+/// side, and the value is what the eye runs down.
+fn changes(
+    ui: &Ui,
+    s: &AppState,
+    replay: &ReplayReport,
+    watched: &Watched,
+    at: Option<usize>,
+) -> Div {
+    let c = ui.c;
+    let rows = replay.moments.iter().enumerate().map(|(index, moment)| {
+        let here = at == Some(index);
+        let crashed = moment.kind == MomentKind::Crashed;
+        let line = div()
+            .id(("moment", index))
+            .flex()
+            .items_center()
+            .gap(px(14.))
+            .h(px(28.))
+            .px(px(12.))
+            .rounded(px(6.))
+            .when(here, |row| row.bg(c.raised))
+            .hover(move |row| row.bg(c.raised))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(150.))
+                    .truncate()
+                    .child(mono(moment.value.clone()).text_color(c.ink)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(mono(format!("{}:{}", moment.file, moment.line))),
+            )
+            .child(div().flex_none().text_color(if crashed { c.bad } else { c.quiet }).child(
+                match crashed {
+                    true => "when it crashed".to_string(),
+                    false => format!("instruction {}", grouped(moment.at)),
+                },
+            ));
+        ui.on(line, Action::Moment(index))
+    });
+    let note = watched.unoptimised.then_some(
+        "The program you ship keeps it only in a register, where it cannot be watched. This is \
+         the same program built without optimisation.",
+    );
+    div()
+        .flex()
+        .flex_col()
+        .child(row().mb(px(8.)).child(heading(ui, replay.answer())).when(
+            s.holdings.replay.is_some(),
+            |row| {
+                let back = Action::Watching(false);
+                row.child(quiet_button(ui, "unwatch", "Back to the bad value", back))
+            },
+        ))
+        .children(note.map(|note| div().mb(px(8.)).text_color(c.quiet).child(note)))
+        .children(rows)
 }
 
 /// One stop for each moment, evenly spaced: most of a run is nothing to do
@@ -157,25 +225,44 @@ fn label(index: usize, moment: &Moment) -> SharedString {
 fn sentence(replay: &ReplayReport, moment: &Moment) -> String {
     let is_cause = replay.cause() == Some(moment);
     match moment.kind {
-        _ if is_cause => replay.origin.describe(&moment.value),
+        MomentKind::Crashed if replay.watched.is_some() => {
+            format!("It was {} when the program stopped.", moment.value)
+        }
+        _ if is_cause && replay.watched.is_none() => replay.origin.describe(&moment.value),
         MomentKind::Crashed if replay.cause().is_none() => replay.answer(),
         MomentKind::Crashed => format!("It stopped here, on {}.", moment.value),
         MomentKind::Read => format!("{} is read here.", moment.value),
         MomentKind::Written => format!("{} is passed on here.", moment.value),
+        MomentKind::Changed => format!("It becomes {} here.", moment.value),
     }
 }
 
-fn values(ui: &Ui, moment: &Moment) -> Div {
+fn values(ui: &Ui, s: &AppState, moment: &Moment) -> Div {
     let c = ui.c;
-    let line = |(name, value): &(String, String)| {
-        mono(format!("{name} = {value}")).h(px(27.)).truncate().text_color(c.ink)
+    let crashed = moment.kind == MomentKind::Crashed;
+    let line = |(index, (name, value)): (usize, &(String, String))| {
+        let can = crashed && s.watchable().any(|able| able == name);
+        row()
+            .min_h(px(27.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(mono(format!("{name} = {value}")).text_color(c.ink)),
+            )
+            .when(can, |row| {
+                let watch = Action::Watch(name.clone());
+                let id = ("watch", index);
+                row.child(quiet_button(ui, id, "Every change", watch).flex_none())
+            })
     };
     div()
         .flex()
         .flex_col()
         .mt(px(18.))
         .child(heading(ui, format!("Values in {} then", short_path(&moment.function))).mb(px(4.)))
-        .children(moment.variables.iter().map(line))
+        .children(moment.variables.iter().enumerate().map(line))
         .when(moment.variables.is_empty(), |list| {
             list.child(
                 div()

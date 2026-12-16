@@ -364,3 +364,14 @@ jobs:
 
       - name: Phase 4 acceptance criterion
         run: cargo run --release -p binmap-eval -- acceptance4
+
+      # The address of `ring` is in a register the panic's own calls reuse.
+      - name: Every change to one variable
+        run: |
+          ./target/release/binmap-eval replay corpus/culprit --watch ring.head \
+            -- ring_never_wraps | tee /tmp/watch.out
+          grep -q "culprit::take = 8" /tmp/watch.out
+          grep -q "ring.head changed 9 times" /tmp/watch.out
+          if ./target/release/binmap-eval replay corpus/culprit --watch ring.next \
+            -- ring_never_wraps 2> /tmp/missing.out; then exit 1; fi
+          grep -q "there is no .ring.next." /tmp/missing.out

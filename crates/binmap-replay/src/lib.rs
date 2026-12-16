@@ -9,10 +9,13 @@
 //! "stated before a user's first failed attempt rather than after", and the
 //! reason is that the failure arrives at the end of a slow recording.
 pub mod asm;
+pub mod encoding;
 pub mod gdbmi;
 pub mod preflight;
 pub mod session;
 pub mod trace;
+pub mod watch;
 
 pub use preflight::{Obstacle, Readiness, readiness};
-pub use trace::{Run, explain};
+pub use trace::{NO_PLACE, Run, explain};
+pub use watch::names_a_variable;

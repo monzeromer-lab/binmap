@@ -110,6 +110,22 @@ fn everything_a_page_offers_is_in_find_too() {
 }
 
 #[test]
+fn everything_about_a_variables_changes_is_in_find_too() {
+    let mut control = control();
+    control.act(Action::Go(Place::Case("crash".into())));
+    control.act(Action::Moment(2));
+    let watch = Action::Watch("length".into());
+    assert!(offered(&control.state).contains(&watch), "at the crash");
+    assert_eq!(missing(&control.state), []);
+    control.act(Action::Moment(0));
+    assert!(!offered(&control.state).contains(&watch), "it is another call's variable there");
+
+    control.act(watch);
+    assert!(offered(&control.state).contains(&Action::Watching(false)));
+    assert_eq!(missing(&control.state), []);
+}
+
+#[test]
 fn every_step_of_writing_a_change_is_in_find_too() {
     let mut control = control();
     control.act(Action::Go(Place::Settings));

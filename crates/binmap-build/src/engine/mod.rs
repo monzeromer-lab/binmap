@@ -71,6 +71,7 @@ struct Inner {
     /// Crashes followed back in this session. Never saved.
     loads: Mutex<BTreeMap<String, binmap_core::load::LoadReport>>,
     replays: Mutex<BTreeMap<String, binmap_core::replay::ReplayReport>>,
+    watched: Mutex<BTreeMap<String, binmap_core::replay::ReplayReport>>,
     /// Profiles by target, each with the one it is compared against.
     profiles: Mutex<BTreeMap<String, profile::History>>,
     /// The last sweep of each page.
@@ -188,6 +189,7 @@ impl BinmapEngine {
                 crashes: Mutex::new(BTreeMap::new()),
                 loads: Mutex::new(BTreeMap::new()),
                 replays: Mutex::new(BTreeMap::new()),
+                watched: Mutex::new(BTreeMap::new()),
                 profiles: Mutex::new(BTreeMap::new()),
                 pages: Mutex::default(),
                 written: Mutex::new(None),
@@ -1121,6 +1123,7 @@ impl Inner {
             self.crashes.lock().expect("crashes poisoned").insert(target.id.clone(), report);
             // Whatever was followed back belonged to the crash before this.
             self.replays.lock().expect("replays poisoned").remove(&target.id);
+            self.watched.lock().expect("watched poisoned").remove(&target.id);
             self.persist(target)?;
             Ok(summary)
         });
@@ -1285,7 +1288,8 @@ impl Engine for BinmapEngine {
         | Request::AnalyseCrash { target, .. }
         | Request::Profile { target }
         | Request::Load { target }
-        | Request::Replay { target } = &request
+        | Request::Replay { target }
+        | Request::Watch { target, .. } = &request
         {
             // One that cannot be read has been set aside, so nothing is lost
             // by measuring; whoever opened the target was told.
@@ -1436,6 +1440,19 @@ impl Engine for BinmapEngine {
                     &cancellation,
                     move |inner, run, events, cancellation| {
                         inner.run_replay(run, &target, events, cancellation);
+                    },
+                );
+            }
+            Request::Watch { target, variable } => {
+                let target = self.inner.target_by_id(&target)?;
+                target.capabilities.require(binmap_core::Capability::ReplayDebugging)?;
+                let run = RunId(format!("watch-{}", target.id.replace("::", "-")));
+                return self.inner.detach(
+                    run,
+                    events,
+                    &cancellation,
+                    move |inner, run, events, cancellation| {
+                        inner.run_watch(run, &target, &variable, events, cancellation);
                     },
                 );
             }
@@ -1628,6 +1645,10 @@ impl Engine for BinmapEngine {
 
     fn replay(&self, target: &str) -> Option<binmap_core::replay::ReplayReport> {
         self.inner.replays.lock().expect("replays poisoned").get(target).cloned()
+    }
+
+    fn watched(&self, target: &str) -> Option<binmap_core::replay::ReplayReport> {
+        self.inner.watched.lock().expect("watched poisoned").get(target).cloned()
     }
 
     fn source(&self, file: &str, line: u32) -> binmap_core::profile::Listing {

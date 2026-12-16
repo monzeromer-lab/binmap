@@ -7,7 +7,7 @@
 //! and says so.
 
 use crate::asm::{Instruction, Memory, Operand, Register, survives_a_call};
-use crate::session::{Session, version};
+use crate::session::{Frame, Session, version};
 use binmap_core::error::{Error, Result};
 use binmap_core::event::Cancellation;
 use binmap_core::replay::{Moment, MomentKind, Origin, ReplayReport};
@@ -31,11 +31,16 @@ pub struct Run {
     /// Where the source the reader owns is.
     pub root: PathBuf,
     pub limit: Duration,
+    /// List every change to this variable, instead of following the bad value.
+    pub watch: Option<String>,
 }
+
+/// Why a variable cannot be watched in this build, where another may do.
+pub const NO_PLACE: &str = "is not kept in memory by the optimised program";
 
 /// Where the value being followed is.
 #[derive(Debug, Clone, PartialEq)]
-enum Place {
+pub(crate) enum Place {
     Register(Register),
     Memory { address: u64, size: u8 },
 }
@@ -75,6 +80,12 @@ pub fn explain(
     if session.ask("-break-insert __rustc::rust_panic").is_err() {
         let _ = session.ask("-break-insert rust_panic");
     }
+    // Without it most searches still end well, so it is said and not fatal.
+    let unrecorded = match crate::encoding::use_recorded_moves(&mut session) {
+        Ok(_) => None,
+        Err(Error::Cancelled) => return Err(Error::Cancelled),
+        Err(error) => Some(format!("some moves between registers were not recorded: {error}")),
+    };
     session.say("record full")?;
     let mut stopped = session.run("-exec-continue")?;
     while stopped.stop_reason() == Some("breakpoint-hit") && will_be_caught(&mut session, &main)? {
@@ -111,15 +122,30 @@ pub fn explain(
     session.ask("-break-delete")?;
     let instructions = session.position()?;
 
-    say("Following the value back");
-    let mut search =
-        Search { session, root: &run.root, moments: Vec::new(), steps: Vec::new(), pointer: false };
-    let first = if panicked { Some(search.at_panic()?) } else { search.at_fault()? };
-    let origin = match first {
-        Some(place) => search.follow(place)?,
-        None => Origin::Constant,
+    let mut search = Search {
+        session,
+        root: &run.root,
+        moments: Vec::new(),
+        steps: Vec::new(),
+        pointer: false,
+        fence: None,
     };
-    let Search { mut moments, steps, .. } = search;
+    let origin = match &run.watch {
+        Some(variable) => {
+            say("Looking for each change to it");
+            search.changes(variable)?
+        }
+        None => {
+            say("Following the value back");
+            let first = if panicked { Some(search.at_panic()?) } else { search.at_fault()? };
+            match first {
+                Some(place) => search.follow(place)?,
+                None => Origin::Constant,
+            }
+        }
+    };
+    let Search { mut moments, mut steps, .. } = search;
+    steps.extend(unrecorded);
     moments.reverse();
     Ok(ReplayReport {
         target: run.target.clone(),
@@ -133,6 +159,10 @@ pub fn explain(
         moments,
         origin,
         steps,
+        watched: run
+            .watch
+            .clone()
+            .map(|name| binmap_core::replay::Watched { name, unoptimised: false }),
     })
 }
 
@@ -154,14 +184,17 @@ fn will_be_caught(session: &mut Session, main: &str) -> Result<bool> {
     Ok(false)
 }
 
-struct Search<'a> {
-    session: Session,
+pub(crate) struct Search<'a> {
+    pub(crate) session: Session,
     root: &'a Path,
     /// Latest first, until the end.
     moments: Vec<Moment>,
-    steps: Vec<String>,
+    pub(crate) steps: Vec<String>,
     /// What is followed is an address that was bad when it was used.
     pointer: bool,
+    /// Where a call began, as its first instruction and the stack pointer
+    /// there. What was in its part of the stack before was another call's.
+    pub(crate) fence: Option<(u64, u64)>,
 }
 
 impl Search<'_> {
@@ -178,7 +211,7 @@ impl Search<'_> {
     }
 
     /// Go back to whatever last wrote these bytes. False where nothing did.
-    fn back_to_write(&mut self, address: u64, size: u8) -> Result<bool> {
+    pub(crate) fn back_to_write(&mut self, address: u64, size: u8) -> Result<bool> {
         let kind = match size {
             1 => "char",
             2 => "short",
@@ -188,9 +221,12 @@ impl Search<'_> {
         // A change, not any write: gdb's other watchpoints never fire on a
         // recording. A line that set it to what it already was is passed by.
         self.session.ask(&format!("-break-watch \"*(unsigned {kind} *){address:#x}\""))?;
+        if let Some((start, stack)) = self.fence {
+            self.session.ask(&format!("-break-insert -c \"$rsp == {stack:#x}\" *{start:#x}"))?;
+        }
         let stop = self.session.run("-exec-continue --reverse");
         self.session.ask("-break-delete")?;
-        if stop?.stop_reason() == Some("no-history") {
+        if matches!(stop?.stop_reason(), Some("no-history" | "breakpoint-hit")) {
             return Ok(false);
         }
         // gdb stops on one side of the write or the other.
@@ -204,6 +240,67 @@ impl Search<'_> {
             }
         }
         Err(Error::Other(format!("could not find what wrote to {address:#x}")))
+    }
+
+    /// Go back to where the call `index` places out made the call it is in.
+    /// Returns its place in the calls there.
+    ///
+    /// A call's registers are its own only until it calls something. Asked
+    /// later about a value it kept in one, gdb gives what has been put there
+    /// since, and does not say so.
+    fn back_to_call(&mut self, index: usize) -> Result<usize> {
+        let mut stack_of = |index: usize| {
+            self.session.ask(&format!("-stack-select-frame {index}"))?;
+            self.session.number("$sp")
+        };
+        let stack = stack_of(index)?;
+        // Calls the compiler folded into one function share its stack.
+        let mut called = None;
+        for inner in (0..index).rev() {
+            if stack_of(inner)? != stack {
+                called = Some(inner);
+                break;
+            }
+        }
+        let Some(called) = called else {
+            self.session.ask("-stack-select-frame 0")?;
+            return Ok(index);
+        };
+        let start = self.session.function_start(called > 0)?;
+        self.session.ask("-stack-select-frame 0")?;
+        let entry = stack.wrapping_sub(8);
+        self.session.ask(&format!("-break-insert -c \"$rsp == {entry:#x}\" *{start:#x}"))?;
+        let stop = self.session.run("-exec-continue --reverse");
+        self.session.ask("-break-delete")?;
+        if stop?.stop_reason() != Some("breakpoint-hit") {
+            return Err(Error::Other("the call was made before the recording began".into()));
+        }
+        // It may have come by way of a jump or two.
+        for _ in 0..4 {
+            if !self.back()? {
+                break;
+            }
+            if self.instruction()?.0.is_call() {
+                return Ok(index - called - 1);
+            }
+        }
+        Err(Error::Other("could not find where the call was made".into()))
+    }
+
+    /// Ask something of the call `index` places out, as it was when it made
+    /// the call it is in, and come back.
+    pub(crate) fn in_call<T>(
+        &mut self,
+        index: usize,
+        ask: impl FnOnce(&mut Self, usize) -> Result<T>,
+    ) -> Result<T> {
+        if index == 0 {
+            return ask(self, 0);
+        }
+        let here = self.session.bookmark()?;
+        let answer = self.back_to_call(index).and_then(|index| ask(self, index));
+        self.session.return_to(&here)?;
+        answer
     }
 
     fn address(&mut self, memory: &Memory) -> Result<u64> {
@@ -238,7 +335,7 @@ impl Search<'_> {
         Ok((offset < size).then_some(offset))
     }
 
-    fn value(&mut self, place: &Place) -> Result<u64> {
+    pub(crate) fn value(&mut self, place: &Place) -> Result<u64> {
         let (raw, size) = match place {
             Place::Register(register) if register.whole.starts_with("xmm") => {
                 let half = (register.offset / 8).min(1);
@@ -262,24 +359,41 @@ impl Search<'_> {
         Ok(if size >= 8 { raw } else { raw & ((1 << (8 * u32::from(size))) - 1) })
     }
 
-    /// Keep this moment, where it is in the reader's own code.
-    fn note(&mut self, kind: MomentKind, value: u64) -> Result<()> {
-        let frames = self.session.frames(40)?;
-        let own = frames.iter().enumerate().find_map(|(index, frame)| {
+    /// The calls in the reader's own code, as their place in `frames`.
+    pub(crate) fn own(&self, frames: &[Frame]) -> Vec<(usize, String, u32)> {
+        let own = frames.iter().enumerate().filter_map(|(index, frame)| {
             let file = Path::new(frame.file.as_deref()?).strip_prefix(self.root).ok()?;
             let yours = !file.starts_with("target") && !file.starts_with("vendor");
             yours.then(|| (index, file.display().to_string(), frame.line.unwrap_or(0)))
         });
-        let Some((index, file, line)) = own else { return Ok(()) };
-        // One line often takes several instructions, and is one moment.
-        if self.moments.last().is_some_and(|last| last.file == file && last.line == line) {
+        own.collect()
+    }
+
+    /// Keep this moment, where it is in the reader's own code.
+    fn note(&mut self, kind: MomentKind, value: u64) -> Result<()> {
+        self.note_as(kind, shown(value))
+    }
+
+    pub(crate) fn note_as(&mut self, kind: MomentKind, value: String) -> Result<()> {
+        let frames = self.session.frames(40)?;
+        let Some((index, file, line)) = self.own(&frames).into_iter().next() else {
+            return Ok(());
+        };
+        // One line often takes several instructions, and is one moment. A line
+        // in a loop that changes a variable each time round is several.
+        if kind != MomentKind::Changed
+            && self.moments.last().is_some_and(|last| last.file == file && last.line == line)
+        {
             return Ok(());
         }
-        let variables = self.session.variables(index).unwrap_or_default();
+        let variables = match self.in_call(index, |search, index| search.session.variables(index)) {
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            found => found.unwrap_or_default(),
+        };
         self.moments.push(Moment {
             at: self.session.position()?,
             kind,
-            value: shown(value),
+            value,
             function: frames[index].function.clone(),
             file,
             line,
@@ -388,13 +502,7 @@ impl Search<'_> {
                 frame.file.as_deref().is_some_and(|file| Path::new(file).starts_with(self.root))
             })
             .ok_or_else(|| Error::Other("none of the calls that panicked are yours".into()))?;
-        self.session.ask(&format!("-stack-select-frame {own}"))?;
-        let stack = self.session.number("$sp")?;
-        self.session.ask("-stack-select-frame 0")?;
-        // The call into the panic left its return address just below.
-        if !self.back_to_write(stack.wrapping_sub(8), 8)? {
-            return Err(Error::Other("the panic began before the recording did".into()));
-        }
+        self.back_to_call(own)?;
         let (_, text) = self.instruction()?;
         // From the stack: the call itself often goes through a table.
         let to = own.checked_sub(1).map(|at| frames[at].function.clone()).unwrap_or_default();

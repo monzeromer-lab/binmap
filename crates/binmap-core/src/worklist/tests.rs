@@ -163,6 +163,7 @@ fn recording(crashed_at: u32) -> ReplayReport {
         ],
         origin: Origin::Constant,
         steps: Vec::new(),
+        watched: None,
     }
 }
 

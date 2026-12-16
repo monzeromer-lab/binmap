@@ -236,6 +236,8 @@ pub struct Holdings {
     pub profile: Option<ProfileReport>,
     pub crash: Option<CrashReport>,
     pub replay: Option<ReplayReport>,
+    /// Every change to one variable, where somebody asked about one.
+    pub watched: Option<ReplayReport>,
     pub load: Option<LoadReport>,
     /// What the program would be given, were its crash recorded now.
     pub replay_arguments: Vec<String>,
@@ -244,6 +246,11 @@ pub struct Holdings {
 }
 
 impl Holdings {
+    /// The changes to a variable, or else the way to the cause.
+    pub fn recording(&self, watching: bool) -> Option<&ReplayReport> {
+        self.watched.as_ref().filter(|_| watching).or(self.replay.as_ref())
+    }
+
     pub fn readings(&self) -> Readings<'_> {
         Readings {
             attribution: self.attribution.as_ref(),

@@ -116,7 +116,7 @@ impl Control {
     /// Load the source beside the selected call, or the selected moment.
     fn follow_frame(&mut self) {
         let moment = self.state.moment.and_then(|index| {
-            let moment = self.state.holdings.replay.as_ref()?.moments.get(index)?;
+            let moment = self.state.recording()?.moments.get(index)?;
             Some(self.engine.source(&moment.file, moment.line))
         });
         self.state.source = moment.or_else(|| {
@@ -390,9 +390,20 @@ impl Control {
                 let target = self.state.selected_target.clone()?;
                 self.start(Purpose::Record, "Recording the crash", Request::Replay { target });
             }
+            Action::Watch(variable) => {
+                let target = self.state.selected_target.clone()?;
+                let label = format!("Recording every change to {variable}");
+                self.start(Purpose::Record, &label, Request::Watch { target, variable });
+            }
+            Action::Watching(changes) => {
+                self.state.go(Place::Case("crash".into()));
+                self.state.watching = changes && self.state.holdings.watched.is_some();
+                self.state.moment = self.state.recording().map(|_| 0);
+                self.follow_frame();
+            }
             Action::Moment(index) => {
                 self.state.go(Place::Case("crash".into()));
-                let stops = self.state.holdings.replay.as_ref().map_or(0, |r| r.moments.len());
+                let stops = self.state.recording().map_or(0, |r| r.moments.len());
                 if index < stops {
                     self.state.moment = Some(index);
                     self.follow_frame();

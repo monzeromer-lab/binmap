@@ -32,6 +32,8 @@ pub enum MomentKind {
     Read,
     /// Put in memory, or passed on.
     Written,
+    /// What a chosen variable holds became something else.
+    Changed,
 }
 
 impl MomentKind {
@@ -40,6 +42,7 @@ impl MomentKind {
             MomentKind::Crashed => "Crashed",
             MomentKind::Read => "Read",
             MomentKind::Written => "Written",
+            MomentKind::Changed => "Changed",
         }
     }
 }
@@ -57,6 +60,8 @@ pub enum Origin {
     BeforeRecording,
     /// The search has a limit, and reached it.
     OutOfSteps,
+    /// The call the variable belongs to had only just begun.
+    CallBegan,
 }
 
 impl Origin {
@@ -74,6 +79,7 @@ impl Origin {
             Origin::OutOfSteps => {
                 format!("The search stopped here at its limit. {value} may come from further back.")
             }
+            Origin::CallBegan => "The call it belongs to begins before this.".into(),
         }
     }
 }
@@ -93,6 +99,19 @@ pub struct ReplayReport {
     pub origin: Origin,
     /// Every place the value was followed to, latest first, as it was found.
     pub steps: Vec<String>,
+    /// The variable whose every change this is, where one was asked about. The
+    /// moments are then those changes, and the crash.
+    #[serde(default)]
+    pub watched: Option<Watched>,
+}
+
+/// A variable somebody asked about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Watched {
+    pub name: String,
+    /// The optimised program keeps it in a register, so this is a recording of
+    /// the program built without optimisation.
+    pub unoptimised: bool,
 }
 
 impl ReplayReport {
@@ -103,6 +122,9 @@ impl ReplayReport {
 
     /// What was found, in one sentence.
     pub fn answer(&self) -> String {
+        if let Some(watched) = &self.watched {
+            return self.changes_of(watched);
+        }
         match (self.cause(), &self.origin) {
             (Some(cause), _) => {
                 format!("The value behind it was set in {}:{}.", cause.file, cause.line)
@@ -115,5 +137,21 @@ impl ReplayReport {
                 origin.describe(value)
             }
         }
+    }
+
+    fn changes_of(&self, watched: &Watched) -> String {
+        let changes = self.moments.iter().filter(|m| m.kind == MomentKind::Changed).count();
+        let since = match (&self.origin, changes) {
+            (Origin::OutOfSteps, _) => "at the least, and the search stopped there",
+            (Origin::CallBegan, _) => "after its call began",
+            _ => "while it was being recorded",
+        };
+        let times = match changes {
+            0 => "did not change".to_string(),
+            1 => "changed once".into(),
+            2 => "changed twice".into(),
+            n => format!("changed {n} times"),
+        };
+        format!("{} {times} {since}.", watched.name)
     }
 }

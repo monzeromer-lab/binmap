@@ -212,6 +212,10 @@ struct ProfileOptions {
 struct ReplayOptions {
     #[command(flatten)]
     open: Options,
+    /// List every change to this variable instead, such as `total` or
+    /// `account.balance`.
+    #[arg(long)]
+    watch: Option<String>,
     /// Passed to the program. Overrides `[replay] arguments` in binmap.toml.
     #[arg(last = true)]
     arguments: Vec<String>,
@@ -636,8 +640,19 @@ fn replay(options: &ReplayOptions) -> Result<bool, String> {
     })?;
     let target =
         choose(&engine, options.open.target.as_deref(), binmap_core::Capability::ReplayDebugging)?;
-    run_to_end(&engine, Request::Replay { target: target.id.clone() })?;
-    let report = engine.replay(&target.id).ok_or("the run finished and left no recording")?;
+    let id = target.id.clone();
+    let report = match &options.watch {
+        Some(variable) => {
+            let variable = variable.clone();
+            run_to_end(&engine, Request::Watch { target: id, variable })?;
+            engine.watched(&target.id)
+        }
+        None => {
+            run_to_end(&engine, Request::Replay { target: id })?;
+            engine.replay(&target.id)
+        }
+    };
+    let report = report.ok_or("the run finished and left no recording")?;
     println!("\n  ran    {}", report.command);
     println!("  with   {}, {} instructions recorded", report.recorder, report.instructions);
     println!("  ended  {}\n", report.ended);
@@ -726,7 +741,12 @@ fn print_moments(report: &binmap_core::replay::ReplayReport) {
             println!("             {name} = {value}");
         }
     }
-    if let Some(cause) = report.cause() {
+    if let Some(watched) = &report.watched {
+        println!("  {}", report.answer());
+        if watched.unoptimised {
+            println!("  In the program built without optimisation, which is not the one you ship.");
+        }
+    } else if let Some(cause) = report.cause() {
         println!("  {}", report.origin.describe(&cause.value));
     }
 }
@@ -769,6 +789,7 @@ fn acceptance_phase_four(options: &Acceptance4Options) -> Result<bool, String> {
                 directory: root.clone(),
                 root: root.clone(),
                 limit: std::time::Duration::from_secs(120),
+                watch: None,
             },
             Cancellation::new(),
             &mut |_| {},

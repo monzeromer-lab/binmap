@@ -155,6 +155,28 @@ fn a_recording_opens_on_what_set_the_value_and_steps_to_the_crash() {
 }
 
 #[test]
+fn a_variables_changes_are_shown_beside_the_way_to_the_cause() {
+    let engine = engine().with_core("/app/core.7").finding_crash(a_crash()).finding_cause(replay());
+    let (mut control, _engine) = open(engine.finishing());
+    control.act(Action::CheckCrash("/app/core.7".into()));
+    assert_eq!(control.state.watchable().count(), 0, "nothing was recorded yet");
+    control.act(Action::Record);
+    assert_eq!(control.state.watchable().collect::<Vec<_>>(), ["length"]);
+
+    control.act(Action::Watch("length".into()));
+    assert!(control.state.watching);
+    assert_eq!(control.state.moment, Some(0));
+    let answer = control.state.recording().unwrap().answer();
+    assert_eq!(answer, "length changed twice while it was being recorded.");
+
+    // The first answer is still there, and so is the way back to this one.
+    control.act(Action::Watching(false));
+    assert!(control.state.recording().unwrap().watched.is_none());
+    control.act(Action::Watching(true));
+    assert!(control.state.recording().unwrap().watched.is_some());
+}
+
+#[test]
 fn an_answer_does_not_pull_the_reader_off_another_page() {
     let (mut control, engine) = open(engine().finding_crash(a_crash()));
     engine.script(vec![started(None)]);

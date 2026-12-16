@@ -85,6 +85,10 @@ pub enum Action {
     Frame(usize),
     /// Record the crash happening again, and follow the bad value back.
     Record,
+    /// Record it once more, for every change to one variable.
+    Watch(String),
+    /// Show those changes, or go back to the way to the cause.
+    Watching(bool),
     /// Go to one stop on that way back.
     Moment(usize),
     Flame(Option<usize>),
@@ -140,6 +144,7 @@ impl Action {
                 | Action::MeasureAgain
                 | Action::CarryOn
                 | Action::Record
+                | Action::Watch(_)
                 | Action::Rebase
                 | Action::Propose(_)
                 | Action::Write
@@ -212,6 +217,9 @@ pub struct AppState {
     pub frame: Option<usize>,
     /// The stop in view, when what is in view is a recording and not the dump.
     pub moment: Option<usize>,
+    /// Which of the two recordings is in view, where a variable was asked
+    /// about.
+    pub watching: bool,
     pub source: Option<Listing>,
 
     flame: Option<usize>,
@@ -277,6 +285,11 @@ impl AppState {
         if self.holdings.replay != holdings.replay {
             // Where the value was set, which is what was asked.
             self.moment = holdings.replay.as_ref().map(|_| 0);
+            self.watching = false;
+        }
+        if self.holdings.watched != holdings.watched {
+            self.watching = holdings.watched.is_some();
+            self.moment = holdings.recording(self.watching).map(|_| 0);
         }
         if self.holdings.profile != holdings.profile {
             self.flame = None;
@@ -432,7 +445,20 @@ impl AppState {
     /// The recording, while its crash is the page in view.
     fn open_recording(&self) -> Option<&ReplayReport> {
         let crashed = matches!(self.case()?.subject, Subject::Crash);
-        self.holdings.replay.as_ref().filter(|_| crashed)
+        self.recording().filter(|_| crashed)
+    }
+
+    /// The recording in view: the way to the cause, or a variable's changes.
+    pub fn recording(&self) -> Option<&ReplayReport> {
+        self.holdings.recording(self.watching)
+    }
+
+    /// The variables that can be asked about: those in view where it crashed.
+    pub fn watchable(&self) -> impl Iterator<Item = &str> {
+        let crashed = self.recording().and_then(|recording| recording.moments.last());
+        let can = self.progress.is_none() && self.shared.is_none();
+        let names = crashed.filter(|_| can).into_iter().flat_map(|moment| &moment.variables);
+        names.map(|(name, _)| name.as_str())
     }
 
     /// The moment before or after the one in view. From the core dump, which

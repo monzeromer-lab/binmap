@@ -102,9 +102,11 @@ The plan asks for these and they are not here.
 - **Keys.** A model's key is read from the environment. There is no key store
   and no screen for one.
 - **In a crash:** a value the compiler dropped is reported as optimised away
-  and not worked out from the instructions. Values in floating-point registers are not read. Stepping
-  through a recording is limited to the stops the search found: you cannot set
-  a watchpoint of your own.
+  and not worked out from the instructions. Values in floating-point registers
+  are not read. A recording can be followed back from the bad value, or through
+  every change to one variable you choose, and not stepped through freely. gdb
+  17.1 does not record a few instructions, so a value that passed through one,
+  such as `popcnt` or `bsf`, can be lost on the way back.
 - **In a profile:** no hardware counters, so no cache or branch misses.
 - **Interface tests that compare pictures.** Pages are tested for what they
   offer and not for how they look.
@@ -245,8 +247,9 @@ allow-cloud = true
 
 A section or a setting Binmap does not know is refused by name.
 
-Each analysis has a command that needs no window: `binmap-eval profile`, `replay` and
-`load`. `load` blocks every server but its own, so nothing leaves your machine,
+Each analysis has a command that needs no window: `binmap-eval profile`,
+`replay` and `load`. `replay --watch total` lists every change to a variable
+instead of following the bad value. `load` blocks every server but its own, so nothing leaves your machine,
 and lists what the page asked others for.
 
 ## The gates

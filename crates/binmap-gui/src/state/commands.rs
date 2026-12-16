@@ -98,7 +98,11 @@ impl AppState {
                 }
                 Some(replay) if replay.cause().is_some() => {
                     let label = "Show the line that set the bad value".to_string();
-                    add("Go to", label, None, Action::Moment(0));
+                    let action = match self.watching {
+                        true => Action::Watching(false),
+                        false => Action::Moment(0),
+                    };
+                    add("Go to", label, None, action);
                 }
                 _ => {}
             }
@@ -221,7 +225,17 @@ impl AppState {
             if !self.show_all {
                 add("Show every call".into(), Action::ShowAll);
             }
-            let moments = h.replay.iter().flat_map(|replay| &replay.moments).enumerate();
+            for name in self.watchable() {
+                add(format!("Show every change to {name}"), Action::Watch(name.to_string()));
+            }
+            if let (Some(watched), Some(_)) = (&h.watched, &h.replay) {
+                let label = match (self.watching, &watched.watched) {
+                    (false, Some(watched)) => format!("Back to the changes to {}", watched.name),
+                    _ => "Back to the bad value".into(),
+                };
+                add(label, Action::Watching(!self.watching));
+            }
+            let moments = self.recording().into_iter().flat_map(|r| &r.moments).enumerate();
             for (index, moment) in moments {
                 let label = format!("Go to {}:{} in the recording", moment.file, moment.line);
                 add(label, Action::Moment(index));

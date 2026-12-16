@@ -2,7 +2,7 @@
 
 use super::Inner;
 use super::profile::workload_arguments;
-use binmap_core::config::{DebugInfo, Strip};
+use binmap_core::config::{DebugInfo, OptLevel, Strip};
 use binmap_core::configuration::BuildConfiguration;
 use binmap_core::error::{Error, Result};
 use binmap_core::event::{Cancellation, EngineEvent, EventSink, RunId};
@@ -20,10 +20,57 @@ impl Inner {
         events: &dyn EventSink,
         cancellation: &Cancellation,
     ) {
-        events.emit(match self.replay(&run, target, events, cancellation) {
+        let found = self.replay(&run, target, None, OptLevel::Three, events, cancellation);
+        events.emit(match found {
             Ok(report) => {
                 let summary = report.answer();
                 self.replays.lock().expect("replays poisoned").insert(target.id.clone(), report);
+                EngineEvent::Finished { run, summary }
+            }
+            Err(Error::Cancelled) => EngineEvent::Cancelled { run, completed: 0 },
+            Err(error) => EngineEvent::Failed { run, error: error.to_string() },
+        });
+    }
+
+    /// Every change to one variable.
+    ///
+    /// The optimised program first, because that is the one that crashed. It
+    /// keeps many variables only in registers, where there is nothing to
+    /// watch, and then the program is built without optimisation.
+    pub(super) fn run_watch(
+        &self,
+        run: RunId,
+        target: &Target,
+        variable: &str,
+        events: &dyn EventSink,
+        cancellation: &Cancellation,
+    ) {
+        let record = |level| self.replay(&run, target, Some(variable), level, events, cancellation);
+        let found = match record(OptLevel::Three) {
+            Err(Error::Other(said)) if said.contains(binmap_replay::NO_PLACE) => {
+                record(OptLevel::Zero)
+                    .map(|mut report| {
+                        if let Some(watched) = &mut report.watched {
+                            watched.unoptimised = true;
+                        }
+                        report
+                    })
+                    .map_err(|error| match error {
+                        Error::Other(said) if said.contains(binmap_replay::NO_PLACE) => {
+                            Error::Other(format!(
+                                "`{variable}` has no place in memory that can be watched, even in \
+                             the program built without optimisation"
+                            ))
+                        }
+                        error => error,
+                    })
+            }
+            found => found,
+        };
+        events.emit(match found {
+            Ok(report) => {
+                let summary = report.answer();
+                self.watched.lock().expect("watched poisoned").insert(target.id.clone(), report);
                 EngineEvent::Finished { run, summary }
             }
             Err(Error::Cancelled) => EngineEvent::Cancelled { run, completed: 0 },
@@ -49,6 +96,8 @@ impl Inner {
         &self,
         run: &RunId,
         target: &Target,
+        watch: Option<&str>,
+        level: OptLevel,
         events: &dyn EventSink,
         cancellation: &Cancellation,
     ) -> Result<ReplayReport> {
@@ -67,10 +116,18 @@ impl Inner {
         };
 
         let _lock = crate::lock::ProjectLock::acquire(&config.target_directory)?;
-        say("Building with full debug information, so values have names");
+        // Before a build and a slow recording, and not after them.
+        if let Some(variable) = watch.filter(|name| !binmap_replay::names_a_variable(name)) {
+            return Err(Error::Other(format!("`{variable}` is not the name of a variable")));
+        }
+        say(match level {
+            OptLevel::Zero => "Building without optimisation, so it has a place in memory",
+            _ => "Building with full debug information, so values have names",
+        });
         let configuration = BuildConfiguration {
             debug: Some(DebugInfo::Full),
             strip: Some(Strip::None),
+            opt_level: Some(level),
             ..BuildConfiguration::default_release()
         };
         let program = self.builder.build(target, &configuration)?.artifact.ok_or_else(|| {
@@ -94,6 +151,7 @@ impl Inner {
                 directory: config.root.clone(),
                 root: config.root.clone(),
                 limit: Duration::from_secs(u64::from(config.replay.seconds)),
+                watch: watch.map(str::to_string),
             },
             cancellation.clone(),
             &mut say,

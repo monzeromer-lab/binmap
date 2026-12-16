@@ -289,6 +289,8 @@ pub enum Request {
     /// Run the target until it crashes, recording it, and follow the value
     /// that did it back to where it was set (`F4.1`–`F4.5`, `A4.1`).
     Replay { target: String },
+    /// Record the crash again and list every change to one variable (`F4.3`).
+    Watch { target: String, variable: String },
     /// Ask the selected reasoner a question about a target (`A1.1`, `U1.3`).
     ///
     /// The engine decides whether a model is called at all: `§2.4` is that the
@@ -409,6 +411,7 @@ pub trait Engine: Send + Sync {
             profile: self.profile(target),
             crash: self.crash(target),
             replay: self.replay(target),
+            watched: self.watched(target),
             load: self.load(target),
             replay_arguments: self.replay_arguments(target),
             own: self.own_crates(),
@@ -448,6 +451,11 @@ pub trait Engine: Send + Sync {
     /// Never from an earlier one: a value is read out of a recording, and the
     /// recording is gone (`F4.5`).
     fn replay(&self, _target: &str) -> Option<crate::replay::ReplayReport> {
+        None
+    }
+
+    /// Every change to the variable last asked about, under the same terms.
+    fn watched(&self, _target: &str) -> Option<crate::replay::ReplayReport> {
         None
     }
 

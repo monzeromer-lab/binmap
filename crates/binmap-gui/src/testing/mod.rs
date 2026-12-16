@@ -16,7 +16,7 @@ use binmap_core::finding::Finding;
 use binmap_core::gate::{Gate, GateOutcome, GateResult, VerificationReport};
 use binmap_core::load::{LoadReport, Network, Phase, PhaseTime, Spread};
 use binmap_core::reasoner::Reasoner;
-use binmap_core::replay::{Moment, MomentKind, Origin, ReplayReport};
+use binmap_core::replay::{Moment, MomentKind, Origin, ReplayReport, Watched};
 use binmap_core::traits::{Target, TargetFamily};
 use binmap_core::{Capabilities, Capability};
 use std::path::PathBuf;
@@ -36,6 +36,7 @@ struct Held {
     load: Option<LoadReport>,
     next_replay: Option<ReplayReport>,
     replay: Option<ReplayReport>,
+    watched: Option<ReplayReport>,
     tier: TrustTier,
     applied: Option<String>,
 }
@@ -282,7 +283,21 @@ pub fn replay() -> ReplayReport {
         ],
         origin: Origin::Constant,
         steps: vec!["crashed at `mov rax, [rcx]` with 64".into()],
+        watched: None,
     }
+}
+
+/// A variable that changed twice before the same crash.
+fn changes(variable: &str) -> ReplayReport {
+    let mut report = replay();
+    for (index, moment) in report.moments.iter_mut().enumerate() {
+        if moment.kind != MomentKind::Crashed {
+            moment.kind = MomentKind::Changed;
+        }
+        moment.value = index.to_string();
+    }
+    report.watched = Some(Watched { name: variable.into(), unoptimised: true });
+    report
 }
 
 /// A crash in `entries`, innermost first.
@@ -342,6 +357,9 @@ impl Engine for ScriptedEngine {
                 let mut held = self.held();
                 held.replay = held.next_replay.take();
             }
+            Request::Watch { variable, .. } => {
+                self.held().watched = Some(changes(variable));
+            }
             Request::Load { .. } => {
                 let mut held = self.held();
                 held.load = held.next_load.take();
@@ -393,6 +411,10 @@ impl Engine for ScriptedEngine {
 
     fn replay(&self, _: &str) -> Option<ReplayReport> {
         self.held().replay.clone()
+    }
+
+    fn watched(&self, _: &str) -> Option<ReplayReport> {
+        self.held().watched.clone()
     }
 
     fn export_session(&self, target: &str) -> binmap_core::Result<(PathBuf, String)> {

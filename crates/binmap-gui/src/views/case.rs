@@ -27,11 +27,17 @@ pub fn page(ui: &Ui, s: &AppState, case: &Case) -> Div {
             Subject::Weight { area } => files(ui, s, area.as_deref()),
         })
         .child(known(ui, s, case));
+    // An answer about a variable is at the top, wherever it was asked from.
+    let watched = s.holdings.watched.as_ref().and_then(|report| report.watched.as_ref());
+    let subject = match (&case.subject, watched) {
+        (Subject::Crash, Some(watched)) if s.watching => format!("{} {}", case.id, watched.name),
+        _ => case.id.clone(),
+    };
     div()
         .flex()
         .flex_col()
         .size_full()
-        .child(crate::widgets::page(SharedString::from(case.id.clone()), body))
+        .child(crate::widgets::page(SharedString::from(subject), body))
         .child(match &case.subject {
             Subject::Settings { .. } => settings::actions(ui, s),
             _ => no_fix(ui, s),

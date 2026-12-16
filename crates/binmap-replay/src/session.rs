@@ -252,6 +252,20 @@ impl Session {
         Ok((field("inst"), field("func-name")))
     }
 
+    /// Where the function of the selected call starts.
+    ///
+    /// A caller is standing after its call, which for one that never returns
+    /// may be past the function's end.
+    pub fn function_start(&mut self, is_a_caller: bool) -> Result<u64> {
+        let at = self.number("$pc")? - u64::from(is_a_caller);
+        let record = self.ask(&format!("-data-disassemble -s {at:#x} -e {:#x} -- 0", at + 1))?;
+        let first = record.fields.get("asm_insns").and_then(|raw| items(raw).into_iter().next());
+        first
+            .and_then(|first| first.get("offset")?.parse::<u64>().ok())
+            .map(|offset| at - offset)
+            .ok_or_else(|| Error::Other("gdb does not know where this function begins".into()))
+    }
+
     /// How many instructions into the recording this is.
     pub fn position(&mut self) -> Result<u64> {
         let said = self.say("info record")?;
@@ -263,6 +277,19 @@ impl Session {
         after("Current instruction number is")
             .or_else(|| after("Highest recorded instruction number is"))
             .ok_or_else(|| Error::Other("nothing was recorded".into()))
+    }
+
+    /// What to give `return_to` to be back here.
+    pub fn bookmark(&mut self) -> Result<String> {
+        let said = self.say("info record")?;
+        let current = said.split_once("Current instruction number is ").map(|(_, rest)| rest);
+        let digits = |rest: &str| rest.chars().take_while(char::is_ascii_digit).collect();
+        // Standing at the end, it gives no current one.
+        Ok(current.map(digits).filter(|at: &String| !at.is_empty()).unwrap_or("end".into()))
+    }
+
+    pub fn return_to(&mut self, bookmark: &str) -> Result<()> {
+        self.say(&format!("record goto {bookmark}")).map(|_| ())
     }
 
     pub fn frames(&mut self, most: usize) -> Result<Vec<Frame>> {
