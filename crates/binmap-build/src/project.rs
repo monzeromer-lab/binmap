@@ -380,10 +380,9 @@ mod tests {
         let (_, targets) = discover(&runner, root).unwrap();
         for target in targets {
             for unshipped in [
-                // Phase 2 built the rest of the native backend, but nothing
-                // disassembles yet: `F2.5`'s recovery of optimised-out values
-                // through the instruction stream is the one piece of Phase 2
-                // that is not here.
+                // A crash shows the instructions around where it stopped, and
+                // reads more of them to work out what was lost. No page lists
+                // the instructions of a function somebody chooses.
                 Capability::Disassembly,
                 // Phase 3's web half. A V8 profile is read, but load-time
                 // phases are not measured.

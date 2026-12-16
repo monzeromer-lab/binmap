@@ -70,6 +70,10 @@ tracing = "0.1"
 # gimli is in the lockfile via gpui's backtrace crate; that one is not in our
 # tree and nothing here links against it.
 gimli = "0.33"
+# What an x86 instruction reads and writes, which `objdump` does not say. A
+# value that is worked out from instructions needs every one of those.
+yaxpeax-x86 = { version = "2.2", default-features = false, features = ["std", "fmt", "behavior"] }
+yaxpeax-arch = { version = "0.3", default-features = false }
 object = { version = "0.40.0", default-features = false, features = ["read", "std", "elf", "wasm"] }
 cargo_metadata = "0.23.1"
 fs4 = { version = "0.13", default-features = false, features = ["sync"] }

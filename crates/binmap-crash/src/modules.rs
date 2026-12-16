@@ -60,11 +60,15 @@ impl Module {
 
         let file = object::File::parse(&*self.data).ok()?;
         let section = file.sections().find(|section| {
-            let writable = match section.flags() {
-                SectionFlags::Elf { sh_flags, .. } => sh_flags.0 & elf::SHF_WRITE.0 != 0,
-                _ => true,
+            // Debug information is not loaded, and says it is at zero. Asked
+            // only whether it is writable, it answers for any low address.
+            let fixed = match section.flags() {
+                SectionFlags::Elf { sh_flags, .. } => {
+                    sh_flags.0 & (elf::SHF_WRITE.0 | elf::SHF_ALLOC.0) == elf::SHF_ALLOC.0
+                }
+                _ => false,
             };
-            !writable && (section.address()..section.address() + section.size()).contains(&address)
+            fixed && (section.address()..section.address() + section.size()).contains(&address)
         })?;
         let start = (address - section.address()) as usize;
         section.data().ok()?.get(start..start.checked_add(length)?).map(<[u8]>::to_vec)
@@ -76,6 +80,25 @@ impl Module {
         let after = index.partition_point(|(start, ..)| *start <= address);
         let (_, end, offset) = index[..after].last()?;
         (address < *end).then_some(*offset)
+    }
+
+    /// Where the function at a link-time address starts and ends.
+    pub fn function(&self, address: u64) -> Option<(u64, u64)> {
+        let index = self.index.get_or_init(|| self.build_index());
+        let after = index.partition_point(|(start, ..)| *start <= address);
+        let (start, end, _) = index[..after].last()?;
+        (address < *end).then_some((*start, *end))
+    }
+
+    /// Whether unwinding a panic can continue inside the function at an
+    /// address, which is a way into it that no jump shows.
+    pub fn is_landed_in(&self, address: u64) -> bool {
+        use gimli::{BaseAddresses, EhFrame, LittleEndian, UnwindSection};
+        let table = EhFrame::new(&self.eh_frame, LittleEndian);
+        let bases = BaseAddresses::default().set_eh_frame(self.eh_frame_address);
+        self.unwind_entry(address)
+            .and_then(|at| table.fde_from_offset(&bases, at.into(), EhFrame::cie_from_offset).ok())
+            .is_none_or(|entry| entry.lsda().is_some())
     }
 
     fn build_index(&self) -> Vec<(u64, u64, usize)> {
@@ -96,6 +119,46 @@ impl Module {
         }
         index.sort_unstable();
         index
+    }
+}
+
+#[cfg(test)]
+impl Module {
+    /// One with nothing in it, at its own link-time addresses.
+    pub fn empty() -> Self {
+        Self {
+            path: String::new(),
+            base: 0,
+            bias: 0,
+            data: Vec::new(),
+            eh_frame: Vec::new(),
+            eh_frame_address: 0,
+            end: 0,
+            index: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object::{Object, ObjectSection};
+
+    #[test]
+    fn what_could_be_written_to_is_not_read_from_the_file() {
+        let data = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let place = |name: &str| {
+            let file = object::File::parse(&*data).unwrap();
+            file.section_by_name(name).map(|section| section.address())
+        };
+        let constant = place(".rodata").expect("a program has constants");
+        let variable = place(".data").expect("a program has variables");
+        let module = Module { data: data.clone(), ..Module::empty() };
+        assert!(module.read_only(constant, 8).is_some());
+        // The debug information says it is at zero and is longer than this
+        // address, so it was read as if it were the variable.
+        assert_eq!(module.read_only(variable, 8), None);
+        assert_eq!(module.read_only(0x40, 8), None);
     }
 }
 

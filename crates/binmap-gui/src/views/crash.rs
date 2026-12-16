@@ -3,7 +3,7 @@
 use super::replay;
 use crate::dispatch::Ui;
 use crate::state::{Action, AppState};
-use crate::theme::MONO;
+use crate::theme::{MONO, SANS};
 use crate::widgets::{button, code, heading};
 use binmap_core::crash::{CodeAt, Held, Instruction, NO_VARIABLES, StackEntry, Variable};
 use binmap_core::worklist::{capitalised, short_path};
@@ -142,7 +142,11 @@ fn held(ui: &Ui, entry: &StackEntry, otherwise: &'static str) -> Option<Div> {
     }
     let name = entry.function.as_deref().map_or("it".into(), short_path);
     let row = |variable: &Variable| {
-        let known = matches!(variable.held, Held::Value(_));
+        let (text, from) = match &variable.held {
+            Held::WorkedOut { value, how, from } => (value.clone(), Some((how, from))),
+            held => (held.describe(), None),
+        };
+        let known = from.is_some() || matches!(variable.held, Held::Value(_));
         div()
             .flex()
             .gap(px(12.))
@@ -164,7 +168,8 @@ fn held(ui: &Ui, entry: &StackEntry, otherwise: &'static str) -> Option<Div> {
                     .min_w_0()
                     .when(known, |value| value.font_family(MONO).text_size(px(12.)))
                     .text_color(if known { c.ink } else { c.quiet })
-                    .child(capitalised_unless(known, variable.held.describe())),
+                    .child(capitalised_unless(known, text))
+                    .children(from.map(|(how, from)| worked_out(ui, how, from))),
             )
     };
     let nothing = entry.variables.is_empty();
@@ -177,6 +182,23 @@ fn held(ui: &Ui, entry: &StackEntry, otherwise: &'static str) -> Option<Div> {
             .children(entry.variables.iter().map(row))
             .when(nothing, |list| list.child(div().text_color(c.quiet).child(otherwise))),
     )
+}
+
+/// Why a value that was not saved is known, with what shows it.
+fn worked_out(ui: &Ui, how: &str, from: &[Instruction]) -> Div {
+    let c = ui.c;
+    let step =
+        |step: &Instruction| div().truncate().child(format!("{:x}  {}", step.address, step.text));
+    div()
+        .mt(px(3.))
+        .text_color(c.quiet)
+        .child(
+            div()
+                .font_family(SANS)
+                .text_size(px(12.))
+                .child(format!("◈ Not saved. Worked out from the code: {how}.")),
+        )
+        .children(from.iter().map(step))
 }
 
 /// A value is shown as it is. A reason is a sentence.

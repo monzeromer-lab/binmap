@@ -11,6 +11,7 @@
 
 use crate::memory::Memory;
 use crate::modules::Module;
+use crate::past::{Known, Moment, Past};
 use crate::registers::DwarfRegister;
 use crate::unwind::Recovered;
 use binmap_core::crash::{Held, Variable};
@@ -20,6 +21,7 @@ use gimli::{
 };
 use object::{Object, ObjectSection};
 use std::borrow::Cow;
+use std::cell::RefCell;
 
 /// How far into nested structures a value is written out.
 const DEPTH: usize = 3;
@@ -56,12 +58,33 @@ type Shown = Result<String, Held>;
 
 /// Where an evaluation reads from.
 struct Frame<'m> {
-    registers: &'m Recovered,
+    registers: Registers<'m>,
     memory: &'m dyn Memory,
     cfa: Option<u64>,
     base: Option<u64>,
     /// The link-time address it stopped at.
     address: u64,
+    /// What was passed to it, and what its registers were.
+    past: Option<Before<'m>>,
+    /// What had to be worked out on the way to the value being read.
+    worked_out: RefCell<Vec<(String, Known)>>,
+}
+
+#[derive(Clone, Copy)]
+enum Registers<'m> {
+    /// As they were saved.
+    Saved(&'m Recovered),
+    /// As they were at some point before.
+    Then(Moment<'m>),
+}
+
+/// One frame of a stack whose instructions can be read.
+#[derive(Clone, Copy)]
+pub struct Before<'m> {
+    pub past: &'m Past<'m>,
+    pub frame: usize,
+    /// The function that called it, as it is shown.
+    pub caller: &'m str,
 }
 
 /// One call while its variables are being collected.
@@ -108,8 +131,17 @@ impl<'a> Reader<'a> {
         registers: &Recovered,
         cfa: Option<u64>,
         memory: &dyn Memory,
+        past: Option<Before<'_>>,
     ) -> Vec<Vec<Variable>> {
-        let frame = Frame { registers, memory, cfa, base: None, address };
+        let frame = Frame {
+            registers: Registers::Saved(registers),
+            memory,
+            cfa,
+            base: None,
+            address,
+            past,
+            worked_out: RefCell::default(),
+        };
         let mut calls = self
             .units
             .iter()
@@ -118,6 +150,18 @@ impl<'a> Reader<'a> {
             .unwrap_or_default();
         calls.reverse();
         calls.into_iter().map(|call| self.complete(call)).collect()
+    }
+
+    /// Whether rustc compiled the code at an address.
+    pub fn is_rust(&self, address: u64) -> bool {
+        self.units.iter().find(|unit| self.unit_covers(unit, address)).is_some_and(|unit| {
+            let mut entries = unit.entries();
+            let language = match entries.next_dfs() {
+                Ok(Some(entry)) => entry.attr_value(dw::DW_AT_language),
+                _ => None,
+            };
+            language == Some(AttributeValue::Language(dw::DW_LANG_Rust))
+        })
     }
 
     fn unit_covers(&self, unit: &Unit<Slice<'a>>, address: u64) -> bool {
@@ -144,6 +188,7 @@ impl<'a> Reader<'a> {
     /// the variables of every scope that is open at the address.
     fn calls(&self, unit: usize, mut frame: Frame<'_>) -> gimli::Result<Vec<Call>> {
         let mut calls: Vec<Call> = Vec::new();
+        let mut function = None;
         // The scopes open at this point in the reading: how deep each is and
         // whose variables are in it.
         let mut open: Vec<(isize, usize)> = Vec::new();
@@ -164,6 +209,8 @@ impl<'a> Reader<'a> {
                 dw::DW_TAG_subprogram if open.is_empty() => {
                     if self.covers(unit, entry, frame.address)? {
                         frame.base = self.frame_base(unit, entry, &frame);
+                        frame.worked_out.take();
+                        function = Some(entry.clone());
                         open.push((depth, calls.len()));
                         calls.push(self.call(unit, entry));
                     }
@@ -185,7 +232,7 @@ impl<'a> Reader<'a> {
                     let at = At { unit, offset: entry.offset() };
                     let call = open.last().and_then(|(_, call)| calls.get_mut(*call));
                     if let Some(call) = call
-                        && let Some(found) = self.variable(at, entry, &frame)
+                        && let Some(found) = self.variable(at, entry, function.as_ref(), &frame)
                     {
                         // A later scope may reuse a name. The later one is the
                         // one the source means.
@@ -290,14 +337,27 @@ impl<'a> Reader<'a> {
     }
 
     /// One variable, keyed by the entry that declared it.
-    fn variable(&self, at: At, entry: &Entry<'a>, frame: &Frame<'_>) -> Option<(At, Variable)> {
+    fn variable(
+        &self,
+        at: At,
+        entry: &Entry<'a>,
+        function: Option<&Entry<'a>>,
+        frame: &Frame<'_>,
+    ) -> Option<(At, Variable)> {
         let (name, kind) = self.declared(at, entry)?;
-        let held = match self.bytes_of(at.unit, entry, kind, frame) {
-            Ok(bytes) => match self.show(kind, &bytes, frame.memory, DEPTH) {
-                Ok(text) => Held::Value(cut(text, LONGEST)),
-                Err(why) => why,
-            },
-            Err(why) => why,
+        frame.worked_out.take();
+        let shown = self
+            .bytes_of(at.unit, entry, kind, frame)
+            .and_then(|bytes| self.show(kind, &bytes, frame.memory, DEPTH))
+            .map(|text| cut(text, LONGEST));
+        let held = match (shown, frame.past, frame.worked_out.take()) {
+            (Ok(text), _, steps) if steps.is_empty() => Held::Value(text),
+            (Ok(value), Some(before), steps) => worked_out(before.past, value, steps),
+            (Ok(_), None, _) => Held::OptimisedAway,
+            (Err(why), ..) => self
+                .as_it_last_was(at.unit, entry, kind, function, frame)
+                .filter(|_| why == Held::OptimisedAway)
+                .unwrap_or(why),
         };
         let declared_at = self.refers(at.unit, entry, dw::DW_AT_abstract_origin).unwrap_or(at);
         let argument = entry.tag() == dw::DW_TAG_formal_parameter;
@@ -305,11 +365,61 @@ impl<'a> Reader<'a> {
         Some((declared_at, Variable { name, kind, argument, held }))
     }
 
+    /// What a variable was at the last point before this one at which the
+    /// debug information says where it was.
+    fn as_it_last_was(
+        &self,
+        unit: usize,
+        entry: &Entry<'a>,
+        kind: At,
+        function: Option<&Entry<'a>>,
+        frame: &Frame<'_>,
+    ) -> Option<Held> {
+        let before = frame.past?;
+        let mut rows = Vec::new();
+        let location = entry.attr_value(dw::DW_AT_location)?;
+        let mut list = self.dwarf.attr_locations(&self.units[unit], location).ok()??;
+        while let Some(row) = list.next().ok()? {
+            if !row.data.0.is_empty() {
+                rows.push(row.range);
+            }
+        }
+        let then = before.past.last(before.frame, |address| {
+            rows.iter().any(|row| (row.begin..row.end).contains(&address))
+        })?;
+        let mut frame = Frame {
+            registers: Registers::Then(then),
+            memory: &then,
+            cfa: frame.cfa,
+            base: None,
+            address: then.address()?,
+            past: Some(before),
+            worked_out: RefCell::default(),
+        };
+        frame.base = self.frame_base(unit, function?, &frame);
+        frame.worked_out.take();
+        let bytes = self.bytes_of(unit, entry, kind, &frame).ok()?;
+        if bytes.iter().any(Option::is_none) {
+            return None;
+        }
+        let value = cut(self.show(kind, &bytes, frame.memory, DEPTH).ok()?, LONGEST);
+        let mut steps = frame.worked_out.take();
+        let ago = match then.ago {
+            1 => "as it was one instruction before, where it was last kept".to_string(),
+            ago => format!("as it was {ago} instructions before, where it was last kept"),
+        };
+        steps.iter_mut().for_each(|(how, _)| how.clone_from(&ago));
+        if steps.is_empty() {
+            steps.push((ago, Known::default()));
+        }
+        Some(worked_out(before.past, value, steps))
+    }
+
     fn frame_base(&self, unit: usize, entry: &Entry<'a>, frame: &Frame<'_>) -> Option<u64> {
         let expression = entry.attr_value(dw::DW_AT_frame_base)?.exprloc_value()?;
         let pieces = self.evaluate(unit, expression, frame).ok()?;
         match pieces.first()?.location {
-            Location::Register { register } => frame.registers.get(DwarfRegister(register.0)),
+            Location::Register { register } => register_in(frame, register).ok(),
             Location::Address { address } => Some(address),
             _ => None,
         }
@@ -389,10 +499,10 @@ impl<'a> Reader<'a> {
                     continue;
                 }
                 Location::Register { register } if DwarfRegister(register.0).vector().is_some() => {
-                    first(vector_in(frame, DwarfRegister(register.0))?)?
+                    first(&vector_in(frame, DwarfRegister(register.0), wanted)?)?
                 }
                 Location::Register { register } => {
-                    first(&register_in(frame, register)?.to_le_bytes())?
+                    first(&part_in(frame, register, wanted.min(8))?)?
                 }
                 Location::Address { address } => read(frame.memory, address, wanted)?,
                 Location::Value { value } => {
@@ -458,15 +568,34 @@ impl<'a> Reader<'a> {
                     let bias = if relocate { self.bias } else { 0 };
                     evaluation.resume_with_indexed_address(address.wrapping_add(bias))
                 }
-                // What it was when the function was entered. The caller would
-                // have to say what it passed, and rustc does not record that.
-                EvaluationResult::RequiresEntryValue(_) => return Err(Held::OptimisedAway),
+                // What it was when the function was entered. rustc does not
+                // record what a caller passed, and its instructions may say.
+                EvaluationResult::RequiresEntryValue(expression) => {
+                    let register = self.only_register(unit, expression);
+                    let value = register.and_then(|register| passed_in(frame, register));
+                    evaluation.resume_with_entry_value(generic(value.ok_or(Held::OptimisedAway)?))
+                }
                 EvaluationResult::RequiresTls(_) => {
                     return Err(unsupported("thread-local storage"));
                 }
                 _ => return Err(unsupported("a rule Binmap does not follow")),
             }
             .map_err(malformed)?;
+        }
+    }
+
+    /// The register an expression is, when it is nothing else.
+    fn only_register(
+        &self,
+        unit: usize,
+        mut expression: gimli::Expression<Slice<'a>>,
+    ) -> Option<DwarfRegister> {
+        let encoding = self.units[unit].encoding();
+        match gimli::Operation::parse(&mut expression.0, encoding).ok()? {
+            gimli::Operation::Register { register } if expression.0.is_empty() => {
+                Some(DwarfRegister(register.0))
+            }
+            _ => None,
         }
     }
 
@@ -804,9 +933,15 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn register_in(frame: &Frame<'_>, register: gimli::Register) -> Result<u64, Held> {
+/// The first bytes of a register, saved or worked out.
+fn part_in(frame: &Frame<'_>, register: gimli::Register, size: usize) -> Result<Vec<u8>, Held> {
     let register = DwarfRegister(register.0);
-    frame.registers.get(register).ok_or_else(|| {
+    let saved = match frame.registers {
+        Registers::Saved(registers) => registers.get(register),
+        Registers::Then(_) => None,
+    };
+    let saved = saved.and_then(|value| Some(value.to_le_bytes().get(..size)?.to_vec()));
+    saved.or_else(|| was_in(frame, register, size)).ok_or_else(|| {
         Held::NotSaved(match register.ptrace_slot() {
             Some(_) => format!("it was in {}, which a later call reused", register.name()),
             None => format!("it was in {}, which is not read", register.name()),
@@ -814,10 +949,63 @@ fn register_in(frame: &Frame<'_>, register: gimli::Register) -> Result<u64, Held
     })
 }
 
-fn vector_in<'f>(frame: &Frame<'f>, register: DwarfRegister) -> Result<&'f [u8; 16], Held> {
-    frame.registers.vector(register).ok_or_else(|| {
+fn register_in(frame: &Frame<'_>, register: gimli::Register) -> Result<u64, Held> {
+    let bytes = part_in(frame, register, 8)?;
+    Ok(u64::from_le_bytes(bytes.try_into().expect("eight were asked for")))
+}
+
+fn vector_in(frame: &Frame<'_>, register: DwarfRegister, size: usize) -> Result<Vec<u8>, Held> {
+    let saved = match frame.registers {
+        Registers::Saved(registers) => registers.vector(register).map(|bytes| bytes.to_vec()),
+        Registers::Then(_) => None,
+    };
+    saved.or_else(|| was_in(frame, register, size.min(16))).ok_or_else(|| {
         Held::NotSaved(format!("it was in {}, which any later call may reuse", register.name()))
     })
+}
+
+/// What a register that was not saved held, from the instructions.
+fn was_in(frame: &Frame<'_>, register: DwarfRegister, size: usize) -> Option<Vec<u8>> {
+    let known = match frame.registers {
+        Registers::Saved(_) => {
+            let before = frame.past?;
+            before.past.at_the_end(before.frame, register)?
+        }
+        Registers::Then(then) => then.register(register)?,
+    };
+    let bytes = known.first(size)?.to_vec();
+    let how = format!("it was in {} when this call was made", register.name());
+    frame.worked_out.borrow_mut().push((how, known));
+    Some(bytes)
+}
+
+/// What a register held when the function was called.
+fn passed_in(frame: &Frame<'_>, register: DwarfRegister) -> Option<u64> {
+    let before = frame.past?;
+    let known = before.past.at_the_start(before.frame, register)?;
+    let mut whole = [0; 8];
+    // A narrow one is passed in the low bytes, and the rest can be anything.
+    let size = (1..=8).rev().find(|size| known.first(*size).is_some())?;
+    whole[..size].copy_from_slice(known.first(size)?);
+    let how = format!("{} passed it in {}", before.caller, register.name());
+    frame.worked_out.borrow_mut().push((how, known));
+    Some(u64::from_le_bytes(whole))
+}
+
+fn worked_out(past: &Past<'_>, value: String, steps: Vec<(String, Known)>) -> Held {
+    let mut said: Vec<String> = Vec::new();
+    let mut from = Vec::new();
+    for (how, known) in steps {
+        if !said.contains(&how) {
+            said.push(how);
+        }
+        for step in past.because(&known) {
+            if !from.contains(&step) {
+                from.push(step);
+            }
+        }
+    }
+    Held::WorkedOut { value, how: said.join(", and "), from }
 }
 
 fn read(memory: &dyn Memory, address: u64, length: usize) -> Result<Vec<u8>, Held> {

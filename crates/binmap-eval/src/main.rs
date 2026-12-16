@@ -2102,6 +2102,11 @@ fn crash(options: &CrashOptions) -> Result<bool, String> {
             for variable in held.into_iter().flatten() {
                 let held = variable.held.describe();
                 println!("{:24}{}: {} = {held}", "", variable.name, variable.kind);
+                if let binmap_core::crash::Held::WorkedOut { from, .. } = &variable.held {
+                    for step in from {
+                        println!("{:28}◈ {:x}  {}", "", step.address, step.text);
+                    }
+                }
             }
         }
     }

@@ -12,6 +12,8 @@ binmap-core = { workspace = true }
 binmap-binary = { workspace = true }
 object = { workspace = true }
 gimli = { workspace = true }
+yaxpeax-x86 = { workspace = true }
+yaxpeax-arch = { workspace = true }
 addr2line = { workspace = true }
 rustc-demangle = { workspace = true }
 serde = { workspace = true }

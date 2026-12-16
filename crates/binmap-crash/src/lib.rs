@@ -21,6 +21,7 @@ pub mod instructions;
 pub mod memory;
 pub mod modules;
 pub mod panic;
+pub mod past;
 pub mod registers;
 pub mod report;
 pub mod symbolize;

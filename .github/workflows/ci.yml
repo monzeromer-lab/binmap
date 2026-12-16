@@ -230,6 +230,8 @@ jobs:
             > crash.txt
           grep -q "cost: f64 = 7.5" crash.txt
           grep -q "half: f32 = 0.25" crash.txt
+          # Overwritten since, and worked out from what the caller did.
+          grep -q "price: f64 = 2.5  (worked out: holder::main passed it in xmm0)" crash.txt
           # Rust catches an overflow and aborts, and the core says SIGABRT.
           cargo run --release -p binmap-eval -- crash \
             corpus/holder/cores/release/overflow-caught.core corpus/holder/cores/release/holder \

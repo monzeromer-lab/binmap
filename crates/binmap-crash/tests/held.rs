@@ -29,7 +29,50 @@ fn assert_held(build: &str, variables: &[Variable], name: &str, value: &str) {
     if build == "release" && found.held == Held::OptimisedAway {
         return;
     }
-    assert_eq!(found.held.describe(), value, "{name} in {build}");
+    let shown = match &found.held {
+        Held::WorkedOut { value, from, .. } if build == "release" => {
+            assert!(!from.is_empty(), "{name} follows from something");
+            value.clone()
+        }
+        held => held.describe(),
+    };
+    assert_eq!(shown, value, "{name} in {build}");
+}
+
+/// The value of a variable the debug information has lost, and how it was
+/// found again.
+#[track_caller]
+fn worked_out(variables: &[Variable], name: &str) -> (String, String) {
+    let found = variables.iter().find(|variable| variable.name == name);
+    match &found.unwrap_or_else(|| panic!("no {name}")).held {
+        Held::WorkedOut { value, how, .. } => (value.clone(), how.clone()),
+        held => panic!("{name} is {}", held.describe()),
+    }
+}
+
+#[test]
+fn what_the_debug_information_lost_is_worked_out_from_the_instructions() {
+    let Some(floats) = report("release", "floats") else { return };
+    let weigh = variables(&floats, "weigh");
+    let passed = |value: &str, register: &str| {
+        (value.to_string(), format!("holder::main passed it in {register}"))
+    };
+    assert_eq!(worked_out(weigh, "price"), passed("2.5", "xmm0"));
+    assert_eq!(worked_out(weigh, "rate"), passed("0.5", "xmm1"));
+
+    // Doubled in place just before, with a copy left on the stack.
+    let values = report("release", "values").unwrap();
+    let (total, how) = worked_out(variables(&values, "save"), "total");
+    assert_eq!(total, "78");
+    assert!(how.contains("where it was last kept"), "{how}");
+
+    // Without optimisation nothing is lost, so nothing is worked out.
+    for how in ["floats", "values"] {
+        let report = report("debug", how).unwrap();
+        let mut held = report.entries.iter().flat_map(|entry| &entry.variables);
+        let ours = |held: &Held| matches!(held, Held::WorkedOut { .. });
+        assert!(!held.any(|variable| ours(&variable.held)), "{how}");
+    }
 }
 
 #[test]
@@ -72,7 +115,9 @@ fn a_value_in_a_floating_point_register_is_read() {
         assert_held(build, weigh, "rate", "0.5");
         assert_held(build, weigh, "cost", "7.5");
         assert_held(build, weigh, "half", "0.25");
-        let read = weigh.iter().filter(|variable| matches!(variable.held, Held::Value(_)));
+        let read = weigh
+            .iter()
+            .filter(|variable| matches!(variable.held, Held::Value(_) | Held::WorkedOut { .. }));
         assert!(read.count() >= 3, "{build}: {weigh:#?}");
     }
 }

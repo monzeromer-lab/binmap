@@ -9,6 +9,7 @@ use crate::classify::{self, Crash};
 use crate::dump::CoreDump;
 use crate::memory::{CoreAndFiles, CoreMemory};
 use crate::modules::{Modules, Unavailable};
+use crate::past::Past;
 use crate::symbolize::{Resolved, Symbolizer};
 use crate::unwind::{self, Recovered, Stack};
 use crate::{bias, correspondence, panic, values};
@@ -97,25 +98,45 @@ pub fn analyse(core: &[u8], binary: &[u8], binary_path: &Path) -> Result<Analysi
         .filter_map(|module| Some((module.path.as_str(), values::Reader::new(module)?)))
         .collect();
 
-    let mut resolved = Vec::new();
+    let place = |frame: &unwind::Frame| -> Option<(String, u64)> {
+        frame.module.clone().zip(frame.link_time_address)
+    };
+    let resolved: Vec<Resolved> = stack
+        .frames
+        .iter()
+        .map(|frame| {
+            place(frame)
+                .and_then(|(module, at)| Some(symbolizers.get(module.as_str())?.resolve(at)))
+                .unwrap_or_default()
+        })
+        .collect();
+    let read = stack.frames.iter().take(FRAMES_READ).map(|frame| {
+        place(frame).is_some_and(|(module, at)| {
+            readers.get(module.as_str()).is_some_and(|reader| reader.is_rust(at))
+        })
+    });
+    let past = Past::new(&modules, &memory, &stack.frames, &registers, read.collect());
     let mut variables = Vec::new();
     for (index, (frame, registers)) in stack.frames.iter().zip(&registers).enumerate() {
         let at = frame.module.as_deref().zip(frame.link_time_address);
-        let names = at
-            .and_then(|(module, address)| Some(symbolizers.get(module)?.resolve(address)))
-            .unwrap_or_default();
+        let names = &resolved[index];
+        let caller = resolved
+            .get(index + 1)
+            .and_then(|names| names.locations.last()?.function.as_deref())
+            .unwrap_or("its caller");
         let held = at
             .filter(|_| index < FRAMES_READ)
             .and_then(|(module, address)| {
                 let reader = readers.get(module)?;
-                Some(reader.variables(address, registers, frame.canonical_frame_address, &memory))
+                let before = values::Before { past: &past, frame: index, caller };
+                let cfa = frame.canonical_frame_address;
+                Some(reader.variables(address, registers, cfa, &memory, Some(before)))
             })
             // Read and named by two readers of the same records. If they count
             // the inlined calls differently, whose variables are whose is not
             // known.
             .filter(|calls| calls.len() == names.locations.len())
             .unwrap_or_default();
-        resolved.push(names);
         variables.push(held);
     }
 

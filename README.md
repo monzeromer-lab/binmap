@@ -120,15 +120,19 @@ The plan asks for these and they are not here.
   keyring (`binmap-eval keys`, or Keys in the Ask panel), or read from the
   environment. Tested with GNOME's keyring and not with KDE's. How a key ends,
   four characters, is filed beside it and can be read without unlocking.
-- **In a crash:** a value the compiler dropped is reported as optimised away
-  and not worked out from the instructions. A recording can be followed back from the bad value, or through
+- **In a crash:** a value the compiler dropped is worked out from the
+  instructions where only one answer is possible, and marked ◈ with the ones it
+  follows from. That covers what a caller passed, and what was overwritten with
+  a copy left on the stack. It stops where two paths meet, and in code rustc did
+  not compile, so many are still reported as optimised away. A recording can be followed back from the bad value, or through
   every change to one variable you choose, and not stepped through freely. gdb
   17.1 does not record a few instructions, so a value that passed through one,
   such as `popcnt` or `bsf`, can be lost on the way back.
 - **In a profile:** no hardware counters, so no cache or branch misses.
-- **Pictures of every state.** `scripts/pictures.sh` draws thirteen pages with
-  made-up results, at one window size, and compares each with the picture kept
-  of it. Hovering, scrolling, other sizes and error states are not compared.
+- **Pictures of every state.** `scripts/pictures.sh` draws twenty-two
+  pages with made-up results and compares each with the picture kept of it: a
+  few of them failing, running or empty, and five in the smallest window.
+  Hovering, scrolling and larger windows are not compared.
 
 ## What it will not do
 

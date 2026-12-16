@@ -79,6 +79,16 @@ pub struct Variable {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Held {
     Value(String),
+    /// The debug information does not say where it was, and it follows from
+    /// the instructions that ran (`F2.5`). ◈ Derived, and shown with the
+    /// instructions it follows from.
+    WorkedOut {
+        value: String,
+        /// The rule it was worked out by, as the end of "worked out: …".
+        how: String,
+        /// In the order they ran.
+        from: Vec<Instruction>,
+    },
     /// The compiler did not keep it at this point in the function.
     OptimisedAway,
     /// It is known where it was, and that was not saved.
@@ -91,6 +101,7 @@ impl Held {
     pub fn describe(&self) -> String {
         match self {
             Held::Value(value) => value.clone(),
+            Held::WorkedOut { value, how, .. } => format!("{value}  (worked out: {how})"),
             Held::OptimisedAway => "optimised away".into(),
             Held::NotSaved(what) => format!("not in the core dump: {what}"),
             Held::Unreadable(why) => format!("not read: {why}"),
