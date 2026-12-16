@@ -16,6 +16,7 @@
 
 use crate::session::Session;
 use binmap_core::error::{Error, Result};
+use std::io::Write as _;
 use std::path::Path;
 use std::process::Command;
 
@@ -32,7 +33,7 @@ struct Mapped {
 pub fn use_recorded_moves(session: &mut Session) -> Result<usize> {
     let mapped = mappings(&session.say("info proc mappings")?);
     let mut replaced = 0;
-    for (index, piece) in mapped.iter().enumerate() {
+    for piece in &mapped {
         let Some(text) = Text::of(Path::new(&piece.file))? else { continue };
         if !(piece.offset..piece.offset + piece.size).contains(&text.offset) {
             continue;
@@ -42,12 +43,13 @@ pub fn use_recorded_moves(session: &mut Session) -> Result<usize> {
         if changed == 0 {
             continue;
         }
-        let name = format!("binmap-code-{}-{index}", std::process::id());
-        let path = std::env::temp_dir().join(name);
-        std::fs::write(&path, bytes).map_err(|source| Error::io(&path, source))?;
-        let written = session.say(&format!("restore {} binary {to:#x}", path.display()));
-        let _ = std::fs::remove_file(&path);
-        written?;
+        // A name nobody else has or can guess. This goes into the program as
+        // its code, and another recording's would be run just the same.
+        let unwritten = |source| Error::io(std::env::temp_dir(), source);
+        let mut file =
+            tempfile::Builder::new().prefix("binmap-code-").tempfile().map_err(unwritten)?;
+        file.write_all(&bytes).map_err(unwritten)?;
+        session.say(&format!("restore {} binary {to:#x}", file.path().display()))?;
         replaced += changed;
     }
     Ok(replaced)
