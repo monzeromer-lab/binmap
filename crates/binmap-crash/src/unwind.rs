@@ -179,7 +179,71 @@ pub const FRAME_LIMIT: usize = 512;
 /// bias. Using the executable's tables for a libc frame does not fail — it
 /// decodes something, and the something is wrong.
 pub fn walk(memory: &dyn Memory, modules: &Modules, registers: &Registers) -> Result<Stack> {
+    walk_with(memory, modules, registers, &mut |_, _| {})
+}
+
+/// The registers as one frame had them, and which of them that is true of.
+///
+/// A call may overwrite most registers without saving them. What is in one
+/// after that belongs to the callee, and showing it as the caller's variable
+/// is a wrong value that looks exactly like a right one.
+#[derive(Debug, Clone)]
+pub struct Recovered {
+    registers: Registers,
+    known: [bool; 17],
+}
+
+impl Recovered {
+    pub fn new(registers: &Registers, known: &[bool; 17]) -> Self {
+        Self { registers: registers.clone(), known: *known }
+    }
+
+    pub fn get(&self, register: DwarfRegister) -> Option<u64> {
+        let known = self.known.get(usize::from(register.0)).copied().unwrap_or(false);
+        self.registers.get(register).filter(|_| known)
+    }
+}
+
+/// The registers a function hands back as it found them, in the System V
+/// calling convention: rbx, rbp and r12 to r15.
+const KEPT_BY_A_CALL: [usize; 6] = [3, 6, 12, 13, 14, 15];
+
+/// Which registers are still the caller's after undoing one frame.
+fn known_in_the_caller(
+    known: &[bool; 17],
+    row: &gimli::UnwindTableRow<usize>,
+    cfa: u64,
+    memory: &dyn Memory,
+) -> [bool; 17] {
+    let mut next = [false; 17];
+    for (number, next) in next.iter_mut().enumerate() {
+        let untouched = KEPT_BY_A_CALL.contains(&number) && known[number];
+        *next = match row.register(gimli::Register(number as u16)) {
+            None | Some(RegisterRule::SameValue) => untouched,
+            Some(RegisterRule::Offset(offset)) => {
+                memory.read_u64(cfa.wrapping_add(offset as u64)).is_some()
+            }
+            Some(RegisterRule::ValOffset(_)) => true,
+            Some(RegisterRule::Register(other)) => {
+                known.get(usize::from(other.0)).copied().unwrap_or(false)
+            }
+            Some(_) => false,
+        };
+    }
+    next[usize::from(DwarfRegister::RSP.0)] = true;
+    next[usize::from(DwarfRegister::RETURN_ADDRESS.0)] = true;
+    next
+}
+
+/// [`walk`], handing over each frame's registers on the way.
+pub fn walk_with(
+    memory: &dyn Memory,
+    modules: &Modules,
+    registers: &Registers,
+    each: &mut dyn FnMut(&Registers, &[bool; 17]),
+) -> Result<Stack> {
     let mut context = UnwindContext::new();
+    let mut known = [true; 17];
     let mut frames = Vec::new();
     let mut current = registers.clone();
     let mut method = Method::Registers;
@@ -189,6 +253,7 @@ pub fn walk(memory: &dyn Memory, modules: &Modules, registers: &Registers) -> Re
             break StoppedBecause::StackDidNotAdvance;
         };
 
+        each(&current, &known);
         let module = modules.containing(pc);
         frames.push(Frame {
             runtime_address: pc,
@@ -292,6 +357,7 @@ pub fn walk(memory: &dyn Memory, modules: &Modules, registers: &Registers) -> Re
             break StoppedBecause::StackDidNotAdvance;
         }
 
+        known = known_in_the_caller(&known, row, cfa, memory);
         current = next;
         method = Method::Cfi;
     };

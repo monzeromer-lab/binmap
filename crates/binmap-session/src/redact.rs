@@ -25,6 +25,9 @@ pub enum Redaction {
     Hostname,
     /// The user's account name where it appears outside a path.
     Username,
+    /// What a variable held. It is a piece of the program's memory, and no rule
+    /// can tell a password in it from anything else, so none of it leaves.
+    Memory,
 }
 
 impl Redaction {
@@ -34,6 +37,7 @@ impl Redaction {
             Redaction::Secret => "values that look like credentials",
             Redaction::Hostname => "the machine's hostname",
             Redaction::Username => "the account name",
+            Redaction::Memory => "values of variables",
         }
     }
 
@@ -43,6 +47,7 @@ impl Redaction {
             Redaction::Secret => "[redacted]",
             Redaction::Hostname => "[host]",
             Redaction::Username => "[user]",
+            Redaction::Memory => "",
         }
     }
 }
@@ -148,8 +153,18 @@ impl Redactor {
                 }
             }
             serde_json::Value::Object(fields) => {
+                // A title that quotes the program is text the program wrote.
+                let quotes = fields.get("said").is_some_and(|said| !said.is_null());
                 for (key, field) in fields {
+                    if key == "variables"
+                        && let serde_json::Value::Array(held) = field
+                    {
+                        report.record(Redaction::Memory, held.len());
+                        held.clear();
+                        continue;
+                    }
                     let kind = match key.as_str() {
+                        "title" if quotes => Text::Printed,
                         "detail" | "output" | "message" => Text::Printed,
                         "ran" | "command" | "arguments" | "elsewhere" => Text::Started,
                         _ => Text::Name,
@@ -442,6 +457,24 @@ mod tests {
         assert_eq!(kept["elsewhere"][1], "https://a.test/plain.js");
         assert_eq!(kept["function"], "auth::token::verify");
         assert_eq!(report.counts.get("values that look like credentials"), Some(&4));
+    }
+
+    #[test]
+    fn what_the_program_had_in_memory_is_not_sent() {
+        let mut kept = serde_json::json!({
+            "title": "panicked: could not log in with token=hunter2",
+            "said": "the payload",
+            "entries": [{ "function": "app::login", "variables": [
+                { "name": "pin", "held": { "Value": "4711" } },
+                { "name": "flag", "held": "OptimisedAway" },
+            ] }],
+        });
+        let mut report = RedactionReport::default();
+        redactor().redact_value(&mut kept, &mut report);
+        assert_eq!(kept["entries"][0]["variables"], serde_json::json!([]));
+        assert_eq!(report.counts.get("values of variables"), Some(&2));
+        assert!(!kept.to_string().contains("hunter2"), "{kept}");
+        assert!(kept["title"].as_str().unwrap().starts_with("panicked: could not log in"));
     }
 
     #[test]

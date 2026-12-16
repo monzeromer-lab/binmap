@@ -619,11 +619,10 @@ impl Inner {
         target: &Target,
         core: &std::path::Path,
     ) -> Result<binmap_core::crash::CrashReport> {
-        use binmap_crash::{CoreDump, bias, classify, correspondence, modules, symbolize, unwind};
+        use binmap_crash::CoreDump;
 
         let core_data = std::fs::read(core).map_err(|source| Error::io(core, source))?;
         let dump = CoreDump::parse(&core_data)?;
-        let thread = dump.crashing_thread();
 
         let artifact = match self.binary_that_crashed(target, &dump, &core_data) {
             Some(found) => found,
@@ -644,58 +643,7 @@ impl Inner {
             }
         };
         let binary = std::fs::read(&artifact).map_err(|source| Error::io(&artifact, source))?;
-        let path = artifact.display().to_string();
-
-        let verdict = correspondence::verify(&dump, &core_data, &binary, &path)?;
-        if !verdict.permits_symbolization() {
-            return Err(Error::Other(verdict.describe()));
-        }
-        let derived = bias::derive(&dump, &binary)?;
-
-        let name =
-            artifact.file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default();
-        let loaded = modules::Modules::load(&dump, Some((&name, &binary)));
-        let stack = unwind::walk(
-            &binmap_crash::memory::CoreMemory { dump: &dump, data: &core_data },
-            &loaded,
-            &thread.registers,
-        )?;
-
-        // One symbolizer per module, over every frame that landed in it.
-        let mut by_module: BTreeMap<&str, Vec<u64>> = BTreeMap::new();
-        for frame in &stack.frames {
-            if let Some((module, address)) = frame.module.as_deref().zip(frame.link_time_address) {
-                by_module.entry(module).or_default().push(address);
-            }
-        }
-        let symbolizers: BTreeMap<&str, symbolize::Symbolizer> = by_module
-            .iter()
-            .filter_map(|(module, addresses)| {
-                symbolize::Symbolizer::load(std::path::Path::new(module), addresses)
-                    .ok()
-                    .map(|symbolizer| (*module, symbolizer))
-            })
-            .collect();
-
-        let resolved: Vec<symbolize::Resolved> = stack
-            .frames
-            .iter()
-            .map(|frame| {
-                frame
-                    .module
-                    .as_deref()
-                    .zip(frame.link_time_address)
-                    .and_then(|(module, address)| {
-                        symbolizers.get(module).map(|symbolizer| symbolizer.resolve(address))
-                    })
-                    .unwrap_or_default()
-            })
-            .collect();
-
-        let crash = classify::classify(&dump, thread, &resolved);
-        let report =
-            binmap_crash::report::assemble(thread, &stack, &resolved, &crash, &verdict, &derived);
-        Ok(binmap_core::crash::CrashReport { ran: dump.arguments.clone(), ..report })
+        Ok(binmap_crash::analyse(&core_data, &binary, &artifact)?.report())
     }
 
     /// Drive one reasoning session, relaying its transcript as it goes

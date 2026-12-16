@@ -12,17 +12,21 @@
 //! disagree, a register that is not in the dump: each says so instead of
 //! producing something plausible.
 
+pub mod analysis;
 pub mod bias;
 pub mod classify;
 pub mod correspondence;
 pub mod dump;
 pub mod memory;
 pub mod modules;
+pub mod panic;
 pub mod registers;
 pub mod report;
 pub mod symbolize;
 pub mod unwind;
+pub mod values;
 
+pub use analysis::{Analysis, analyse};
 pub use bias::{Derivation, LoadBias};
 pub use correspondence::Correspondence;
 pub use dump::{CoreDump, Mapping, Segment, Thread};

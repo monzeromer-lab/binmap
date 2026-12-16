@@ -36,6 +36,30 @@ pub trait Memory {
     }
 }
 
+/// A core, and the files that were mapped where it left something out.
+///
+/// The kernel does not save what it can be read from again: the constants of a
+/// program, and the text of every literal in it, are in the binary and not in
+/// the core. Only sections nothing could write to are read from the file. One
+/// that was writable may have held something else by the time it crashed.
+pub struct CoreAndFiles<'a> {
+    pub core: CoreMemory<'a>,
+    pub modules: &'a crate::modules::Modules,
+}
+
+impl Memory for CoreAndFiles<'_> {
+    fn read(&self, address: u64, length: usize) -> Option<Vec<u8>> {
+        self.core.read(address, length).or_else(|| {
+            let module = self.modules.containing(address)?;
+            module.read_only(module.to_link_time(address)?, length)
+        })
+    }
+
+    fn is_mapped(&self, address: u64) -> bool {
+        self.core.is_mapped(address)
+    }
+}
+
 /// A core dump, read through its own segments.
 pub struct CoreMemory<'a> {
     pub dump: &'a crate::dump::CoreDump,

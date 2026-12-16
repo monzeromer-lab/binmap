@@ -389,9 +389,11 @@ fn without_arguments(path: &str) -> String {
 
 fn broken(crash: &CrashReport, replay: Option<&ReplayReport>, own: &[String]) -> Case {
     let yours = crash.first_of_yours(own).map(|index| &crash.entries[index]);
+    // A panic says what it likes, over as many lines as it likes.
+    let what = capitalised(&cut_to_a_title(&crash.title));
     let title = match yours.and_then(|entry| entry.function.as_deref()) {
-        Some(function) => format!("{} in {}", capitalised(&crash.title), short_path(function)),
-        None => capitalised(&crash.title),
+        Some(function) => format!("{what} in {}", short_path(function)),
+        None => what.clone(),
     };
     let mut facts = vec![Fact::measured(
         match yours {
@@ -400,6 +402,9 @@ fn broken(crash: &CrashReport, replay: Option<&ReplayReport>, own: &[String]) ->
         },
         format!("signal {}", crash.signal),
     )];
+    if let Some(source) = &crash.said {
+        facts.push(Fact::derived(format!("It {}", crash.title), source));
+    }
     if !crash.what_to_look_at.is_empty() {
         facts.push(Fact::derived(
             crash.what_to_look_at.clone(),
@@ -890,6 +895,14 @@ fn headline(cases: &[Case], readings: &Readings) -> String {
         [first @ .., last] => format!("{} and {last}", first.join(", ")),
     };
     capitalised(&sentence)
+}
+
+/// The first line of a text, and no more of it than fits a title.
+fn cut_to_a_title(text: &str) -> String {
+    const LONGEST: usize = 90;
+    let first = text.lines().next().unwrap_or_default();
+    let cut = first.char_indices().nth(LONGEST).map_or(first.len(), |(end, _)| end);
+    if cut == text.len() { text.to_string() } else { format!("{}…", first[..cut].trim_end()) }
 }
 
 pub fn capitalised(sentence: &str) -> String {

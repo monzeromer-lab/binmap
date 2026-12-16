@@ -133,6 +133,8 @@ fn crash() -> CrashReport {
         pid: 7,
         signal: 11,
         ran: Vec::new(),
+        said: None,
+        records_variables: None,
     }
 }
 
@@ -200,11 +202,24 @@ fn script_is_one_part_of_a_load_however_many_it_is_shown_as() {
 }
 
 #[test]
+fn a_panic_is_listed_by_what_it_said_and_a_long_one_is_cut() {
+    let mut crash = crash();
+    crash.title = format!("panicked: order 42 was not saved\n{}", "detail ".repeat(40));
+    crash.said = Some("the only text there".into());
+    let readings = Readings { crash: Some(&crash), ..Readings::default() };
+    let case = Worklist::read(&readings, &everything()).cases.remove(0);
+    assert_eq!(case.title, "Panicked: order 42 was not saved…");
+    let whole = case.facts.iter().find(|fact| fact.statement.contains("detail detail"));
+    assert_eq!(whole.unwrap().provenance.label(), "Derived");
+}
+
+#[test]
 fn a_recording_adds_its_answer_and_says_when_it_is_of_another_crash() {
     let mut crash = crash();
     crash.entries.push(StackEntry {
         frame: 0,
         address: 0x1000,
+        variables: Vec::new(),
         function: Some("app::run".into()),
         file: Some("src/main.rs".into()),
         line: Some(12),

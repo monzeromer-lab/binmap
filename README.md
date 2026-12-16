@@ -101,9 +101,11 @@ The plan asks for these and they are not here.
   An agent can reach Binmap the other way, over MCP.
 - **Keys.** A model's key is read from the environment. There is no key store
   and no screen for one.
-- **In a crash:** values that were optimised away, the disassembly, and the
-  panic's own message are not shown. Stepping through a recording is limited to
-  the stops the search found: you cannot set a watchpoint of your own.
+- **In a crash:** the disassembly is not shown, and a value the compiler
+  dropped is reported as optimised away and not worked out from the
+  instructions. Values in floating-point registers are not read. Stepping
+  through a recording is limited to the stops the search found: you cannot set
+  a watchpoint of your own.
 - **In a profile:** no hardware counters, so no cache or branch misses.
 - **The `build-std` axis**, which needs nightly and is refused.
 - **Interface tests that compare pictures.** Pages are tested for what they
@@ -155,6 +157,12 @@ then what could be better. Reopening a project restores it.
 A session exported with `Ctrl E` opens the same way, from the start page or by
 its path. It shows what was measured and by which commit, and nothing can be
 run or changed from it: there is a file and no project.
+
+A crash is read out of a core dump: the calls, what each was holding, and what
+a panic said. The values need a build with `debug = 2`; one without says so.
+They are pieces of the program's memory, so none of them goes into an export
+or to a model. A panic's message does, with anything that looks like a
+credential taken out.
 
 **To do** is that list. **Browse** is a map of the program by size, by time, or
 by what a crash passed through. The Summary says where it stands and what

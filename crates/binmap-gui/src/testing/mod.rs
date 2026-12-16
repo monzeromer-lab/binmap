@@ -292,6 +292,8 @@ pub fn crash(entries: Vec<binmap_core::crash::StackEntry>) -> CrashReport {
         pid: 7,
         signal: 11,
         ran: Vec::new(),
+        said: None,
+        records_variables: None,
     }
 }
 

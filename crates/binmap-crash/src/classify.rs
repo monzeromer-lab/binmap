@@ -153,8 +153,9 @@ pub fn classify(dump: &CoreDump, thread: &Thread, frames: &[Resolved]) -> Crash 
     // A panic outranks the signal: a panicking process aborts, and reporting
     // "terminated by signal 6" for a panic with a message is strictly worse
     // than reporting the message.
-    if let Some(message) = panic_on_the_stack(frames) {
-        return Crash::Panic { message };
+    // What it said needs the memory as well, and is `panic::message`'s.
+    if panic_on_the_stack(frames) {
+        return Crash::Panic { message: None };
     }
 
     match thread.signal {
@@ -167,23 +168,16 @@ pub fn classify(dump: &CoreDump, thread: &Thread, frames: &[Resolved]) -> Crash 
     }
 }
 
-/// Whether the panic machinery is on the stack, and the message if it is
-/// recoverable.
-fn panic_on_the_stack(frames: &[Resolved]) -> Option<Option<String>> {
-    let found = frames.iter().any(|resolved| {
+/// Whether the panic machinery is on the stack.
+fn panic_on_the_stack(frames: &[Resolved]) -> bool {
+    frames.iter().any(|resolved| {
         resolved.locations.iter().any(|location| {
             location.function.as_deref().is_some_and(|function| {
                 !NOT_A_PANIC.iter().any(|always| function.contains(always))
                     && PANIC_MACHINERY.iter().any(|marker| function.contains(marker))
             })
         })
-    });
-    // The message lives in a `&str` the panic machinery was handed, and
-    // recovering it needs the argument registers at the panic frame. Not
-    // attempted here: returning `None` for the message is honest, and
-    // inventing one from nearby `.rodata` would be exactly the confident-wrong
-    // failure this product exists to avoid.
-    found.then_some(None)
+    })
 }
 
 /// Which kind of segfault.

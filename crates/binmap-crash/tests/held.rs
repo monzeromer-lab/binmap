@@ -1,0 +1,115 @@
+//! What real cores are read to contain, against a program that knows.
+//!
+//! `corpus/holder/capture.sh` makes the cores. Without them these tests pass
+//! without looking, as the others here do.
+
+use binmap_core::crash::{CrashReport, Held, Variable};
+use std::path::PathBuf;
+
+fn report(build: &str, how: &str) -> Option<CrashReport> {
+    let cores = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/holder/cores");
+    let binary_path = cores.join(build).join("holder");
+    let core = std::fs::read(cores.join(build).join(format!("{how}.core"))).ok()?;
+    let binary = std::fs::read(&binary_path).ok()?;
+    Some(binmap_crash::analyse(&core, &binary, &binary_path).expect("a real core").report())
+}
+
+fn variables<'a>(report: &'a CrashReport, function: &str) -> &'a [Variable] {
+    let named = |name: &String| name.ends_with(function);
+    let entry = report.entries.iter().find(|entry| entry.function.as_ref().is_some_and(named));
+    &entry.unwrap_or_else(|| panic!("{function} is on the stack")).variables
+}
+
+/// Without optimisation every value is there. With it the compiler may have
+/// dropped any of them, and then that is what has to be said.
+#[track_caller]
+fn assert_held(build: &str, variables: &[Variable], name: &str, value: &str) {
+    let found = variables.iter().find(|variable| variable.name == name);
+    let found = found.unwrap_or_else(|| panic!("no {name} in {variables:#?}"));
+    if build == "release" && found.held == Held::OptimisedAway {
+        return;
+    }
+    assert_eq!(found.held.describe(), value, "{name} in {build}");
+}
+
+#[test]
+fn every_kind_of_value_is_read_back_as_it_was() {
+    for build in ["debug", "release"] {
+        let Some(report) = report(build, "values") else { return };
+        let save = variables(&report, "save");
+        assert_held(
+            build,
+            save,
+            "order",
+            "&Order { id: 42, name: \"ağ 1\", lines: [1, 2, 3, 4, 5, 6, 7, 8 and 4 more], \
+             level: Low, note: None }",
+        );
+        assert_held(build, save, "shapes", "[Dot, Circle(1.5), Box { w: 3, h: 4 }]");
+        assert_held(build, save, "text", "\"héllo\"");
+        assert_held(build, save, "pair", "(-3, 'ß')");
+        assert_held(build, save, "big", "-5");
+        assert_held(build, save, "raw", "null");
+        assert_held(build, save, "total", "78");
+        assert_held(build, save, "grid", "[[1, 2], [3, 4]]");
+        assert_held(build, save, "empty", "None");
+        assert_held(build, save, "nested", "Some(Some(78))");
+
+        // Inlined into `save`, and its variables are its own.
+        let inner = variables(&report, "inner");
+        let names: Vec<&str> = inner.iter().map(|variable| variable.name.as_str()).collect();
+        assert_eq!(names, ["pointer", "scale", "twice"], "{build}");
+        assert_held(build, inner, "twice", "156");
+        assert_eq!(report.records_variables, Some(true));
+    }
+}
+
+#[test]
+fn what_the_compiler_dropped_is_said_to_be_dropped() {
+    // Kept in a build without optimisation, and not needed after its last use
+    // in one with it.
+    let flag = |build: &str| {
+        let report = report(build, "values")?;
+        let save = variables(&report, "save");
+        Some(save.iter().find(|variable| variable.name == "flag")?.held.clone())
+    };
+    let (Some(kept), Some(dropped)) = (flag("debug"), flag("release")) else { return };
+    assert_eq!(kept, Held::Value("true".into()));
+    assert_eq!(dropped, Held::OptimisedAway);
+}
+
+#[test]
+fn a_panic_is_reported_with_what_it_said() {
+    for build in ["debug", "release"] {
+        for (how, said) in [
+            ("literal", "panicked: plain text only"),
+            ("formatted", "panicked: order 42 was not saved: disk full"),
+            ("index", "panicked: index out of bounds: the len is 3 but the index is 7"),
+            ("expect", "panicked: the count in the header: ParseIntError { kind: InvalidDigit }"),
+            ("silent", "panicked: silent 9"),
+            // Nothing in it is text, so nothing is quoted.
+            ("number", "panicked"),
+        ] {
+            let Some(report) = report(build, how) else { return };
+            assert_eq!(report.title, said, "{build} {how}");
+            assert_eq!(report.said.is_some(), how != "number");
+        }
+    }
+}
+
+#[test]
+fn the_innermost_call_is_the_one_that_was_running() {
+    // It was dropped from every stack: the list of inlined calls lost its
+    // first entry and not its last.
+    let calls = |build: &str| -> Option<Vec<(String, bool)>> {
+        let entries = report(build, "values")?.entries.into_iter().take(4);
+        Some(entries.filter_map(|entry| Some((entry.function?, entry.inlined))).collect())
+    };
+    let (Some(debug), Some(release)) = (calls("debug"), calls("release")) else { return };
+    assert!(debug[0].0.contains("ptr::read_volatile"), "{debug:?}");
+    for calls in [debug, release] {
+        let inner = calls.iter().position(|(name, _)| name.ends_with("inner"));
+        let inner = inner.unwrap_or_else(|| panic!("inner is on the stack: {calls:?}"));
+        assert!(calls[inner].1 && calls[inner + 1].0.ends_with("save"), "{calls:?}");
+        assert!(!calls[inner + 1].1, "save was a call of its own: {calls:?}");
+    }
+}

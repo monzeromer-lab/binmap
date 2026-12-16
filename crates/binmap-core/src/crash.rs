@@ -56,6 +56,46 @@ pub struct StackEntry {
     /// The mapped file it is in, short form.
     pub module: Option<String>,
     pub address: u64,
+    /// What it was holding when it stopped, its arguments first.
+    #[serde(default)]
+    pub variables: Vec<Variable>,
+}
+
+/// One argument or local of a call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Variable {
+    pub name: String,
+    /// As the language spells it.
+    pub kind: String,
+    pub argument: bool,
+    pub held: Held,
+}
+
+/// What a variable held, or which of the reasons there is nothing to show.
+///
+/// The reasons are kept apart because they ask for different things: a value
+/// the compiler dropped comes back in a build with less optimisation, and one
+/// the core left out comes back with a fuller core.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Held {
+    Value(String),
+    /// The compiler did not keep it at this point in the function.
+    OptimisedAway,
+    /// It is known where it was, and that was not saved.
+    NotSaved(String),
+    /// We do not know how to read it.
+    Unreadable(String),
+}
+
+impl Held {
+    pub fn describe(&self) -> String {
+        match self {
+            Held::Value(value) => value.clone(),
+            Held::OptimisedAway => "optimised away".into(),
+            Held::NotSaved(what) => format!("not in the core dump: {what}"),
+            Held::Unreadable(why) => format!("not read: {why}"),
+        }
+    }
 }
 
 impl StackEntry {
@@ -167,7 +207,19 @@ pub struct CrashReport {
     /// The program and everything it was given. Empty where not known.
     #[serde(default)]
     pub ran: Vec<String>,
+    /// Where the message in the title was read from, when there is one.
+    #[serde(default)]
+    pub said: Option<String>,
+    /// Whether this build records its variables. Not known for a crash read
+    /// before Binmap looked.
+    #[serde(default)]
+    pub records_variables: Option<bool>,
 }
+
+/// What to say where the variables would be, when the build has none.
+pub const NO_VARIABLES: &str = "This build does not record what variables held. With \
+                                `debug = 2` in the build profile the next crash will show them, \
+                                and the binary on disk gets larger.";
 
 impl CrashReport {
     /// The first entry that is the reader's own code.

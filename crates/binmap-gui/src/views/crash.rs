@@ -5,8 +5,8 @@ use crate::dispatch::Ui;
 use crate::state::{Action, AppState};
 use crate::theme::MONO;
 use crate::widgets::{button, code, heading};
-use binmap_core::crash::StackEntry;
-use binmap_core::worklist::short_path;
+use binmap_core::crash::{Held, NO_VARIABLES, StackEntry, Variable};
+use binmap_core::worklist::{capitalised, short_path};
 use gpui_kit::prelude::*;
 use gpui_kit::{Div, FontWeight, Stateful, div, px};
 
@@ -40,6 +40,14 @@ pub fn evidence(ui: &Ui, s: &AppState) -> Div {
         .flex_col()
         .children(replay::section(ui, s))
         .children(source)
+        .children(shown.filter(|_| s.moment.is_none()).and_then(|at| {
+            let said = match (s.shared.is_some(), crash.records_variables) {
+                (true, _) => "What the variables held is left out of a session that is sent.",
+                (false, Some(false)) => NO_VARIABLES,
+                _ => "",
+            };
+            held(ui, &crash.entries[at], said)
+        }))
         .children(caveats)
         .child(heading(ui, "How it got there, latest call first").mt(px(22.)).mb(px(8.)))
         .children(crash.entries.iter().enumerate().take(kept).map(|(index, entry)| {
@@ -57,6 +65,57 @@ pub fn evidence(ui: &Ui, s: &AppState) -> Div {
             let more = button(ui, "all-calls", text, Action::ShowAll);
             d.child(div().flex().mt(px(8.)).child(more))
         })
+}
+
+/// What the call in view was holding. `otherwise` is what to say with nothing
+/// to show, and empty when there is nothing to say.
+fn held(ui: &Ui, entry: &StackEntry, otherwise: &'static str) -> Option<Div> {
+    let c = ui.c;
+    if entry.variables.is_empty() && otherwise.is_empty() {
+        return None;
+    }
+    let name = entry.function.as_deref().map_or("it".into(), short_path);
+    let row = |variable: &Variable| {
+        let known = matches!(variable.held, Held::Value(_));
+        div()
+            .flex()
+            .gap(px(12.))
+            .py(px(5.))
+            .border_t_1()
+            .border_color(c.line)
+            .child(
+                div()
+                    .w(px(260.))
+                    .flex_none()
+                    .font_family(MONO)
+                    .text_size(px(12.))
+                    .child(div().truncate().text_color(c.ink).child(variable.name.clone()))
+                    .child(div().truncate().text_color(c.quiet).child(variable.kind.clone())),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .when(known, |value| value.font_family(MONO).text_size(px(12.)))
+                    .text_color(if known { c.ink } else { c.quiet })
+                    .child(capitalised_unless(known, variable.held.describe())),
+            )
+    };
+    let nothing = entry.variables.is_empty();
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .mt(px(22.))
+            .child(heading(ui, format!("What {name} was holding")).mb(px(8.)))
+            .children(entry.variables.iter().map(row))
+            .when(nothing, |list| list.child(div().text_color(c.quiet).child(otherwise))),
+    )
+}
+
+/// A value is shown as it is. A reason is a sentence.
+fn capitalised_unless(value: bool, text: String) -> String {
+    if value { text } else { capitalised(&text) }
 }
 
 fn call(

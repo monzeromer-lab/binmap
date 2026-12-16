@@ -27,6 +27,7 @@ fn control() -> Control {
     let entry = StackEntry {
         frame: 0,
         address: 0x1000,
+        variables: Vec::new(),
         function: Some("app::run".into()),
         file: Some("src/main.rs".into()),
         line: Some(12),

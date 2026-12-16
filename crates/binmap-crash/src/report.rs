@@ -6,22 +6,15 @@
 //! whether the stack is complete, whether the binary is proven — and those are
 //! not the interface's to make.
 
-use crate::bias::LoadBias;
+use crate::analysis::Analysis;
 use crate::correspondence::Correspondence;
-use crate::dump::Thread;
-use crate::symbolize::Resolved;
-use crate::unwind::{Method, Stack};
+use crate::unwind::Method;
 use binmap_core::crash::{CrashReport, FrameConfidence, Grounding, StackEntry};
 
 /// Assemble a report from everything the analysis produced.
-pub fn assemble(
-    thread: &Thread,
-    stack: &Stack,
-    resolved: &[Resolved],
-    crash: &crate::classify::Crash,
-    correspondence: &Correspondence,
-    bias: &LoadBias,
-) -> CrashReport {
+pub fn assemble(analysis: &Analysis) -> CrashReport {
+    let Analysis { stack, resolved, crash, correspondence, bias, .. } = analysis;
+    let thread = analysis.dump.crashing_thread();
     let mut entries = Vec::new();
 
     for (index, (frame, locations)) in stack.frames.iter().zip(resolved).enumerate() {
@@ -45,11 +38,13 @@ pub fn assemble(
                 confidence,
                 module,
                 address: frame.runtime_address,
+                variables: Vec::new(),
             });
             continue;
         }
 
-        for location in &locations.locations {
+        let held = analysis.variables.get(index);
+        for (depth, location) in locations.locations.iter().enumerate() {
             entries.push(StackEntry {
                 frame: index,
                 function: location.function.clone(),
@@ -59,6 +54,7 @@ pub fn assemble(
                 confidence,
                 module: module.clone(),
                 address: frame.runtime_address,
+                variables: held.and_then(|held| held.get(depth)).cloned().unwrap_or_default(),
             });
         }
     }
@@ -78,11 +74,13 @@ pub fn assemble(
 
     CrashReport {
         title: crash.title(),
+        said: analysis.said.map(str::to_string),
+        records_variables: Some(analysis.records_variables),
         what_to_look_at: crash.what_to_look_at().to_string(),
         entries,
         provenance,
         pid: thread.pid,
         signal: thread.signal,
-        ran: Vec::new(),
+        ran: analysis.dump.arguments.clone(),
     }
 }

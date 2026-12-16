@@ -29,6 +29,7 @@ fn a_crash() -> binmap_core::crash::CrashReport {
     crash(vec![StackEntry {
         frame: 0,
         address: 0x1000,
+        variables: Vec::new(),
         function: Some("app::run".into()),
         file: Some("src/main.rs".into()),
         line: Some(12),

@@ -14,6 +14,7 @@ fn entry(function: &str, file: Option<&str>) -> StackEntry {
     StackEntry {
         frame: 0,
         address: 0x1000,
+        variables: Vec::new(),
         function: Some(function.into()),
         file: file.map(Into::into),
         line: file.map(|_| 12),

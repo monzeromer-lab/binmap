@@ -26,7 +26,10 @@ use std::path::{Path, PathBuf};
 pub struct SourceOrigin {
     pub file: PathBuf,
     pub line: u32,
-    /// Frames the compiler inlined into this one, outermost first.
+    /// The function this physically is, where the debug information names it.
+    pub function: Option<String>,
+    /// Frames the compiler inlined into this one, outermost first. This one is
+    /// not among them.
     ///
     /// A physical frame in an optimized Rust binary routinely represents
     /// several logical ones, and "this function did not physically exist" is
@@ -171,9 +174,9 @@ where
 {
     let mut frames = context.find_frames(address).skip_all_loads().ok()?;
 
-    let mut physical: Option<SourceOrigin> = None;
-    let mut inlined = Vec::new();
-
+    // addr2line yields the innermost call first and ends with the function
+    // whose code this physically is.
+    let mut calls = Vec::new();
     while let Ok(Some(frame)) = frames.next() {
         let function = frame
             .function
@@ -182,45 +185,21 @@ where
             .unwrap_or_default();
         let file = frame.location.as_ref().and_then(|l| l.file).map(PathBuf::from);
         let line = frame.location.as_ref().and_then(|l| l.line);
-
-        match &mut physical {
-            // The first frame addr2line yields is the innermost; the last is
-            // the physical one the address actually lies in.
-            None => {
-                physical = Some(SourceOrigin {
-                    file: file.clone().unwrap_or_default(),
-                    line: line.unwrap_or(0),
-                    inlined: Vec::new(),
-                });
-                if !function.is_empty() {
-                    inlined.push(InlinedFrame { function, file, line });
-                }
-            }
-            Some(origin) => {
-                // A later frame is the enclosing one, so it is the better
-                // answer for "where does this code live".
-                if let Some(file) = file.clone() {
-                    origin.file = file;
-                }
-                if let Some(line) = line {
-                    origin.line = line;
-                }
-                if !function.is_empty() {
-                    inlined.push(InlinedFrame { function, file, line });
-                }
-            }
-        }
+        calls.push(InlinedFrame { function, file, line });
     }
 
-    let mut origin = physical?;
-    if origin.file.as_os_str().is_empty() {
-        return None;
-    }
-    // Outermost first, and the physical frame itself is not an inlined one.
-    inlined.reverse();
-    inlined.pop();
-    origin.inlined = inlined;
-    Some(origin)
+    let physical = calls.pop()?;
+    // The place nearest the outside that has one.
+    let file = physical.file.or_else(|| calls.iter().rev().find_map(|call| call.file.clone()))?;
+    let line = physical.line.or_else(|| calls.iter().rev().find_map(|call| call.line));
+    calls.retain(|call| !call.function.is_empty());
+    calls.reverse();
+    Some(SourceOrigin {
+        file,
+        line: line.unwrap_or(0),
+        function: Some(physical.function).filter(|function| !function.is_empty()),
+        inlined: calls,
+    })
 }
 
 /// Hand one DWARF section to `gimli`.

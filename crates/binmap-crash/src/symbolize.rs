@@ -149,10 +149,9 @@ impl Symbolizer {
             };
         };
 
-        // Inlined frames are recorded outermost first and a stack reads
-        // innermost first, so they are reversed. The *last* of them is the
-        // physical function — the one everything else was inlined into — so
-        // appending a separate physical entry printed it twice.
+        // Inlined calls are recorded outermost first and a stack reads
+        // innermost first. The physical function, which the others were
+        // inlined into, comes after all of them.
         let mut locations: Vec<Location> = origin
             .inlined
             .iter()
@@ -164,24 +163,12 @@ impl Symbolizer {
                 inlined: true,
             })
             .collect();
-
-        match locations.last_mut() {
-            Some(physical) => {
-                physical.inlined = false;
-                // The line table knows exactly where the machine was; the
-                // inline record only knows where the call site was.
-                physical.file = Some(origin.file.display().to_string());
-                physical.line = Some(origin.line);
-            }
-            // No inline records at all: one frame, straight from the line
-            // table.
-            None => locations.push(Location {
-                function: symbol.map(|symbol| symbol.name.clone()),
-                file: Some(origin.file.display().to_string()),
-                line: Some(origin.line),
-                inlined: false,
-            }),
-        }
+        locations.push(Location {
+            function: origin.function.clone().or_else(|| symbol.map(|symbol| symbol.name.clone())),
+            file: Some(origin.file.display().to_string()),
+            line: Some(origin.line),
+            inlined: false,
+        });
 
         Resolved { locations }
     }

@@ -116,7 +116,9 @@ impl Measured {
             "crash_report" => {
                 let crash = held.crash.as_ref().ok_or_else(|| missing("A crash"))?;
                 Ok(json!({
-                    "what": crash.title,
+                    // It may quote the program, and this may leave the machine.
+                    "what": binmap_session::Redactor::from_environment()
+                        .redact(&crash.title, &mut binmap_session::RedactionReport::default()),
                     "where_to_look": crash.what_to_look_at,
                     "signal": crash.signal,
                     "stack": crash.entries.iter().take(40).map(|entry| json!({

@@ -54,6 +54,22 @@ impl Module {
         runtime.checked_sub(self.bias)
     }
 
+    /// Bytes of a section the program could not have written to.
+    pub fn read_only(&self, address: u64, length: usize) -> Option<Vec<u8>> {
+        use object::{Object, ObjectSection, SectionFlags, elf};
+
+        let file = object::File::parse(&*self.data).ok()?;
+        let section = file.sections().find(|section| {
+            let writable = match section.flags() {
+                SectionFlags::Elf { sh_flags, .. } => sh_flags.0 & elf::SHF_WRITE.0 != 0,
+                _ => true,
+            };
+            !writable && (section.address()..section.address() + section.size()).contains(&address)
+        })?;
+        let start = (address - section.address()) as usize;
+        section.data().ok()?.get(start..start.checked_add(length)?).map(<[u8]>::to_vec)
+    }
+
     /// The offset in `.eh_frame` of the entry covering a link-time address.
     pub fn unwind_entry(&self, address: u64) -> Option<usize> {
         let index = self.index.get_or_init(|| self.build_index());

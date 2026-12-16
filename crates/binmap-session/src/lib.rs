@@ -21,5 +21,5 @@ pub mod redact;
 pub mod store;
 
 pub use artifact::{ImportOutcome, RunRecord, SCHEMA_VERSION, SessionArtifact, TargetMetadata};
-pub use redact::{Redaction, RedactionReport};
+pub use redact::{Redaction, RedactionReport, Redactor};
 pub use store::SessionStore;

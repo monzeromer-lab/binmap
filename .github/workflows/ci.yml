@@ -133,6 +133,7 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y gdb
           ./corpus/crasher/capture.sh
+          ./corpus/holder/capture.sh
 
       - name: Analyse a real core
         run: |
@@ -155,6 +156,18 @@ jobs:
       # `// site:` marker beside each fault. The table the harness reads is
       # generated from those markers, so a stale expectation fails rather than
       # passing quietly.
+      - name: What a crash said and held, without the interface
+        run: |
+          cargo run --release -p binmap-eval -- crash \
+            corpus/holder/cores/release/silent.core corpus/holder/cores/release/holder \
+            | tee crash.txt
+          grep -q "panicked: silent 9" crash.txt
+          cargo run --release -p binmap-eval -- crash \
+            corpus/holder/cores/release/values.core corpus/holder/cores/release/holder \
+            | tee crash.txt
+          grep -q 'name: "ağ 1"' crash.txt
+          grep -q "flag: bool = optimised away" crash.txt
+
       - name: Phase 2 acceptance criterion
         run: cargo run --release -p binmap-eval -- acceptance2
 

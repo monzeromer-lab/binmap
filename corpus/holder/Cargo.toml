@@ -1,0 +1,17 @@
+[package]
+name = "holder"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "A program that dies while holding known values, so what a core is read to contain can be checked."
+
+[workspace]
+
+[profile.release]
+panic = "abort"
+debug = 2
+strip = "none"
+
+[profile.dev]
+panic = "abort"
+debug = 2

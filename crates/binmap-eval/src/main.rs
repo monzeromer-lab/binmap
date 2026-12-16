@@ -1840,85 +1840,34 @@ fn web_sweep(options: &WebSweepOptions) -> Result<bool, String> {
 /// disagree, would both yield a stack of real-looking symbols at real-looking
 /// lines, every one of them wrong.
 fn crash(options: &CrashOptions) -> Result<bool, String> {
-    use binmap_crash::{CoreDump, bias, classify, correspondence, modules, symbolize, unwind};
-
     let core_data = std::fs::read(&options.core)
         .map_err(|error| format!("could not read {}: {error}", options.core.display()))?;
     let binary = std::fs::read(&options.binary)
         .map_err(|error| format!("could not read {}: {error}", options.binary.display()))?;
-
-    let dump = CoreDump::parse(&core_data).map_err(|error| error.to_string())?;
-    let thread = dump.crashing_thread();
-    let path = options.binary.display().to_string();
-
-    // Refuse before symbolizing, not after.
-    let verdict = correspondence::verify(&dump, &core_data, &binary, &path)
+    let analysis = binmap_crash::analyse(&core_data, &binary, &options.binary)
         .map_err(|error| error.to_string())?;
-    println!("{}", verdict.describe());
-    if !verdict.permits_symbolization() {
-        return Err("this binary did not produce this core".into());
-    }
+    let binmap_crash::Analysis { stack, resolved, crash, .. } = &analysis;
 
-    let bias = bias::derive(&dump, &binary).map_err(|error| error.to_string())?;
-    if bias.derivation.needs_a_caveat() {
-        println!("{}", bias.derivation.describe());
+    println!("{}", analysis.correspondence.describe());
+    if analysis.bias.derivation.needs_a_caveat() {
+        println!("{}", analysis.bias.derivation.describe());
     }
-
-    let name = options
-        .binary
-        .file_name()
-        .map(|name| name.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let loaded = modules::Modules::load(&dump, Some((&name, &binary)));
-    for missing in &loaded.unavailable {
+    for missing in &analysis.unavailable {
         println!("  {} {}", missing.path, missing.because);
     }
 
-    let stack = unwind::walk(
-        &binmap_crash::memory::CoreMemory { dump: &dump, data: &core_data },
-        &loaded,
-        &thread.registers,
-    )
-    .map_err(|error| error.to_string())?;
-
-    // One symbolizer per module, built from every frame that landed in it.
-    let mut by_module: std::collections::BTreeMap<&str, Vec<u64>> = Default::default();
-    for frame in &stack.frames {
-        if let Some((module, address)) = frame.module.as_deref().zip(frame.link_time_address) {
-            by_module.entry(module).or_default().push(address);
-        }
-    }
-    let symbolizers: std::collections::BTreeMap<&str, symbolize::Symbolizer> = by_module
-        .iter()
-        .filter_map(|(module, addresses)| {
-            symbolize::Symbolizer::load(std::path::Path::new(module), addresses)
-                .ok()
-                .map(|symbolizer| (*module, symbolizer))
-        })
-        .collect();
-
-    let resolved: Vec<symbolize::Resolved> = stack
-        .frames
-        .iter()
-        .map(|frame| {
-            frame
-                .module
-                .as_deref()
-                .zip(frame.link_time_address)
-                .and_then(|(module, address)| {
-                    symbolizers.get(module).map(|symbolizer| symbolizer.resolve(address))
-                })
-                .unwrap_or_default()
-        })
-        .collect();
-
-    let crash = classify::classify(&dump, thread, &resolved);
     println!("\n{}", crash.title());
+    if let Some(source) = analysis.said {
+        println!("  read from {source}");
+    }
     println!("  {}\n", crash.what_to_look_at());
     println!("{}\n", stack.describe());
+    if !analysis.records_variables {
+        println!("{}\n", binmap_core::crash::NO_VARIABLES);
+    }
 
     let limit = if options.full { stack.frames.len() } else { 20 };
-    for (index, (frame, resolved)) in stack.frames.iter().zip(&resolved).enumerate().take(limit) {
+    for (index, (frame, resolved)) in stack.frames.iter().zip(resolved).enumerate().take(limit) {
         let module =
             frame.module.as_deref().and_then(|path| path.rsplit('/').next()).unwrap_or("unknown");
 
@@ -1941,6 +1890,11 @@ fn crash(options: &CrashOptions) -> Result<bool, String> {
                 );
             } else {
                 println!("{:22}{}{inlined}", "", location.describe());
+            }
+            let held = analysis.variables.get(index).and_then(|held| held.get(depth));
+            for variable in held.into_iter().flatten() {
+                let held = variable.held.describe();
+                println!("{:24}{}: {} = {held}", "", variable.name, variable.kind);
             }
         }
     }
@@ -2017,8 +1971,6 @@ fn mcp(options: &McpOptions) -> Result<bool, String> {
 /// markers — so a stale expectation fails the criterion rather than passing
 /// quietly.
 fn acceptance_phase_two(options: &Acceptance2Options) -> Result<bool, String> {
-    use binmap_crash::{CoreDump, bias, classify, correspondence, modules, symbolize, unwind};
-
     let binary_path = options.root.join("target/release/crasher");
     let binary = std::fs::read(&binary_path).map_err(|error| {
         format!(
@@ -2057,70 +2009,21 @@ fn acceptance_phase_two(options: &Acceptance2Options) -> Result<bool, String> {
         };
         examined += 1;
 
-        let dump = match CoreDump::parse(&core_data) {
-            Ok(dump) => dump,
+        let analysis = match binmap_crash::analyse(&core_data, &binary, &binary_path) {
+            Ok(analysis) => analysis,
             Err(error) => {
                 println!("{site:<24} {line:>6}  {:>8}  {error}", "—");
                 continue;
             }
         };
-        let thread = dump.crashing_thread();
-
-        // Refusals first, as everywhere: a stack from an unverified binary is
-        // not evidence of anything.
-        let verdict =
-            correspondence::verify(&dump, &core_data, &binary, &binary_path.display().to_string())
-                .map_err(|error| error.to_string())?;
-        if !verdict.permits_symbolization() {
-            return Err(format!("{site}: {}", verdict.describe()));
-        }
-        let derived = bias::derive(&dump, &binary).map_err(|error| error.to_string())?;
-        let _ = derived;
-
-        let loaded = modules::Modules::load(&dump, Some(("crasher", &binary)));
-        let stack = unwind::walk(
-            &binmap_crash::memory::CoreMemory { dump: &dump, data: &core_data },
-            &loaded,
-            &thread.registers,
-        )
-        .map_err(|error| error.to_string())?;
-
-        let mut by_module: std::collections::BTreeMap<&str, Vec<u64>> = Default::default();
-        for frame in &stack.frames {
-            if let Some((module, address)) = frame.module.as_deref().zip(frame.link_time_address) {
-                by_module.entry(module).or_default().push(address);
-            }
-        }
-        let symbolizers: std::collections::BTreeMap<&str, symbolize::Symbolizer> = by_module
-            .iter()
-            .filter_map(|(module, addresses)| {
-                symbolize::Symbolizer::load(std::path::Path::new(module), addresses)
-                    .ok()
-                    .map(|symbolizer| (*module, symbolizer))
-            })
-            .collect();
-
-        let resolved: Vec<symbolize::Resolved> = stack
-            .frames
-            .iter()
-            .map(|frame| {
-                frame
-                    .module
-                    .as_deref()
-                    .zip(frame.link_time_address)
-                    .and_then(|(module, address)| {
-                        symbolizers.get(module).map(|symbolizer| symbolizer.resolve(address))
-                    })
-                    .unwrap_or_default()
-            })
-            .collect();
+        let binmap_crash::Analysis { stack, resolved, crash, .. } = &analysis;
 
         total_frames += stack.frames.len();
         symbolized_frames += resolved.iter().filter(|frame| !frame.is_empty()).count();
 
         // "In the top three": the three innermost *entries*, counting inlined
         // ones, because that is what a reader looks at first.
-        let top: Vec<&symbolize::Location> =
+        let top: Vec<&binmap_crash::symbolize::Location> =
             resolved.iter().flat_map(|frame| frame.locations.iter()).take(3).collect();
         let found = top.iter().any(|location| {
             location.line == Some(*line)
@@ -2137,7 +2040,6 @@ fn acceptance_phase_two(options: &Acceptance2Options) -> Result<bool, String> {
             .unwrap_or_else(|| "—".into());
         // Classification is exercised too: a crash the layer cannot name is a
         // crash a reader learns nothing from.
-        let crash = classify::classify(&dump, thread, &resolved);
         println!(
             "{site:<24} {line:>6}  {shown:>8}  {}  [{}]",
             if found { "found" } else { "NOT in the top three" },
