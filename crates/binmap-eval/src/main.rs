@@ -620,6 +620,9 @@ fn patch(options: &PatchOptions) -> Result<bool, String> {
     if let (Some(after), Some(percent)) = (tried.after, tried.smaller_by()) {
         let change = match percent {
             0.0 => "the same".to_string(),
+            small if small.abs() < 0.05 => {
+                format!("{:+} bytes, under 0.1%", after as i64 - tried.before as i64)
+            }
             less if less > 0.0 => format!("{less:.1}% smaller"),
             more => format!("{:.1}% larger", more.abs()),
         };

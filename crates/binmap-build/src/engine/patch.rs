@@ -11,13 +11,15 @@ use super::BinmapEngine;
 use crate::cargo::CargoBuildSystem;
 use crate::lock::ProjectLock;
 use crate::unsafety::Unsafety;
+use binmap_core::config::BenchmarkCommand;
 use binmap_core::configuration::BuildConfiguration;
 use binmap_core::error::{Error, Result};
 use binmap_core::evidence::{EvidenceStore, ToolInvocation};
 use binmap_core::gate::{Gate, GateOutcome, GateResult, VerificationReport};
 use binmap_core::tool::ToolRunner;
 use binmap_core::traits::{BuildSystem, Target};
-use binmap_measure::measure_size;
+use binmap_measure::benchmark::ARTIFACT;
+use binmap_measure::{HyperfineBenchmark, NoiseFloor, Samples, measure_size, timing};
 use binmap_verify::{Candidate, Harness, SizeObservation};
 use cargo_metadata::MetadataCommand;
 use std::collections::BTreeMap;
@@ -78,6 +80,8 @@ impl BinmapEngine {
                 first_error(&said(built.evidence))
             )));
         };
+        // Kept, because the next build writes over it.
+        let was = copy.keep(&artifact, "before")?;
         let (size, measured_before) = measure_size(&runner, &artifact)?;
         let before = size.total_bytes;
         plan.baseline_warnings = built.warnings;
@@ -104,15 +108,26 @@ impl BinmapEngine {
             .touching_unsafe(unsafe_before.present || unsafe_after.present)
             .citing([measured_before]);
         let mut after = None;
+        let mut is = None;
         if let Some(artifact) = builder.build(target, &release)?.artifact {
             let (size, evidence) = measure_size(&runner, &artifact)?;
             after = Some(size.total_bytes);
+            is = Some(copy.keep(&artifact, "after")?);
             candidate = candidate.citing([evidence]).sized(SizeObservation {
                 baseline_bytes: before,
                 candidate_bytes: size.total_bytes,
             });
         }
+        let significance = plan.significance;
         let mut report = Harness::new(&runner, plan).verify(&candidate);
+        // Last, as a change that fails anything else need not be timed.
+        let mut speed = match (&config.benchmark, is) {
+            (Some(command), Some(is)) if report.passed() => {
+                let judged = compare_speed(&runner, command, &was, &is, significance)?;
+                Some(judged.configured(format!("significance: {significance}")))
+            }
+            _ => None,
+        };
         for outcome in &mut report.outcomes {
             match outcome.gate {
                 Gate::TestsPass if outcome.result == GateResult::Passed => {
@@ -120,16 +135,57 @@ impl BinmapEngine {
                         outcome.evidence.last().and_then(|id| tests_passed(&said(id.clone())));
                     *outcome = fewer_tests(outcome.clone(), tests_before, ran);
                 }
-                // "None is declared" would be untrue where one is.
-                Gate::BenchmarkNotWorse if config.benchmark.is_some() && after.is_some() => {
-                    let why = "speed is not compared for a change to the source";
-                    *outcome = GateOutcome::skipped(Gate::BenchmarkNotWorse, why);
+                Gate::BenchmarkNotWorse => {
+                    if let Some(speed) = speed.take() {
+                        *outcome = speed;
+                    }
                 }
                 _ => {}
             }
         }
         Ok(TriedPatch { files: change.files, before, after, report })
     }
+}
+
+/// Times each program is measured, in turns.
+const ROUNDS: usize = 5;
+
+/// Run the project's own benchmark on both programs, turn and turn about, so
+/// that whatever else slows this machine meanwhile slows both.
+fn compare_speed(
+    runner: &ToolRunner,
+    command: &BenchmarkCommand,
+    was: &Path,
+    is: &Path,
+    significance: f64,
+) -> Result<GateOutcome> {
+    let skipped = |why: &str| Ok(GateOutcome::skipped(Gate::BenchmarkNotWorse, why));
+    let names_it = command.program.contains(ARTIFACT)
+        || command.arguments.iter().any(|argument| argument.contains(ARTIFACT));
+    if !names_it {
+        return skipped(
+            "the benchmark in binmap.toml does not say {artifact}, so it cannot be pointed at \
+             the changed program",
+        );
+    }
+    let Some(benchmark) = HyperfineBenchmark::new(runner.clone(), command.clone()) else {
+        return skipped("hyperfine runs the benchmark, and it is not installed");
+    };
+    let (mut before, mut after, mut evidence) = (Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..ROUNDS {
+        for (program, samples) in [(was, &mut before), (is, &mut after)] {
+            let (taken, id) = benchmark.samples_for(program)?;
+            samples.extend(taken.durations);
+            evidence.push(id);
+        }
+    }
+    let Some(floor) = NoiseFloor::from_samples(Samples::new(before)) else {
+        return skipped("the benchmark ended too fast to be timed");
+    };
+    let mut outcome =
+        timing::compare(&floor.samples, &Samples::new(after), &floor, significance).outcome();
+    outcome.evidence = evidence;
+    Ok(outcome)
 }
 
 /// Taking tests away is the easiest way to have none fail.
@@ -217,6 +273,16 @@ impl Copy {
         let copy = Self { source: folder.join("source"), folder };
         copy_folder(&project.top, &copy.source, &[&project.products, products])?;
         Ok(copy)
+    }
+
+    /// Put what was built aside, under the name it has.
+    fn keep(&self, artifact: &Path, when: &str) -> Result<PathBuf> {
+        let folder = self.folder.join(when);
+        let kept = folder.join(artifact.file_name().unwrap_or_default());
+        std::fs::create_dir_all(&folder)
+            .and_then(|()| std::fs::copy(artifact, &kept))
+            .map_err(|source| Error::io(artifact, source))?;
+        Ok(kept)
     }
 }
 
@@ -361,6 +427,21 @@ mod tests {
                     running 3 tests\n...\ntest result: ok. 3 passed; 0 failed; 0 ignored\n";
         assert_eq!(tests_passed(said), Some(5));
         assert_eq!(tests_passed("PASS src/index.test.ts"), None);
+    }
+
+    #[test]
+    fn a_benchmark_that_cannot_run_the_changed_program_is_not_run() {
+        let runner = ToolRunner::new(EvidenceStore::new(), ".");
+        let command = BenchmarkCommand {
+            program: "no-such-program".into(),
+            arguments: vec!["--bench".into()],
+            samples: 5,
+        };
+        let here = Path::new("app");
+        let judged = compare_speed(&runner, &command, here, here, 0.05).unwrap();
+        assert!(judged.detail.contains("{artifact}"), "{judged:?}");
+        assert!(matches!(judged.result, GateResult::Skipped { .. }));
+        assert!(runner.store().is_empty(), "something was run");
     }
 
     #[test]

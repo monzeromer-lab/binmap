@@ -19,6 +19,7 @@ use crate::hyperfine::{self, Timing};
 use crate::timing::Samples;
 use binmap_core::config::BenchmarkCommand;
 use binmap_core::error::Result;
+use binmap_core::evidence::EvidenceId;
 use binmap_core::tool::ToolRunner;
 use binmap_core::traits::MeasurementSource;
 use std::path::Path;
@@ -64,21 +65,21 @@ impl HyperfineBenchmark {
         }
     }
 
-    pub fn samples_for(&self, artifact: &Path) -> Result<Samples> {
-        let (samples, _evidence) = hyperfine::measure(
+    /// The samples, and the record of taking them.
+    pub fn samples_for(&self, artifact: &Path) -> Result<(Samples, EvidenceId)> {
+        hyperfine::measure(
             &self.runner,
             &self.program_for(artifact),
             &self.arguments_for(artifact),
             Some(self.runner.root()),
             &self.timing,
-        )?;
-        Ok(samples)
+        )
     }
 }
 
 impl MeasurementSource for HyperfineBenchmark {
     fn samples(&self, artifact: &Path) -> Result<Vec<Duration>> {
-        self.samples_for(artifact).map(|samples| samples.durations)
+        self.samples_for(artifact).map(|(samples, _)| samples.durations)
     }
 }
 

@@ -1,0 +1,15 @@
+--- a/corpus/stress/src/lib.rs
++++ b/corpus/stress/src/lib.rs
+@@ -94,8 +94,10 @@
+     /// Distinct items, in order.
+     pub fn distinct(&self) -> Vec<T> {
+         let mut unique: BTreeMap<T, ()> = BTreeMap::new();
+-        for item in &self.seen {
+-            unique.insert(item.clone(), ());
++        for _ in 0..20 {
++            for item in std::hint::black_box(&self.seen) {
++                unique.insert(item.clone(), ());
++            }
+         }
+         unique.into_keys().collect()
+     }

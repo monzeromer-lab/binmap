@@ -18,7 +18,10 @@ fn try_on(root: &Path, kind: &str, patch: &Path) -> binmap_core::Result<TriedPat
     let cargo =
         |what: &str| ToolInvocation::new("cargo", [what, "--release", "--quiet", "--offline"]);
     let gates = GatePlan::new(cargo("build")).testing_with(cargo("test"));
-    let engine = BinmapEngine::open(ProjectConfig::new(root), gates)?;
+    // Its benchmark would judge this machine, and what else is running on it.
+    let engine = BinmapEngine::open_overriding(ProjectConfig::new(root), gates, |config| {
+        config.benchmark = None;
+    })?;
     let targets = engine.targets()?;
     let target = targets.iter().find(|target| target.kind == kind).expect("a target of this kind");
     engine.try_patch(target, patch)

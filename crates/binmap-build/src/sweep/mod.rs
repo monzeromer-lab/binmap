@@ -23,9 +23,7 @@ use binmap_core::traits::{BuildSystem, MeasurementSource, Target};
 use binmap_measure::pareto::{self, Point};
 use binmap_measure::timing::{NoiseFloor, Samples};
 use binmap_measure::{measure_size, timing};
-use binmap_verify::{
-    BenchmarkVerdict, Candidate, Gate, GatePlan, Harness, SizeObservation, VerificationReport,
-};
+use binmap_verify::{Candidate, Gate, GatePlan, Harness, SizeObservation, VerificationReport};
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -659,19 +657,9 @@ impl<'a> Sweep<'a> {
                 .iter_mut()
                 .find(|o| o.gate == Gate::BenchmarkNotWorse)
             {
-                use binmap_verify::GateResult;
-                let (result, detail) = match &verdict {
-                    BenchmarkVerdict::Improved { detail }
-                    | BenchmarkVerdict::NoSignificantChange { detail } => {
-                        (GateResult::Passed, detail.clone())
-                    }
-                    BenchmarkVerdict::Regressed { detail } => (GateResult::Failed, detail.clone()),
-                    BenchmarkVerdict::Inconclusive { detail } => {
-                        (GateResult::Inconclusive { reason: detail.clone() }, detail.clone())
-                    }
-                };
-                outcome.result = result;
-                outcome.detail = detail;
+                let judged = verdict.outcome();
+                outcome.result = judged.result;
+                outcome.detail = judged.detail;
             }
 
             // The finding was streamed before the benchmark ran, so a

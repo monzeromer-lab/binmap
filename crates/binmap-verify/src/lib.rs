@@ -38,6 +38,21 @@ pub enum BenchmarkVerdict {
     Inconclusive { detail: String },
 }
 
+impl BenchmarkVerdict {
+    /// The gate this verdict decides. Only a regression fails it.
+    pub fn outcome(self) -> GateOutcome {
+        let (result, detail) = match self {
+            BenchmarkVerdict::Improved { detail }
+            | BenchmarkVerdict::NoSignificantChange { detail } => (GateResult::Passed, detail),
+            BenchmarkVerdict::Regressed { detail } => (GateResult::Failed, detail),
+            BenchmarkVerdict::Inconclusive { detail } => {
+                (GateResult::Inconclusive { reason: detail.clone() }, detail)
+            }
+        };
+        GateOutcome::new(Gate::BenchmarkNotWorse, result, detail)
+    }
+}
+
 /// What the caller measured about the candidate's size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SizeObservation {
@@ -372,20 +387,7 @@ impl<'a> Harness<'a> {
             return GateOutcome::skipped(Gate::BenchmarkNotWorse, "no benchmark is declared")
                 .configured(format!("significance: {}", self.plan.significance));
         };
-        let mut outcome = match verdict {
-            BenchmarkVerdict::Improved { detail }
-            | BenchmarkVerdict::NoSignificantChange { detail } => {
-                GateOutcome::new(Gate::BenchmarkNotWorse, GateResult::Passed, detail)
-            }
-            BenchmarkVerdict::Regressed { detail } => {
-                GateOutcome::new(Gate::BenchmarkNotWorse, GateResult::Failed, detail)
-            }
-            BenchmarkVerdict::Inconclusive { detail } => GateOutcome::new(
-                Gate::BenchmarkNotWorse,
-                GateResult::Inconclusive { reason: detail.clone() },
-                detail,
-            ),
-        };
+        let mut outcome = verdict.outcome();
         outcome.evidence = candidate.measurement_evidence.clone();
         outcome.configured(format!("significance: {}", self.plan.significance))
     }

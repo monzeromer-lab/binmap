@@ -202,18 +202,18 @@ pub fn compare(
     if relative < 0.0 {
         BenchmarkVerdict::Improved {
             detail: format!(
-                "{:.1}% faster, outside the {} noise floor (p = {:.3})",
+                "{:.1}% faster, outside the {} noise floor ({})",
                 percent.abs(),
                 floor.describe(),
-                test.p_value
+                test.describe()
             ),
         }
     } else {
         BenchmarkVerdict::Regressed {
             detail: format!(
-                "{percent:.1}% slower, outside the {} noise floor (p = {:.3})",
+                "{percent:.1}% slower, outside the {} noise floor ({})",
                 floor.describe(),
-                test.p_value
+                test.describe()
             ),
         }
     }
@@ -221,6 +221,13 @@ pub fn compare(
 
 struct Significance {
     p_value: f64,
+}
+
+impl Significance {
+    /// Never `p = 0.000`: a probability this small is small and not none.
+    fn describe(&self) -> String {
+        if self.p_value < 0.001 { "p < 0.001".into() } else { format!("p = {:.3}", self.p_value) }
+    }
 }
 
 /// Mann-Whitney U with a tie-corrected normal approximation.
