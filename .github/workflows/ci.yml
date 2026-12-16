@@ -167,9 +167,45 @@ jobs:
             | tee crash.txt
           grep -q 'name: "ağ 1"' crash.txt
           grep -q "flag: bool = optimised away" crash.txt
+          # The load it stopped at, and the null it loaded from.
+          grep -Eq "→ .*\[r" crash.txt
+          grep -Eq "^ +r[a-z0-9]+ = 0x0$" crash.txt
+          # Rust catches an overflow and aborts, and the core says SIGABRT.
+          cargo run --release -p binmap-eval -- crash \
+            corpus/holder/cores/release/overflow-caught.core corpus/holder/cores/release/holder \
+            > crash.txt
+          grep -q "^stack overflow" crash.txt
+          grep -q "holder::forever" crash.txt
 
       - name: Phase 2 acceptance criterion
         run: cargo run --release -p binmap-eval -- acceptance2
+
+  # The one setting that needs a nightly compiler, on a copy of a program with
+  # no dependencies. The flags have been renamed under us once already.
+  rebuilt-std:
+    name: The standard library, rebuilt without panic text
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Sweep with it, and build the command it gives
+        run: |
+          cargo build --release -p binmap-eval
+          eval=$PWD/target/release/binmap-eval
+          cp -r corpus/hotloop "$RUNNER_TEMP/app" && cd "$RUNNER_TEMP/app"
+          printf '[sweep]\nopt-level = ["z"]\nlto = ["fat"]\ncodegen-units = [1]\npanic = ["abort", "immediate-abort"]\nstrip = ["symbols"]\n' > binmap.toml
+          if "$eval" sweep .; then
+            echo "::error::nightly is not installed, so this should have been refused" && exit 1
+          fi
+          rustup toolchain install nightly --profile minimal --component rust-src
+          "$eval" sweep . | tee sweep.txt
+          grep -q "2 passed every gate" sweep.txt
+          "$eval" todo . | tee todo.txt
+          sed -n 's/^ *run: //p' todo.txt > by-hand.sh
+          grep -q "immediate-abort" by-hand.sh
+          CARGO_TARGET_DIR=by-hand bash by-hand.sh
+          test "$(stat -c %s by-hand/*/release/hotloop)" -lt 60000
 
   dotnet:
     name: Phase 2.5 — the C# backend

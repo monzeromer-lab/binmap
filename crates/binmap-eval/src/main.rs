@@ -913,7 +913,7 @@ fn profile(options: &ProfileOptions) -> Result<bool, String> {
 }
 
 fn todo(options: &TodoOptions) -> Result<bool, String> {
-    use binmap_core::worklist::{Group, Question};
+    use binmap_core::worklist::{Group, Proof, Question, Subject};
 
     let engine = open(&options.open)?;
     let target = &opening_target(&engine, &options.open)?;
@@ -967,6 +967,7 @@ fn todo(options: &TodoOptions) -> Result<bool, String> {
     }
 
     let list = engine.worklist(&target.id);
+    let sweeps = engine.sweeps();
     if let Some(said) = engine.shared() {
         println!("{said}\n");
     }
@@ -988,6 +989,16 @@ fn todo(options: &TodoOptions) -> Result<bool, String> {
             println!("               costs: {}", case.cost);
             for fact in &case.facts {
                 println!("               {} {}", fact.provenance.glyph(), fact.statement);
+            }
+            if case.proof == Proof::ByHand
+                && let Subject::Settings { configuration } = &case.subject
+                && let Some(command) = sweeps
+                    .iter()
+                    .flat_map(|sweep| &sweep.measured)
+                    .find(|build| build.id == *configuration)
+                    .and_then(|build| build.by_hand.as_deref())
+            {
+                println!("               run: {command}");
             }
             println!("               [{}]", case.id);
         }
@@ -1861,6 +1872,25 @@ fn crash(options: &CrashOptions) -> Result<bool, String> {
         println!("  read from {source}");
     }
     println!("  {}\n", crash.what_to_look_at());
+    let root = std::env::current_dir().map_err(|error| error.to_string())?;
+    let runner = binmap_core::ToolRunner::new(binmap_core::EvidenceStore::new(), root);
+    let code = binmap_crash::instructions::read(&runner, &options.binary, &analysis);
+    match &code {
+        Ok(code) => {
+            if let Some(code) = code.first() {
+                for line in &code.lines {
+                    let mark = if line.here { "→" } else { " " };
+                    println!("  {mark} {:x}  {}", line.address, line.text);
+                }
+                for (register, value) in &code.registers {
+                    println!("    {register} = {value:#x}");
+                }
+                println!();
+            }
+        }
+        Err(error) => println!("The instructions are not shown: {error}\n"),
+    }
+
     println!("{}\n", stack.describe());
     if !analysis.records_variables {
         println!("{}\n", binmap_core::crash::NO_VARIABLES);

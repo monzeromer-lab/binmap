@@ -464,6 +464,11 @@ pub fn actions(ui: &Ui, s: &AppState) -> Div {
                 .child(text(format!("Add {} to your build script. Binmap does not.", m.flags))),
         };
     }
+    if m.by_hand.is_some() && m.passed() {
+        return bar
+            .child(primary(ui, "copy", "Copy the command", Action::CopyPatch(m.id.clone())))
+            .child(say("Cargo.toml cannot say all of this, so Binmap does not write it."));
+    }
     let copy = button(ui, "copy", "Copy the patch", Action::CopyPatch(m.id.clone()));
     if let Some(proposal) = &s.proposal {
         let write = match Control::may_write(s.tier) {
@@ -597,6 +602,7 @@ pub fn words(settings: &[(String, String)]) -> String {
             ("codegen-units", "1") => "one unit".into(),
             ("codegen-units", units) => format!("{units} units"),
             ("panic", "abort") => "abort on panic".into(),
+            ("panic", "immediate-abort") => "end without a word on panic".into(),
             ("panic", "unwind") => "unwind on panic".into(),
             ("strip", "symbols" | "true") => "no symbols".into(),
             ("strip", "debuginfo") => "no debug info".into(),

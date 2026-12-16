@@ -101,7 +101,8 @@ impl Crash {
             }
             Crash::IllegalInstruction => {
                 "How control reached this address. A corrupted function pointer and a jump into \
-                 data both land here."
+                 data both land here. So does a panic in a program built with \
+                 panic = \"immediate-abort\", which ends this way and prints nothing."
             }
             Crash::BusError => "The alignment of the address being accessed.",
             Crash::Unclassified { .. } => "The signal, and the innermost frame.",
@@ -158,6 +159,12 @@ pub fn classify(dump: &CoreDump, thread: &Thread, frames: &[Resolved]) -> Crash 
         return Crash::Panic { message: None };
     }
 
+    // Rust catches a stack overflow to say so, and then aborts. The signal left
+    // in the core is the abort's.
+    if thread.signal == signal::SIGABRT && is_on_the_stack(frames, RUST_OVERFLOW_HANDLER) {
+        return Crash::StackOverflow;
+    }
+
     match thread.signal {
         signal::SIGSEGV => classify_segfault(dump, thread),
         signal::SIGFPE => Crash::ArithmeticFault,
@@ -166,6 +173,18 @@ pub fn classify(dump: &CoreDump, thread: &Thread, frames: &[Resolved]) -> Crash 
         signal::SIGABRT => Crash::Unclassified { signal: signal::SIGABRT },
         other => Crash::Unclassified { signal: other },
     }
+}
+
+/// Its handler returns to the faulting instruction unless the fault was in a
+/// guard page, so under an abort it was one.
+const RUST_OVERFLOW_HANDLER: &str = "stack_overflow::imp::signal_handler";
+
+fn is_on_the_stack(frames: &[Resolved], name: &str) -> bool {
+    frames
+        .iter()
+        .flat_map(|frame| &frame.locations)
+        .filter_map(|location| location.function.as_deref())
+        .any(|function| function.contains(name))
 }
 
 /// Whether the panic machinery is on the stack.
@@ -188,36 +207,27 @@ fn classify_segfault(dump: &CoreDump, thread: &Thread) -> Crash {
     /// offset rather than at zero.
     const FIRST_PAGE: u64 = 4096;
 
-    let stack_pointer = thread.registers.stack_pointer();
-
-    // A stack overflow lands just below the lowest mapped stack page, because
-    // the guard page is what turns recursion into a signal.
-    if let Some(stack_pointer) = stack_pointer {
-        let stack = dump
-            .mappings
-            .iter()
-            .filter(|mapping| mapping.path == "[stack]" || mapping.path.is_empty())
-            .map(|mapping| mapping.start)
-            .min();
-        if let Some(lowest) = stack {
-            // Within a page below the stack's base: the guard page.
-            if stack_pointer < lowest && lowest - stack_pointer <= FIRST_PAGE * 4 {
-                return Crash::StackOverflow;
-            }
-        }
-    }
-
-    // The faulting address is in `si_addr`, which lives in the signal info the
-    // core does not always retain. Without it, the instruction pointer being
-    // in the first page means control jumped to null; otherwise we cannot say
-    // *which* address faulted, only that one did.
+    // Control jumped to null. The address that faulted is the same one.
     let instruction_pointer = thread.registers.instruction_pointer();
     if instruction_pointer.is_some_and(|pointer| pointer < FIRST_PAGE) {
         return Crash::NullDereference;
     }
+    let Some(address) = thread.fault else {
+        return Crash::InvalidMemoryAccess { address: None };
+    };
+    if address < FIRST_PAGE {
+        return Crash::NullDereference;
+    }
 
-    // Reading the faulting instruction would say which register held the
-    // address, and whether that register is null. That needs a disassembler,
-    // which is `F2.5`'s work; until then this reports what it can see.
-    Crash::InvalidMemoryAccess { address: None }
+    // A function that needs more stack touches it a page at a time, so the
+    // first page that is not there is the one the stack pointer is at. The
+    // guard page is what turns recursion into a signal, and a core has no
+    // memory for it.
+    let at_the_stack = thread.registers.stack_pointer().is_some_and(|pointer| {
+        (pointer.saturating_sub(FIRST_PAGE)..pointer.saturating_add(FIRST_PAGE)).contains(&address)
+    });
+    if at_the_stack && !dump.segments.iter().any(|segment| segment.contains(address)) {
+        return Crash::StackOverflow;
+    }
+    Crash::InvalidMemoryAccess { address: Some(address) }
 }

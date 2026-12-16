@@ -65,6 +65,8 @@ pub enum Proof {
     Measured,
     /// Built and checked, and it passed.
     Proven,
+    /// The same, and Cargo.toml has no way to say it.
+    ByHand,
     /// Built and measured. Nothing ran it.
     Untried,
     Failed(Gate),
@@ -77,6 +79,7 @@ impl Proof {
             Proof::Unproven => "No fix tried yet".into(),
             Proof::Measured => "Measured, no change suggested".into(),
             Proof::Proven => "Proven, ready to apply".into(),
+            Proof::ByHand => "Proven, with a build command of its own".into(),
             Proof::Untried => "Built and measured, not run".into(),
             Proof::Failed(gate) => format!("Failed: {}", gate.describes()),
             Proof::Applied => "Applied".into(),
@@ -633,6 +636,7 @@ fn settings(sweep: &SweepSummary, applied: Option<&str>) -> Vec<Case> {
     };
     let best = smallest(true).filter(worth_it);
     let proof = match sweep.product {
+        Product::Program if best.is_some_and(|m| m.by_hand.is_some()) => Proof::ByHand,
         Product::Program => Proof::Proven,
         Product::Page => Proof::Untried,
     };
@@ -749,6 +753,14 @@ pub fn cost_of(sweep: &SweepSummary, m: &Measurement) -> String {
     let mut costs = Vec::new();
     if set("panic") == Some("abort") {
         costs.push("A panic ends the program instead of unwinding.".to_string());
+    }
+    if set("panic") == Some("immediate-abort") {
+        costs.push(
+            "A panic ends the program at once and prints nothing, not even where it was. \
+             It needs the nightly compiler, so part of the difference may be the compiler's. \
+             Tests cannot be built this way, so yours ran with the ordinary standard library."
+                .to_string(),
+        );
     }
     if set("strip").is_some_and(|value| value != "none" && value != "false") {
         costs.push("Crash reports lose their function names.".into());
@@ -868,10 +880,9 @@ fn headline(cases: &[Case], readings: &Readings) -> String {
         parts.push(format!("{} to load the page", milliseconds(load.until.median)));
     }
     let better = |proven: bool| {
-        cases
-            .iter()
-            .filter(|case| case.group == Group::Better)
-            .find(|case| matches!(case.proof, Proof::Proven | Proof::Untried) == proven)
+        cases.iter().filter(|case| case.group == Group::Better).find(|case| {
+            matches!(case.proof, Proof::Proven | Proof::ByHand | Proof::Untried) == proven
+        })
     };
     if let Some(case) = better(true) {
         parts.push(format!("{} to save", case.figure.trim_start_matches('−')));

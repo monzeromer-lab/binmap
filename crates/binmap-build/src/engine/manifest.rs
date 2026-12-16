@@ -40,8 +40,9 @@ pub fn with_profile(
     }
     if configuration.needs_nightly() {
         return Err(Error::Other(
-            "this build recompiles the standard library, which cargo does not read from \
-             Cargo.toml. Set build-std in .cargo/config.toml instead, with a nightly toolchain"
+            "this build needs a nightly toolchain and builds the standard library again, and \
+             cargo takes neither from the profile. A profile with panic = \"immediate-abort\" \
+             and nothing else does not build. The command it was built with has all of it"
                 .into(),
         ));
     }

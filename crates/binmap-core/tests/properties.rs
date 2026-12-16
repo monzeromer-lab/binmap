@@ -181,7 +181,6 @@ proptest! {
             strip: Some([Strip::None, Strip::Debuginfo, Strip::Symbols][strip]),
             debug: None,
             overflow_checks: Some(overflow),
-            build_std: None,
             target_cpu: None,
         };
 

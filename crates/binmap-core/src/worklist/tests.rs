@@ -35,6 +35,7 @@ fn built(id: &str, bytes: u64, tests: GateResult) -> Measurement {
         on_frontier: false,
         built: true,
         gives_up: Vec::new(),
+        by_hand: None,
     }
 }
 
@@ -135,6 +136,8 @@ fn crash() -> CrashReport {
         ran: Vec::new(),
         said: None,
         records_variables: None,
+        code: Vec::new(),
+        no_code: None,
     }
 }
 
@@ -311,6 +314,20 @@ fn a_smaller_build_that_failed_is_kept_and_never_offered() {
     assert!(rejected.cost.contains("instead of unwinding"), "{}", rejected.cost);
     assert_eq!(list.open(), 1, "a rejected build asks nothing of the reader");
     assert!(list.headline.contains("400 kB"), "the failed saving is not promised");
+}
+
+#[test]
+fn a_build_no_manifest_can_describe_is_not_called_ready_to_apply() {
+    let mut silent = built("silent", 100_000, GateResult::Passed);
+    silent.settings = vec![("panic".into(), "immediate-abort".into())];
+    silent.by_hand = Some("cargo +nightly build".into());
+    let sweep = sweep(vec![silent]);
+    let list =
+        Worklist::read(&Readings { sweep: Some(&sweep), ..Readings::default() }, &everything());
+    assert_eq!(list.cases[0].proof, Proof::ByHand);
+    assert!(!list.cases[0].proof.label().contains("apply"));
+    assert!(list.cases[0].cost.contains("prints nothing"), "{}", list.cases[0].cost);
+    assert!(list.headline.contains("900 kB to save"), "{}", list.headline);
 }
 
 #[test]

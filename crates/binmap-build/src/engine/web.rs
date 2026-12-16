@@ -454,6 +454,7 @@ impl PageSweep {
                 on_frontier: smallest == Some(configuration),
                 built: built.is_ok(),
                 gives_up: said.map(|build| build.gives_up.clone()).unwrap_or_default(),
+                by_hand: None,
             }
         };
         let mut measured: Vec<Measurement> = self

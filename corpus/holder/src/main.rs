@@ -81,10 +81,22 @@ fn index(items: &[u32], at: usize) -> u32 {
     items[black_box(at)]
 }
 
+/// Runs out of stack. The frame is large enough to notice and small enough
+/// to need many of them.
+#[allow(unconditional_recursion)]
+#[inline(never)]
+fn forever(depth: u64) -> u64 {
+    let frame = black_box([depth; 32]);
+    forever(depth + 1) + frame[(depth % 32) as usize]
+}
+
 fn main() {
     let how = std::env::args().nth(1).unwrap_or_default();
     match how.as_str() {
         "values" => values(),
+        "overflow" => {
+            black_box(forever(0));
+        }
         "literal" => panic!("plain text only"),
         "formatted" => {
             let number = black_box(42);
@@ -104,7 +116,7 @@ fn main() {
         // Carries a number and no text.
         "number" => std::panic::panic_any(black_box(5u32)),
         _ => {
-            eprintln!("values, literal, formatted, index, expect, silent or number");
+            eprintln!("values, overflow, literal, formatted, index, expect, silent or number");
             std::process::exit(2)
         }
     }

@@ -5,7 +5,7 @@ use crate::dispatch::Ui;
 use crate::state::{Action, AppState};
 use crate::theme::MONO;
 use crate::widgets::{button, code, heading};
-use binmap_core::crash::{Held, NO_VARIABLES, StackEntry, Variable};
+use binmap_core::crash::{CodeAt, Held, Instruction, NO_VARIABLES, StackEntry, Variable};
 use binmap_core::worklist::{capitalised, short_path};
 use gpui_kit::prelude::*;
 use gpui_kit::{Div, FontWeight, Stateful, div, px};
@@ -64,6 +64,72 @@ pub fn evidence(ui: &Ui, s: &AppState) -> Div {
             let text = format!("Show {} more, from before your code", crash.entries.len() - kept);
             let more = button(ui, "all-calls", text, Action::ShowAll);
             d.child(div().flex().mt(px(8.)).child(more))
+        })
+        .children(shown.filter(|_| s.moment.is_none()).and_then(|at| {
+            let entry = &crash.entries[at];
+            match (crash.code_of(entry), &crash.no_code) {
+                (Some(code), _) => Some(instructions(ui, code)),
+                (None, Some(why)) => Some(
+                    div()
+                        .mt(px(22.))
+                        .text_color(c.quiet)
+                        .child(format!("The instructions are not shown. {}", capitalised(why))),
+                ),
+                (None, None) => None,
+            }
+        }))
+}
+
+/// The machine's own view of the call, for when one line is several steps.
+fn instructions(ui: &Ui, code: &CodeAt) -> Div {
+    let c = ui.c;
+    let line = |line: &Instruction| {
+        div()
+            .flex()
+            .h(px(20.))
+            .items_center()
+            .px(px(16.))
+            .when(line.here, |row| row.bg(c.warn_wash))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(80.))
+                    .text_color(c.quiet)
+                    .child(format!("{:x}", line.address)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(if line.here { c.ink } else { c.text })
+                    .child(line.text.clone()),
+            )
+    };
+    let registers: Vec<String> =
+        code.registers.iter().map(|(name, value)| format!("{name} = {value:#x}")).collect();
+    div()
+        .flex()
+        .flex_col()
+        .mt(px(22.))
+        .child(heading(ui, "The instructions there").mb(px(8.)))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .py(px(9.))
+                .rounded(px(10.))
+                .bg(c.well)
+                .border_1()
+                .border_color(c.line)
+                .overflow_hidden()
+                .font_family(MONO)
+                .text_size(px(12.))
+                .children(code.lines.iter().map(line)),
+        )
+        .when(!registers.is_empty(), |list| {
+            let said = format!("It took the address from {}.", registers.join(", "));
+            list.child(div().mt(px(8.)).text_color(c.quiet).child(said))
         })
 }
 

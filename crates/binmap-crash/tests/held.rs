@@ -113,3 +113,46 @@ fn the_innermost_call_is_the_one_that_was_running() {
         assert!(!calls[inner + 1].1, "save was a call of its own: {calls:?}");
     }
 }
+
+#[test]
+fn running_out_of_stack_is_called_that_whichever_signal_is_left() {
+    // Under a debugger the fault itself. On its own, the abort that follows
+    // Rust's handler, with the recursion on the far side of a signal frame.
+    for build in ["debug", "release"] {
+        for how in ["overflow", "overflow-caught"] {
+            let Some(report) = report(build, how) else { return };
+            assert_eq!(report.title, "stack overflow", "{build} {how}");
+            let depth = |entry: &&binmap_core::crash::StackEntry| {
+                entry.function.as_deref().is_some_and(|name| name.ends_with("forever"))
+            };
+            let calls = report.entries.iter().filter(depth).count();
+            assert!(calls > 100, "{build} {how}: {calls} of them");
+        }
+    }
+}
+
+#[test]
+fn the_instruction_it_stopped_at_is_shown_with_what_it_read() {
+    use binmap_core::{EvidenceStore, ToolRunner};
+
+    let cores = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../corpus/holder/cores");
+    let binary_path = cores.join("release/holder");
+    let Ok(core) = std::fs::read(cores.join("release/values.core")) else { return };
+    let binary = std::fs::read(&binary_path).unwrap();
+    let analysis = binmap_crash::analyse(&core, &binary, &binary_path).unwrap();
+    assert_eq!(analysis.crash, binmap_crash::classify::Crash::NullDereference);
+
+    let runner = ToolRunner::new(EvidenceStore::new(), &cores);
+    if !runner.is_available("objdump") {
+        return;
+    }
+    let code = binmap_crash::instructions::read(&runner, &binary_path, &analysis).unwrap();
+    let here = code[0].lines.iter().find(|line| line.here).unwrap();
+    // It is the load, and what it loaded from was null.
+    assert!(here.text.contains('['), "{here:?}");
+    assert!(code[0].registers.iter().any(|(_, value)| *value == 0), "{:?}", code[0].registers);
+    // Its caller is shown at the call it was making.
+    let caller = code[1].lines.iter().find(|line| line.here).unwrap();
+    assert!(caller.text.starts_with("call"), "{caller:?}");
+    assert!(code[1].registers.is_empty(), "they were the callee's by then");
+}

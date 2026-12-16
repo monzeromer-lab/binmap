@@ -4,7 +4,7 @@
 //! a [`BuildConfiguration`] is a single point in it, and it knows how to state
 //! itself both to cargo and to a person.
 
-use crate::config::{BuildStd, DebugInfo, Lto, OptLevel, PanicStrategy, Strip, SweepMatrix};
+use crate::config::{DebugInfo, Lto, OptLevel, PanicStrategy, Strip, SweepMatrix};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -30,8 +30,6 @@ pub struct BuildConfiguration {
     pub debug: Option<DebugInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overflow_checks: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub build_std: Option<BuildStd>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_cpu: Option<String>,
 }
@@ -64,7 +62,6 @@ impl BuildConfiguration {
             strip: Some(Strip::None),
             debug: Some(DebugInfo::None),
             overflow_checks: Some(false),
-            build_std: None,
             target_cpu: None,
         }
     }
@@ -122,16 +119,15 @@ impl BuildConfiguration {
         env
     }
 
-    /// The same settings as `--config` arguments.
+    /// The same settings as cargo's `--config` takes them, one to a setting.
     ///
     /// TOOLING §3.2 records both mechanisms. The environment is what the sweep
     /// uses; this exists because it is what a user reproduces a result with by
-    /// hand, and it appears beside every point in the Profile Lab.
-    pub fn cargo_config_args(&self) -> Vec<String> {
+    /// hand.
+    pub fn cargo_config_for(&self, profile: &str) -> Vec<String> {
         let mut args = Vec::new();
         let mut push = |key: &str, value: String| {
-            args.push("--config".to_string());
-            args.push(format!("profile.release.{key}={value}"));
+            args.push(format!("profile.{profile}.{key}={value}"));
         };
         if let Some(v) = self.opt_level {
             push("opt-level", v.as_toml().to_string());
@@ -166,46 +162,9 @@ impl BuildConfiguration {
         flags
     }
 
-    /// The `-Z build-std` arguments, when the extended sweep is on.
-    ///
-    /// Three things here were wrong until an audit found them, and each one
-    /// alone makes the axis fail:
-    ///
-    /// - `panic_immediate_abort` is a build-std **feature**, not a crate. It
-    ///   goes to `-Zbuild-std-features`, and passing it as a crate name makes
-    ///   cargo fail to find a crate by that name.
-    /// - `-Zbuild-std` requires an explicit `--target`, because rebuilding the
-    ///   standard library for the host without naming it is not something
-    ///   cargo will do.
-    /// - Both require nightly, which the environment probe confirms before the
-    ///   axis is offered rather than after ninety-six builds have failed
-    ///   identically.
-    ///
-    /// `target` is the triple to build for; `None` yields no arguments at all,
-    /// because a build-std sweep without one cannot work and silently
-    /// producing a broken command line is worse than producing none.
-    pub fn unstable_args(&self, target: Option<&str>) -> Vec<String> {
-        let Some(build_std) = self.build_std else { return Vec::new() };
-        if build_std == BuildStd::Off {
-            return Vec::new();
-        }
-        let Some(target) = target else { return Vec::new() };
-
-        let mut args = vec![
-            "-Zbuild-std=core,alloc,std,panic_abort".to_string(),
-            format!("--target={target}"),
-        ];
-        if build_std == BuildStd::PanicImmediateAbort {
-            // The lever this axis exists for: it removes the panic formatting
-            // machinery entirely, which is dramatic on small binaries.
-            args.push("-Zbuild-std-features=panic_immediate_abort".to_string());
-        }
-        args
-    }
-
     /// Whether this configuration needs a nightly toolchain.
     pub fn needs_nightly(&self) -> bool {
-        !matches!(self.build_std, None | Some(BuildStd::Off))
+        self.panic == Some(PanicStrategy::ImmediateAbort)
     }
 
     /// The rows of the configuration table, as `(axis, value)` pairs. Only the
@@ -233,9 +192,6 @@ impl BuildConfiguration {
         if let Some(v) = self.overflow_checks {
             rows.push(("overflow-checks", v.to_string()));
         }
-        if let Some(v) = self.build_std {
-            rows.push(("build-std", v.to_string()));
-        }
         if let Some(v) = &self.target_cpu {
             rows.push(("target-cpu", v.clone()));
         }
@@ -262,7 +218,6 @@ impl BuildConfiguration {
                 "strip" => self.strip = Strip::from_display(value),
                 "debug" => self.debug = DebugInfo::from_display(value),
                 "overflow-checks" => self.overflow_checks = value.parse().ok(),
-                "build-std" => self.build_std = BuildStd::from_display(value),
                 "target-cpu" => self.target_cpu = Some(value.to_string()),
                 _ => {}
             }
@@ -339,20 +294,17 @@ impl BuildConfiguration {
                         for strip in axis(&matrix.strip) {
                             for debug in axis(&matrix.debug) {
                                 for overflow_checks in axis(&matrix.overflow_checks) {
-                                    for build_std in axis(&matrix.build_std) {
-                                        for target_cpu in &target_cpus {
-                                            out.push(BuildConfiguration {
-                                                opt_level,
-                                                lto,
-                                                codegen_units,
-                                                panic,
-                                                strip,
-                                                debug,
-                                                overflow_checks,
-                                                build_std,
-                                                target_cpu: target_cpu.clone(),
-                                            });
-                                        }
+                                    for target_cpu in &target_cpus {
+                                        out.push(BuildConfiguration {
+                                            opt_level,
+                                            lto,
+                                            codegen_units,
+                                            panic,
+                                            strip,
+                                            debug,
+                                            overflow_checks,
+                                            target_cpu: target_cpu.clone(),
+                                        });
                                     }
                                 }
                             }
@@ -409,30 +361,6 @@ mod tests {
     }
 
     #[test]
-    fn build_std_passes_a_feature_as_a_feature_and_demands_a_target() {
-        let configuration = BuildConfiguration {
-            build_std: Some(BuildStd::PanicImmediateAbort),
-            ..Default::default()
-        };
-        // Without a target triple there is no workable command line, so there
-        // is none at all rather than a broken one.
-        assert!(configuration.unstable_args(None).is_empty());
-
-        let args = configuration.unstable_args(Some("x86_64-unknown-linux-gnu"));
-        assert!(
-            args.contains(&"-Zbuild-std-features=panic_immediate_abort".to_string()),
-            "{args:?}"
-        );
-        assert!(args.contains(&"--target=x86_64-unknown-linux-gnu".to_string()), "{args:?}");
-        // The feature must not appear as a crate name.
-        assert!(
-            !args.iter().any(|a| a.starts_with("-Zbuild-std=") && a.contains("panic_immediate")),
-            "a build-std feature was passed as a crate: {args:?}"
-        );
-        assert!(configuration.needs_nightly());
-    }
-
-    #[test]
     fn a_custom_profile_gets_its_own_variables() {
         // A project whose shipping profile is `dist` could not be swept at
         // all while the prefix was hardcoded to RELEASE.
@@ -458,19 +386,14 @@ mod tests {
             ..BuildConfiguration::default()
         };
         assert_eq!(
-            configuration.cargo_config_args(),
-            [
-                "--config",
-                "profile.release.opt-level=\"s\"",
-                "--config",
-                "profile.release.lto=\"fat\"",
-            ]
+            configuration.cargo_config_for("release"),
+            ["profile.release.opt-level=\"s\"", "profile.release.lto=\"fat\"",]
         );
     }
 
     #[test]
     fn an_unset_axis_says_nothing_to_cargo() {
-        assert!(BuildConfiguration::default().cargo_config_args().is_empty());
+        assert!(BuildConfiguration::default().cargo_config_for("release").is_empty());
         assert_eq!(BuildConfiguration::default().name(), "profile-default");
     }
 
@@ -503,7 +426,7 @@ mod tests {
         // in release, so an explicit strip="none" measures a binary nobody
         // ships and inflates every reduction stated against it.
         let baseline = BuildConfiguration::default_release();
-        assert!(baseline.cargo_config_args().is_empty());
+        assert!(baseline.cargo_config_for("release").is_empty());
         assert_ne!(baseline, BuildConfiguration::documented_release_defaults());
         assert_eq!(BuildConfiguration::documented_release_defaults().strip, Some(Strip::None));
     }

@@ -352,7 +352,7 @@ impl AppState {
         }
         let build = sweep.measured.iter().find(|m| m.id == id)?;
         let applied = self.holdings.applied.as_deref() == Some(id);
-        (build.built && build.passed() && !applied).then_some(id)
+        (build.built && build.passed() && !applied && build.by_hand.is_none()).then_some(id)
     }
 
     pub fn case(&self) -> Option<&Case> {
@@ -369,11 +369,14 @@ impl AppState {
     /// The flags that make the shown build of a page, where there are any to
     /// add.
     pub fn flags_to_copy(&self) -> Option<(&str, &str)> {
-        let page = |sweep: &&SweepSummary| sweep.product == Product::Page && self.shared.is_none();
-        let sweep = self.sweep().filter(page)?;
+        let sweep = self.sweep().filter(|_| self.shared.is_none())?;
         let id = self.shown_configuration()?;
         let build = sweep.measured.iter().find(|m| m.id == id)?;
-        (build.built && !build.flags.is_empty()).then_some((id, &build.flags))
+        let text = match sweep.product {
+            Product::Page => Some(&build.flags).filter(|flags| !flags.is_empty()),
+            Product::Program => build.by_hand.as_ref(),
+        };
+        text.filter(|_| build.built).map(|text| (id, text.as_str()))
     }
 
     /// What can be asked about the target that is open.

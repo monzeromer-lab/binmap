@@ -199,11 +199,6 @@ pub struct SweepMatrix {
     pub strip: Vec<Strip>,
     pub debug: Vec<DebugInfo>,
     pub overflow_checks: Vec<bool>,
-    /// `F0.3`: the extended sweep. Off by default because it needs a nightly
-    /// toolchain and the rust-src component, and a sweep that fails on the
-    /// user's stable toolchain is worse than one that did not offer the axis.
-    #[serde(default)]
-    pub build_std: Vec<BuildStd>,
     #[serde(default)]
     pub target_cpu: Vec<String>,
 }
@@ -230,7 +225,6 @@ impl Default for SweepMatrix {
             strip: vec![Strip::Debuginfo, Strip::Symbols],
             debug: vec![DebugInfo::None],
             overflow_checks: vec![false],
-            build_std: Vec::new(),
             target_cpu: Vec::new(),
         }
     }
@@ -251,7 +245,6 @@ impl SweepMatrix {
             * axis(self.strip.len())
             * axis(self.debug.len())
             * axis(self.overflow_checks.len())
-            * axis(self.build_std.len())
             * axis(self.target_cpu.len())
     }
 }
@@ -310,6 +303,10 @@ cargo_value!(Lto {
 cargo_value!(PanicStrategy {
     Unwind => "\"unwind\"",
     Abort => "\"abort\"",
+    // `F0.3`: the standard library is built again without the code that words
+    // a panic. Never tried unless asked for: it needs a nightly toolchain with
+    // rust-src, and a program built this way dies without a message.
+    ImmediateAbort => "\"immediate-abort\"",
 });
 
 cargo_value!(Strip {
@@ -323,12 +320,6 @@ cargo_value!(DebugInfo {
     LineTablesOnly => "\"line-tables-only\"",
     Limited => "1",
     Full => "2",
-});
-
-cargo_value!(BuildStd {
-    Off => "off",
-    Core => "core,alloc",
-    PanicImmediateAbort => "core,alloc,panic_immediate_abort",
 });
 
 /// Everything a session needs to know about the project it was opened on.
@@ -482,7 +473,6 @@ mod tests {
             strip: Vec::new(),
             debug: Vec::new(),
             overflow_checks: Vec::new(),
-            build_std: Vec::new(),
             target_cpu: Vec::new(),
         };
         assert_eq!(matrix.cardinality(), 1);
@@ -499,7 +489,6 @@ mod tests {
             strip: Some(Strip::Symbols),
             debug: Some(DebugInfo::LineTablesOnly),
             overflow_checks: Some(true),
-            build_std: None,
             target_cpu: Some("x86-64-v3".into()),
         };
 

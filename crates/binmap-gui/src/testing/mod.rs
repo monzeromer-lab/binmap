@@ -153,6 +153,7 @@ impl ScriptedEngine {
                 on_frontier: passed && index + 1 == passing,
                 built: true,
                 gives_up: Vec::new(),
+                by_hand: None,
             }
         });
         let sweep = SweepSummary {
@@ -167,6 +168,15 @@ impl ScriptedEngine {
         };
         self.held().sweeps.push(sweep);
         self
+    }
+
+    /// The same, with a best build that no manifest can describe.
+    pub fn with_sweep_by_hand(self, target: &str, command: &str) -> Self {
+        let scripted = self.with_sweep(target, 2, 0);
+        for sweep in &mut scripted.held().sweeps {
+            sweep.measured[1].by_hand = Some(command.into());
+        }
+        scripted
     }
 
     /// The same, of a page: the first build is the project's own.
@@ -294,6 +304,8 @@ pub fn crash(entries: Vec<binmap_core::crash::StackEntry>) -> CrashReport {
         ran: Vec::new(),
         said: None,
         records_variables: None,
+        code: Vec::new(),
+        no_code: None,
     }
 }
 

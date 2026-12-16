@@ -59,6 +59,8 @@ pub fn probe_all(runner: &ToolRunner) -> Vec<Probe> {
         ),
     });
 
+    // Shows the instructions around a crash. Everything else there is ours.
+    probes.push(version(runner, PROJECT, "objdump", "objdump", "apt install binutils"));
     // Not `rr`, and not the kernel setting it and `perf` need: the recorder is
     // gdb's and the sampler is ours, and neither asks for either.
     probes.push(version(runner, REPLAY, "gdb", "gdb", "apt install gdb"));
@@ -158,8 +160,7 @@ fn cross_check_tool(
 /// than attempted: the failure mode otherwise is ninety-six builds that all
 /// fail the same way an hour in.
 fn nightly(runner: &ToolRunner) -> Probe {
-    let remedy = "rustup toolchain install nightly && rustup component add rust-src \
-                  --toolchain nightly";
+    let remedy = crate::cargo::INSTALL_NIGHTLY;
 
     let Ok(output) =
         runner.run(ToolInvocation::new("rustup", ["component", "list", "--toolchain", "nightly"]))
@@ -174,20 +175,16 @@ fn nightly(runner: &ToolRunner) -> Probe {
         .with_action("Re-check");
     };
 
-    let installed = output.succeeded()
-        && output
-            .stdout
-            .lines()
-            .any(|line| line.starts_with("rust-src") && line.contains("(installed)"));
+    let installed = output.succeeded() && crate::cargo::has_rust_src(&output.stdout);
 
     if installed {
-        Probe::present(RUST, "nightly with rust-src", "build-std and Miri axes available")
+        Probe::present(RUST, "nightly with rust-src", "panic = \"immediate-abort\" can be swept")
     } else {
         Probe::needs(
             RUST,
             "nightly with rust-src",
             ProbeStatus::Missing,
-            "build-std and Miri axes unavailable; the sweep runs without them",
+            "panic = \"immediate-abort\" cannot be swept; everything else can",
             remedy,
         )
         .with_action("Install")

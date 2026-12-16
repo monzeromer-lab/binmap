@@ -151,7 +151,6 @@ fn small_matrix() -> SweepMatrix {
         strip: Vec::new(),
         debug: Vec::new(),
         overflow_checks: Vec::new(),
-        build_std: Vec::new(),
         target_cpu: Vec::new(),
     }
 }

@@ -113,6 +113,18 @@ pub trait BuildSystem: Send + Sync {
         configuration: &BuildConfiguration,
     ) -> std::collections::BTreeMap<String, String>;
 
+    /// What tests have to be built under instead, and how it differs, where
+    /// the configuration is one tests cannot be built in.
+    ///
+    /// The words are shown beside the verdict: passing tests that ran some
+    /// other build are worth less, and the reader is owed the difference.
+    fn test_environment(
+        &self,
+        _configuration: &BuildConfiguration,
+    ) -> Option<(std::collections::BTreeMap<String, String>, String)> {
+        None
+    }
+
     /// Where this configuration's build products go, if they go anywhere the
     /// caller may remove.
     ///

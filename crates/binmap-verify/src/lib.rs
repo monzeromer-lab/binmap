@@ -78,6 +78,9 @@ pub struct GatePlan {
     pub significance: f64,
     /// Environment applied to every gate command.
     pub env: BTreeMap<String, String>,
+    /// What the tests and the sanitizer run under instead, and what is
+    /// different about it, where they cannot be built as the candidate is.
+    pub tested_as: Option<(BTreeMap<String, String>, String)>,
     /// Whether this project makes substantial foreign-function calls. When it
     /// does, a clean sanitizer run carries a caveat.
     pub substantial_ffi: bool,
@@ -93,6 +96,7 @@ impl GatePlan {
             baseline_warnings: 0,
             significance: 0.05,
             env: BTreeMap::new(),
+            tested_as: None,
             substantial_ffi: false,
         }
     }
@@ -316,11 +320,14 @@ impl<'a> Harness<'a> {
                 .unwrap_or_else(|| "no test command is declared".to_string());
             return GateOutcome::skipped(Gate::TestsPass, reason);
         };
-        match self.runner.run_with_env(test, &self.plan.env) {
-            Ok(output) if output.succeeded() => {
-                GateOutcome::new(Gate::TestsPass, GateResult::Passed, "the suite passes")
-                    .citing(output.evidence)
-            }
+        let (env, instead) = self.test_env();
+        match self.runner.run_with_env(test, env) {
+            Ok(output) if output.succeeded() => GateOutcome::new(
+                Gate::TestsPass,
+                GateResult::Passed,
+                format!("the suite passes{instead}"),
+            )
+            .citing(output.evidence),
             Ok(output) => {
                 let detail = first_failure_line(&output.combined())
                     .unwrap_or_else(|| format!("the suite exited {}", output.exit_code));
@@ -328,6 +335,15 @@ impl<'a> Harness<'a> {
                     .citing(output.evidence)
             }
             Err(error) => GateOutcome::new(Gate::TestsPass, GateResult::Failed, error.to_string()),
+        }
+    }
+
+    /// What tests are built under, and words for how that is not the build
+    /// being judged.
+    fn test_env(&self) -> (&BTreeMap<String, String>, String) {
+        match &self.plan.tested_as {
+            Some((env, instead)) => (env, format!(", {instead}")),
+            None => (&self.plan.env, String::new()),
         }
     }
 
@@ -384,11 +400,14 @@ impl<'a> Harness<'a> {
                 "no sanitizer is available on this machine, so unsafe code is unchecked",
             );
         };
-        let outcome = match self.runner.run_with_env(miri, &self.plan.env) {
-            Ok(output) if output.succeeded() => {
-                GateOutcome::new(Gate::MiriClean, GateResult::Passed, "sanitizers are clean")
-                    .citing(output.evidence)
-            }
+        let (env, instead) = self.test_env();
+        let outcome = match self.runner.run_with_env(miri, env) {
+            Ok(output) if output.succeeded() => GateOutcome::new(
+                Gate::MiriClean,
+                GateResult::Passed,
+                format!("sanitizers are clean{instead}"),
+            )
+            .citing(output.evidence),
             Ok(output) => {
                 let detail = first_error_line(&output.combined())
                     .unwrap_or_else(|| format!("the sanitizer exited {}", output.exit_code));

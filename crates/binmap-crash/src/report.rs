@@ -76,6 +76,8 @@ pub fn assemble(analysis: &Analysis) -> CrashReport {
         title: crash.title(),
         said: analysis.said.map(str::to_string),
         records_variables: Some(analysis.records_variables),
+        code: Vec::new(),
+        no_code: None,
         what_to_look_at: crash.what_to_look_at().to_string(),
         entries,
         provenance,

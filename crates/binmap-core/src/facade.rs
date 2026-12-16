@@ -140,6 +140,10 @@ pub struct Measurement {
     /// What it gives up, where that is not to be read from `settings`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gives_up: Vec<String>,
+    /// The command that makes this build, where a profile cannot say all of it
+    /// and so there is nothing to write into Cargo.toml.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by_hand: Option<String>,
 }
 
 /// What the builds of a sweep are builds of.

@@ -511,6 +511,11 @@ impl<'a> Sweep<'a> {
         // build from that directory's cache, which is `F0.8`'s caching doing
         // its job rather than a second full build.
         let mut plan = self.options.gates.clone();
+        plan.tested_as = self.builder.test_environment(configuration).map(|(env, instead)| {
+            let mut all = plan.env.clone();
+            all.extend(env);
+            (all, instead)
+        });
         plan.env.extend(self.builder.build_environment(configuration));
         plan.baseline_warnings = state.baseline_warnings;
         let report = Harness::new(self.runner, plan).verify(&candidate);

@@ -214,6 +214,32 @@ pub struct CrashReport {
     /// before Binmap looked.
     #[serde(default)]
     pub records_variables: Option<bool>,
+    /// The instructions around each call into the program itself.
+    #[serde(default)]
+    pub code: Vec<CodeAt>,
+    /// Why there are none, when they were looked for.
+    #[serde(default)]
+    pub no_code: Option<String>,
+}
+
+/// The instructions one call was at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeAt {
+    /// The physical frame, as in [`StackEntry::frame`].
+    pub frame: usize,
+    pub lines: Vec<Instruction>,
+    /// The registers the crashing instruction took an address from, and what
+    /// was in them.
+    pub registers: Vec<(String, u64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Instruction {
+    /// As the file on disk numbers it.
+    pub address: u64,
+    pub text: String,
+    /// The one it stopped at, or the call that had not returned.
+    pub here: bool,
 }
 
 /// What to say where the variables would be, when the build has none.
@@ -222,6 +248,11 @@ pub const NO_VARIABLES: &str = "This build does not record what variables held. 
                                 and the binary on disk gets larger.";
 
 impl CrashReport {
+    /// The instructions of the call an entry is part of.
+    pub fn code_of(&self, entry: &StackEntry) -> Option<&CodeAt> {
+        self.code.iter().find(|code| code.frame == entry.frame)
+    }
+
     /// The first entry that is the reader's own code.
     ///
     /// What a stack pane should select on open: the innermost frame of a

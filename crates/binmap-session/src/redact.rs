@@ -156,7 +156,7 @@ impl Redactor {
                 // A title that quotes the program is text the program wrote.
                 let quotes = fields.get("said").is_some_and(|said| !said.is_null());
                 for (key, field) in fields {
-                    if key == "variables"
+                    if (key == "variables" || key == "registers")
                         && let serde_json::Value::Array(held) = field
                     {
                         report.record(Redaction::Memory, held.len());
@@ -468,11 +468,13 @@ mod tests {
                 { "name": "pin", "held": { "Value": "4711" } },
                 { "name": "flag", "held": "OptimisedAway" },
             ] }],
+            "code": [{ "frame": 0, "lines": [], "registers": [["rax", 4711]] }],
         });
         let mut report = RedactionReport::default();
         redactor().redact_value(&mut kept, &mut report);
         assert_eq!(kept["entries"][0]["variables"], serde_json::json!([]));
-        assert_eq!(report.counts.get("values of variables"), Some(&2));
+        assert_eq!(kept["code"][0]["registers"], serde_json::json!([]));
+        assert_eq!(report.counts.get("values of variables"), Some(&3));
         assert!(!kept.to_string().contains("hunter2"), "{kept}");
         assert!(kept["title"].as_str().unwrap().starts_with("panicked: could not log in"));
     }

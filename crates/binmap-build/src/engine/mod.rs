@@ -24,7 +24,7 @@ use kept::{Sizes, Written};
 
 use crate::cargo::CargoBuildSystem;
 use crate::sweep::{Sweep, SweepOptions, SweepState};
-use binmap_core::config::{ProjectConfig, TrustTier};
+use binmap_core::config::{PanicStrategy, ProjectConfig, TrustTier};
 use binmap_core::configuration::BuildConfiguration;
 use binmap_core::error::{Error, Result};
 use binmap_core::event::{Cancellation, EngineEvent, EventSink, RunId};
@@ -643,7 +643,14 @@ impl Inner {
             }
         };
         let binary = std::fs::read(&artifact).map_err(|source| Error::io(&artifact, source))?;
-        Ok(binmap_crash::analyse(&core_data, &binary, &artifact)?.report())
+        let analysis = binmap_crash::analyse(&core_data, &binary, &artifact)?;
+        let mut report = analysis.report();
+        // Worth having and not worth failing for: the stack stands without it.
+        match binmap_crash::instructions::read(&self.runner, &artifact, &analysis) {
+            Ok(code) => report.code = code,
+            Err(error) => report.no_code = Some(error.to_string()),
+        }
+        Ok(report)
     }
 
     /// Drive one reasoning session, relaying its transcript as it goes
@@ -804,6 +811,15 @@ impl Inner {
                 let matrix = self.config.read().expect("config poisoned").matrix.clone();
                 SweepState::new(run.clone(), target.id.clone(), BuildConfiguration::expand(&matrix))
             });
+
+        // Before the first build: each of them would fail, and the same way.
+        let asks = {
+            let matrix = &self.config.read().expect("config poisoned").matrix;
+            matrix.panic.contains(&PanicStrategy::ImmediateAbort)
+        };
+        if asks && let Some(error) = self.builder.cannot_rebuild_std() {
+            return events.emit(EngineEvent::Failed { run, error });
+        }
 
         let parallelism = self.config.read().expect("config poisoned").parallelism;
         let keep_build_directories =
@@ -1193,6 +1209,7 @@ fn summarise(state: &SweepState) -> SweepSummary {
             on_frontier: frontier.contains(&index),
             built: m.built,
             gives_up: Vec::new(),
+            by_hand: None,
         })
         .collect();
 
@@ -1540,7 +1557,17 @@ impl Engine for BinmapEngine {
         let runs = self.inner.runs.lock().expect("runs poisoned");
         let pages = self.inner.pages.lock().expect("pages poisoned");
         let pages = pages.iter().map(|(target, page)| page.summarise(target));
-        runs.values().map(summarise).chain(pages).collect()
+        let runs = runs.values().map(|state| {
+            let mut sweep = summarise(state);
+            if let Ok(target) = self.inner.target_by_id(&state.target) {
+                for (shown, measured) in sweep.measured.iter_mut().zip(&state.measured) {
+                    shown.by_hand =
+                        self.inner.builder.command_by_hand(&target, &measured.configuration);
+                }
+            }
+            sweep
+        });
+        runs.chain(pages).collect()
     }
 
     fn trust_tier(&self) -> TrustTier {

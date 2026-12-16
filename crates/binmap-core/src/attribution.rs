@@ -68,8 +68,8 @@ impl Driver {
                  reachable path removes the machinery with it.",
             ),
             Driver::Panic => Some(
-                "panic = \"abort\" drops the unwinding half; build-std with \
-                 panic_immediate_abort drops the messages too.",
+                "panic = \"abort\" drops the unwinding half; panic = \"immediate-abort\", \
+                 which needs nightly, drops the messages too.",
             ),
             Driver::Unwinding => Some("panic = \"abort\" removes these entirely."),
             Driver::Vtable => {

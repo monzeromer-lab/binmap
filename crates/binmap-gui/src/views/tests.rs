@@ -167,6 +167,29 @@ fn the_flags_of_a_page_are_copied_and_never_written() {
 }
 
 #[test]
+fn a_build_cargo_toml_cannot_describe_is_a_command_to_copy() {
+    let engine = ScriptedEngine::new()
+        .with_target("app::app", "bin", EVERYTHING)
+        .with_sweep_by_hand("app::app", "cargo +nightly build")
+        .finishing();
+    let mut control = Control::new(Arc::new(engine), "app");
+    control.act(Action::SetTier(TrustTier::Tune));
+    control.act(Action::Go(Place::Settings));
+    control.act(Action::Configuration("build-1".into()));
+    assert_eq!(control.state.can_apply(), None, "there is nothing to write");
+    let copy = Action::CopyPatch("build-1".into());
+    assert!(offered(&control.state).contains(&copy));
+    assert_eq!(missing(&control.state), []);
+    assert!(matches!(
+        control.act(copy),
+        Some(crate::control::Effect::Copy(text)) if text == "cargo +nightly build"
+    ));
+
+    control.act(Action::Configuration("build-0".into()));
+    assert_eq!(control.state.can_apply(), Some("build-0"), "the other is written as ever");
+}
+
+#[test]
 fn a_file_somebody_sent_is_read_and_offers_nothing_that_needs_the_project() {
     let engine = Arc::new(
         ScriptedEngine::new()

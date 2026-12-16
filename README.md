@@ -101,13 +101,11 @@ The plan asks for these and they are not here.
   An agent can reach Binmap the other way, over MCP.
 - **Keys.** A model's key is read from the environment. There is no key store
   and no screen for one.
-- **In a crash:** the disassembly is not shown, and a value the compiler
-  dropped is reported as optimised away and not worked out from the
-  instructions. Values in floating-point registers are not read. Stepping
+- **In a crash:** a value the compiler dropped is reported as optimised away
+  and not worked out from the instructions. Values in floating-point registers are not read. Stepping
   through a recording is limited to the stops the search found: you cannot set
   a watchpoint of your own.
 - **In a profile:** no hardware counters, so no cache or branch misses.
-- **The `build-std` axis**, which needs nightly and is refused.
 - **Interface tests that compare pictures.** Pages are tested for what they
   offer and not for how they look.
 
@@ -158,8 +156,9 @@ A session exported with `Ctrl E` opens the same way, from the start page or by
 its path. It shows what was measured and by which commit, and nothing can be
 run or changed from it: there is a file and no project.
 
-A crash is read out of a core dump: the calls, what each was holding, and what
-a panic said. The values need a build with `debug = 2`; one without says so.
+A crash is read out of a core dump: the calls, what each was holding, what a
+panic said, and the instructions each call had reached. Those come from
+`objdump`, and a page without it says so. The values need a build with `debug = 2`; one without says so.
 They are pieces of the program's memory, so none of them goes into an export
 or to a model. A panic's message does, with anything that looks like a
 credential taken out.
@@ -191,6 +190,13 @@ program = "{artifact}"
 arguments = ["--bench"]
 samples = 10
 ```
+
+`panic = ["abort", "immediate-abort"]` also tries building the standard library
+again without the code that words a panic. On one small program here that took
+the file from 287 kB to 23 kB. It is never tried unless you ask. It needs nightly with
+`rust-src`, cargo downloads what the standard library is built from the first
+time, and the program then dies without a message. `Cargo.toml` cannot hold all
+of it, so Binmap gives you the command instead of writing it.
 
 An axis value Binmap does not recognise is refused by name rather than dropped:
 sweeping a matrix you did not ask for and reporting results you would read as

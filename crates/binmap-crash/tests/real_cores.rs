@@ -364,11 +364,15 @@ fn a_segfault_is_not_reported_as_a_panic() {
     let analysed = analyse(&core_data, &binary, &path);
 
     assert!(!analysed.crash.is_a_panic(), "got {:?}", analysed.crash);
-    assert!(
-        matches!(analysed.crash, Crash::InvalidMemoryAccess { .. } | Crash::NullDereference),
-        "got {:?}",
-        analysed.crash
-    );
+    assert!(matches!(analysed.crash, Crash::NullDereference), "got {:?}", analysed.crash);
+}
+
+#[test]
+fn the_address_that_faulted_tells_a_wild_pointer_from_a_null_one() {
+    let wild = load("wild_pointer.core", "target/release/crasher");
+    let Some((core_data, binary, path)) = wild else { return };
+    let analysed = analyse(&core_data, &binary, &path);
+    assert_eq!(analysed.crash, Crash::InvalidMemoryAccess { address: Some(0xdead_0020) });
 }
 
 #[test]

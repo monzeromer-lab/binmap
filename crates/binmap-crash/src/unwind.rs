@@ -247,6 +247,9 @@ pub fn walk_with(
     let mut frames = Vec::new();
     let mut current = registers.clone();
     let mut method = Method::Registers;
+    // Whether the frame being looked at was stopped at an instruction and not
+    // in the middle of a call: the first one, and one a signal interrupted.
+    let mut interrupted = true;
 
     let stopped_because = loop {
         let Some(pc) = current.instruction_pointer() else {
@@ -259,7 +262,7 @@ pub fn walk_with(
             runtime_address: pc,
             link_time_address: module
                 .and_then(|module| module.to_link_time(pc))
-                .map(|address| address.wrapping_sub(u64::from(!frames.is_empty()))),
+                .map(|address| address.wrapping_sub(u64::from(!interrupted))),
             module: module.map(|module| module.path.clone()),
             method,
             canonical_frame_address: None,
@@ -284,7 +287,7 @@ pub fn walk_with(
         let Some(link_time) = module.to_link_time(pc) else {
             break StoppedBecause::NoUnwindInformation { at: pc };
         };
-        let lookup = if frames.len() == 1 { link_time } else { link_time.wrapping_sub(1) };
+        let lookup = link_time.wrapping_sub(u64::from(!interrupted));
 
         let entry = module.unwind_entry(lookup).and_then(|offset| {
             eh_frame.fde_from_offset(&bases, offset.into(), EhFrame::cie_from_offset).ok()
@@ -304,10 +307,17 @@ pub fn walk_with(
                 };
                 base.wrapping_add(*offset as u64)
             }
-            // An expression-defined CFA needs a full DWARF evaluator. Refusing
-            // beats approximating: an unwinder that guesses the CFA still
-            // produces frames, and they are wrong.
-            CfaRule::Expression(_) => break StoppedBecause::NoUnwindInformation { at: pc },
+            // How a signal handler's return is described, and little else.
+            CfaRule::Expression(expression) => {
+                let found = expression
+                    .get(&eh_frame)
+                    .ok()
+                    .and_then(|expression| evaluate(expression, None, &current, memory));
+                match found {
+                    Some(cfa) => cfa,
+                    None => break StoppedBecause::NoUnwindInformation { at: pc },
+                }
+            }
         };
 
         if let Some(frame) = frames.last_mut() {
@@ -331,6 +341,17 @@ pub fn walk_with(
                 // `undefined` on the return address is how the outermost frame
                 // is marked: there is nothing above `_start`.
                 RegisterRule::Undefined => break StoppedBecause::ReachedTheBottom,
+                RegisterRule::Expression(expression) => {
+                    let at = expression
+                        .get(&eh_frame)
+                        .ok()
+                        .and_then(|at| evaluate(at, Some(cfa), &current, memory));
+                    match at.map(|at| (at, memory.read_u64(at))) {
+                        Some((_, Some(value))) => value,
+                        Some((at, None)) => break StoppedBecause::MemoryNotInTheCore { at },
+                        None => break StoppedBecause::NoUnwindInformation { at: pc },
+                    }
+                }
                 _ => break StoppedBecause::NoUnwindInformation { at: pc },
             },
         };
@@ -346,23 +367,96 @@ pub fn walk_with(
             break StoppedBecause::ImplausibleReturnAddress { value: return_address };
         }
 
+        let from_a_signal = entry.as_ref().is_some_and(|entry| entry.is_signal_trampoline());
+        let saved = saved_by_expression(&eh_frame, &current, row, cfa, memory);
         let mut next = build_caller_registers(&current, row, cfa, memory);
+        for (register, value) in &saved {
+            set(&mut next, *register, *value);
+        }
         let previous_sp = current.stack_pointer().unwrap_or(0);
         set(&mut next, DwarfRegister::RETURN_ADDRESS, return_address);
         set(&mut next, DwarfRegister::RSP, cfa);
 
         // A stack that does not move means the rules are not describing a real
         // frame, and continuing would loop forever producing identical frames.
-        if cfa <= previous_sp {
+        // A handler may run on a stack of its own, anywhere at all.
+        if cfa <= previous_sp && !from_a_signal {
             break StoppedBecause::StackDidNotAdvance;
         }
 
         known = known_in_the_caller(&known, row, cfa, memory);
+        for (register, _) in &saved {
+            known[usize::from(register.0)] = true;
+        }
+        interrupted = from_a_signal;
         current = next;
         method = Method::Cfi;
     };
 
     Ok(Stack { frames, stopped_because })
+}
+
+type Section<'a> = EhFrame<gimli::EndianSlice<'a, LittleEndian>>;
+
+/// Work out an address from an expression in the unwind tables.
+///
+/// `None` for anything but arithmetic on registers and memory. An unwinder
+/// that approximates still produces frames, and they are wrong.
+fn evaluate(
+    expression: gimli::Expression<gimli::EndianSlice<'_, LittleEndian>>,
+    initial: Option<u64>,
+    registers: &Registers,
+    memory: &dyn Memory,
+) -> Option<u64> {
+    use gimli::{EvaluationResult, Location, Value};
+
+    let encoding = gimli::Encoding { address_size: 8, format: gimli::Format::Dwarf32, version: 4 };
+    let mut evaluation = expression.evaluation(encoding);
+    if let Some(initial) = initial {
+        evaluation.set_initial_value(initial);
+    }
+    let mut state = evaluation.evaluate().ok()?;
+    loop {
+        state = match state {
+            EvaluationResult::Complete => break,
+            EvaluationResult::RequiresRegister { register, .. } => {
+                let value = registers.get(DwarfRegister(register.0))?;
+                evaluation.resume_with_register(Value::Generic(value)).ok()?
+            }
+            EvaluationResult::RequiresMemory { address, size: 8, .. } => {
+                let value = memory.read_u64(address)?;
+                evaluation.resume_with_memory(Value::Generic(value)).ok()?
+            }
+            _ => return None,
+        };
+    }
+    match evaluation.result().as_slice() {
+        [piece] => match piece.location {
+            Location::Address { address } => Some(address),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The registers whose place is given by an expression: all of them, for a
+/// signal handler, because the kernel saved them in a structure of its own.
+fn saved_by_expression(
+    eh_frame: &Section<'_>,
+    current: &Registers,
+    row: &gimli::UnwindTableRow<usize>,
+    cfa: u64,
+    memory: &dyn Memory,
+) -> Vec<(DwarfRegister, u64)> {
+    (0..16u16)
+        .filter_map(|number| {
+            let RegisterRule::Expression(at) = row.register(gimli::Register(number))? else {
+                return None;
+            };
+            let at = evaluate(at.get(eh_frame).ok()?, Some(cfa), current, memory)?;
+            Some((DwarfRegister(number), memory.read_u64(at)?))
+        })
+        .collect()
 }
 
 /// Apply a CFI row's register rules to produce the caller's registers.

@@ -188,7 +188,6 @@ fn a_finished_sweep_is_written_to_disk_and_can_be_restored() {
         strip: Vec::new(),
         debug: Vec::new(),
         overflow_checks: Vec::new(),
-        build_std: Vec::new(),
         target_cpu: Vec::new(),
     };
 

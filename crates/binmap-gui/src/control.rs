@@ -432,7 +432,7 @@ impl Control {
                 let flags = self.state.flags_to_copy().filter(|(shown, _)| *shown == id);
                 if let Some((_, flags)) = flags {
                     let flags = flags.to_string();
-                    self.state.say("The flags are on the clipboard.");
+                    self.state.say("It is on the clipboard.");
                     return Some(Effect::Copy(flags));
                 }
                 let proposal = self.propose(&id)?;

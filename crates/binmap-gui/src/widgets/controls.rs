@@ -119,7 +119,7 @@ pub fn proof(ui: &Ui, proof: &Proof) -> Div {
         Proof::Unproven | Proof::Measured | Proof::Untried => {
             (mark.rounded_full().border_2().border_color(c.quiet), c.quiet)
         }
-        Proof::Proven | Proof::Applied => (mark.rounded_full().bg(c.good), c.good),
+        Proof::Proven | Proof::ByHand | Proof::Applied => (mark.rounded_full().bg(c.good), c.good),
         Proof::Failed(_) => (mark.bg(c.bad), c.bad),
     };
     let label = match proof {

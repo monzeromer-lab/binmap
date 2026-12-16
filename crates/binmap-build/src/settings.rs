@@ -318,6 +318,7 @@ fn panic_strategy(value: &str) -> Option<PanicStrategy> {
     Some(match value {
         "unwind" => PanicStrategy::Unwind,
         "abort" => PanicStrategy::Abort,
+        "immediate-abort" => PanicStrategy::ImmediateAbort,
         _ => return None,
     })
 }

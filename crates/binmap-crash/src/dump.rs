@@ -50,6 +50,8 @@ pub struct Thread {
     /// The signal that stopped it, where the note recorded one.
     pub signal: i32,
     pub registers: Registers,
+    /// The address the signal was about, where it was about one.
+    pub fault: Option<u64>,
 }
 
 /// A region of the process's memory.
@@ -140,6 +142,12 @@ impl CoreDump {
                             x if x == elf::NT_PRSTATUS.0 => {
                                 if let Some(thread) = parse_prstatus(note.desc()) {
                                     dump.threads.push(thread);
+                                }
+                            }
+                            // Follows the thread it is about.
+                            x if x == elf::NT_SIGINFO.0 => {
+                                if let Some(thread) = dump.threads.last_mut() {
+                                    thread.fault = parse_fault(note.desc());
                                 }
                             }
                             x if x == elf::NT_PRPSINFO.0 => {
@@ -259,7 +267,27 @@ fn parse_prstatus(descriptor: &[u8]) -> Option<Thread> {
         .get(32..36)
         .map(|bytes| i32::from_le_bytes(bytes.try_into().expect("4 bytes")))?;
     let registers = Registers::from_prstatus(descriptor)?;
-    Some(Thread { pid, signal, registers })
+    Some(Thread { pid, signal, registers, fault: None })
+}
+
+/// What an `NT_SIGINFO` note says about the address that faulted.
+fn parse_fault(descriptor: &[u8]) -> Option<u64> {
+    use crate::classify::signal;
+    /// The kernel raised it without knowing an address, which is what an
+    /// address no pointer can hold looks like. The field is zero then, and
+    /// reading it would call a wild pointer a null one.
+    const SI_KERNEL: i32 = 128;
+
+    let word = |at: usize| {
+        descriptor.get(at..at + 4).map(|word| i32::from_le_bytes(word.try_into().expect("4 bytes")))
+    };
+    let (number, code) = (word(0)?, word(8)?);
+    // Sent by a process, by itself included, and not by a fault.
+    if code <= 0 || code == SI_KERNEL || ![signal::SIGSEGV, signal::SIGBUS].contains(&number) {
+        return None;
+    }
+    let address = descriptor.get(16..24)?;
+    Some(u64::from_le_bytes(address.try_into().expect("8 bytes")))
 }
 
 /// One NUL-padded field of an `NT_PRPSINFO` note.

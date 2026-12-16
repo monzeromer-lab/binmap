@@ -4,6 +4,7 @@
 //! effect with `--config` arguments and a `RUSTFLAGS` environment, so a sweep
 //! of ninety-six configurations leaves the manifest exactly as it found it.
 
+use binmap_core::config::PanicStrategy;
 use binmap_core::configuration::BuildConfiguration;
 use binmap_core::error::{Error, Result};
 use binmap_core::evidence::ToolInvocation;
@@ -19,8 +20,7 @@ pub struct CargoBuildSystem {
     /// The profile being swept. `release` unless the project ships from
     /// somewhere else.
     profile: String,
-    /// The target triple, needed by `-Zbuild-std`. Detected from the
-    /// toolchain, because a build-std sweep without one cannot work.
+    /// The target triple, needed to build the standard library again.
     host_triple: Option<String>,
     /// Our own target directory. The user's stays untouched, so the
     /// incremental cache they will want back the moment the sweep finishes is
@@ -58,9 +58,9 @@ impl CargoBuildSystem {
         self.host_triple.as_deref()
     }
 
-    /// Ask rustc what it builds for. `-Zbuild-std` needs an explicit
-    /// `--target`, and guessing the triple is how a sweep produces ninety-six
-    /// identical failures.
+    /// Ask rustc what it builds for. Building the standard library needs it
+    /// named, and guessing is how a sweep produces ninety-six identical
+    /// failures.
     fn host_triple(runner: &ToolRunner) -> Option<String> {
         let output = runner.run(ToolInvocation::new("rustc", ["-vV"])).ok()?;
         output
@@ -83,20 +83,13 @@ impl CargoBuildSystem {
         self.target_directory.join(configuration.name())
     }
 
-    /// The exact arguments this configuration is built with. Public because
-    /// the Profile Lab shows them beside each point, and a user who wants to
-    /// reproduce a number should be able to retype it.
-    pub fn build_arguments(
-        &self,
-        target: &Target,
-        configuration: &BuildConfiguration,
-    ) -> Vec<String> {
+    /// What cargo is given, the same for every configuration.
+    pub fn build_arguments(&self, target: &Target) -> Vec<String> {
         // `--profile <name>` rather than `--release`, so a project that ships
         // from a custom profile is swept as it ships. They mean the same thing
         // when the profile is `release`.
         let mut arguments =
             vec!["build".to_string(), "--profile".to_string(), self.profile.clone()];
-        arguments.extend(configuration.unstable_args(self.host_triple.as_deref()));
         arguments.push("--package".into());
         arguments.push(target.package.clone());
 
@@ -112,8 +105,8 @@ impl CargoBuildSystem {
             "lib" | "rlib" | "cdylib" | "staticlib" => arguments.push("--lib".into()),
             _ => {}
         }
-        // The target directory travels in the environment rather than on the
-        // command line, so the gates inherit it with everything else.
+        // The target directory and the settings travel in the environment
+        // rather than on the command line, so the gates inherit them.
         // JSON on stdout for the artifact paths, rendered diagnostics on
         // stderr so the Builds gate can count warnings the way a person does.
         arguments.push("--message-format".into());
@@ -121,21 +114,49 @@ impl CargoBuildSystem {
         arguments
     }
 
+    /// The command for a build whose settings a profile cannot hold.
+    pub fn command_by_hand(
+        &self,
+        target: &Target,
+        configuration: &BuildConfiguration,
+    ) -> Option<String> {
+        (configuration.needs_nightly() || configuration.target_cpu.is_some())
+            .then(|| self.reproduction_command(target, configuration))
+    }
+
     /// The command a user would retype to reproduce one point by hand.
     ///
     /// The sweep configures cargo through the environment; this is the same
-    /// configuration spelled as `--config` arguments, and it is what the
-    /// Profile Lab shows beside a point.
+    /// configuration spelled as `--config` arguments. Each is quoted, because
+    /// a shell would otherwise take the quotes cargo needs.
     pub fn reproduction_command(
         &self,
         target: &Target,
         configuration: &BuildConfiguration,
     ) -> String {
-        let mut parts = vec!["cargo".to_string(), "build".to_string(), "--release".to_string()];
-        parts.extend(configuration.unstable_args(self.host_triple.as_deref()));
+        let mut parts = Vec::new();
+        let flags = configuration.rustflags();
+        if !flags.is_empty() {
+            parts.push(format!("RUSTFLAGS='{}'", flags.join(" ")));
+        }
+        parts.push("cargo".to_string());
+        if configuration.needs_nightly() {
+            parts.push("+nightly".into());
+        }
+        parts.extend(["build".to_string(), format!("--profile={}", self.profile)]);
+        if configuration.needs_nightly() {
+            parts.push(format!("-Zbuild-std={STANDARD_LIBRARY}"));
+            parts.push("-Zpanic-immediate-abort".into());
+            parts.extend(self.triple().map(|triple| format!("--target={triple}")));
+        }
         parts.push("--package".into());
         parts.push(target.package.clone());
-        parts.extend(configuration.cargo_config_args());
+        if target.kind == "bin" {
+            parts.push(format!("--bin={}", target.name));
+        }
+        for setting in configuration.cargo_config_for(&self.profile) {
+            parts.push(format!("--config '{setting}'"));
+        }
         parts.join(" ")
     }
 
@@ -166,6 +187,15 @@ impl CargoBuildSystem {
             };
             env.insert("RUSTFLAGS".to_string(), combined);
         }
+        // In the environment like everything else, so the gates build with it.
+        if configuration.needs_nightly() {
+            env.insert("RUSTUP_TOOLCHAIN".into(), "nightly".into());
+            env.insert("CARGO_UNSTABLE_BUILD_STD".into(), STANDARD_LIBRARY.into());
+            env.insert("CARGO_UNSTABLE_PANIC_IMMEDIATE_ABORT".into(), "true".into());
+            if let Some(triple) = self.triple() {
+                env.insert("CARGO_BUILD_TARGET".into(), triple);
+            }
+        }
         // Per configuration, and never the user's own. This is in the
         // environment rather than on the command line precisely so the gates
         // inherit it: a gate that built in the user's cache would both
@@ -177,12 +207,46 @@ impl CargoBuildSystem {
         env
     }
 
+    /// What the project builds for: its own choice, and this machine otherwise.
+    fn triple(&self) -> Option<String> {
+        crate::project::default_target(self.runner.root()).or_else(|| self.host_triple.clone())
+    }
+
+    /// Why this machine or this project cannot have the standard library built
+    /// again, found out before the first build and not by every one of them.
+    pub fn cannot_rebuild_std(&self) -> Option<String> {
+        const WHAT: &str = "panic = \"immediate-abort\" builds the standard library again";
+        if let Some(triple) = self.triple().filter(|triple| triple.contains("-none")) {
+            return Some(format!("{WHAT}, and {triple} has none."));
+        }
+        let components = ["component", "list", "--toolchain", "nightly"];
+        let found = self.runner.run(ToolInvocation::new("rustup", components));
+        match found {
+            Ok(output) if has_rust_src(&output.stdout) => None,
+            _ => Some(format!(
+                "{WHAT}, which needs nightly and its source. Install them with \
+                 `{INSTALL_NIGHTLY}`, or take it out of binmap.toml."
+            )),
+        }
+    }
+
     /// Exposed so the sweep's own integration test can assert that each axis
     /// actually changes the build — the mitigation TOOLING §8 asks for against
     /// cargo's profile-variable naming shifting under us.
     pub fn environment_for(&self, configuration: &BuildConfiguration) -> BTreeMap<String, String> {
         self.env_for(configuration)
     }
+}
+
+/// What is built again. `panic_abort` is what `std` hands a panic to.
+const STANDARD_LIBRARY: &str = "std,panic_abort";
+
+pub(crate) const INSTALL_NIGHTLY: &str =
+    "rustup toolchain install nightly && rustup component add rust-src --toolchain nightly";
+
+/// Whether `rustup component list` says the library's source is there.
+pub(crate) fn has_rust_src(listed: &str) -> bool {
+    listed.lines().any(|line| line.starts_with("rust-src") && line.contains("(installed)"))
 }
 
 /// The compiler-artifact messages cargo emits on stdout, reduced to what we
@@ -240,12 +304,31 @@ impl BuildSystem for CargoBuildSystem {
         self.env_for(configuration)
     }
 
+    /// A test harness catches panics, so it cannot be linked with a standard
+    /// library that has none to catch.
+    fn test_environment(
+        &self,
+        configuration: &BuildConfiguration,
+    ) -> Option<(BTreeMap<String, String>, String)> {
+        configuration.needs_nightly().then(|| {
+            let tested =
+                BuildConfiguration { panic: Some(PanicStrategy::Abort), ..configuration.clone() };
+            let mut env = self.env_for(&tested);
+            // The same folder, so that one is all there is to clear away.
+            let directory = self.target_directory_for(configuration);
+            env.insert("CARGO_TARGET_DIR".into(), directory.display().to_string());
+            let instead = "built with the ordinary standard library, because tests cannot be \
+                           built with this one";
+            (env, instead.to_string())
+        })
+    }
+
     fn build_directory(&self, configuration: &BuildConfiguration) -> Option<PathBuf> {
         Some(self.target_directory_for(configuration))
     }
 
     fn build(&self, target: &Target, configuration: &BuildConfiguration) -> Result<BuildOutcome> {
-        let arguments = self.build_arguments(target, configuration);
+        let arguments = self.build_arguments(target);
         let invocation = ToolInvocation::new("cargo", arguments)
             .in_directory(self.runner.root().display().to_string());
         let output = self.runner.run_with_env(invocation, &self.env_for(configuration))?;
@@ -353,7 +436,7 @@ mod tests {
         assert_eq!(env.get("CARGO_PROFILE_RELEASE_OPT_LEVEL").map(String::as_str), Some("s"));
         // Nothing on the command line mentions the manifest, and nothing
         // writes to it.
-        let arguments = system.build_arguments(&target(), &configuration);
+        let arguments = system.build_arguments(&target());
         assert!(!arguments.iter().any(|a| a.contains("Cargo.toml")));
     }
 
@@ -363,8 +446,35 @@ mod tests {
         let configuration =
             BuildConfiguration { opt_level: Some(OptLevel::Size), ..Default::default() };
         let command = system.reproduction_command(&target(), &configuration);
-        assert!(command.starts_with("cargo build --release"), "{command}");
-        assert!(command.contains("--config profile.release.opt-level=\"s\""), "{command}");
+        assert!(command.starts_with("cargo build --profile=release"), "{command}");
+        assert!(command.contains("--config 'profile.release.opt-level=\"s\"'"), "{command}");
+    }
+
+    #[test]
+    fn a_rebuilt_standard_library_reaches_the_build_and_not_the_tests() {
+        let system = system();
+        let configuration =
+            BuildConfiguration { panic: Some(PanicStrategy::ImmediateAbort), ..Default::default() };
+        let env = system.environment_for(&configuration);
+        assert_eq!(env["CARGO_PROFILE_RELEASE_PANIC"], "immediate-abort");
+        assert_eq!(env["RUSTUP_TOOLCHAIN"], "nightly");
+        assert!(env.contains_key("CARGO_UNSTABLE_BUILD_STD"));
+        assert!(env.contains_key("CARGO_BUILD_TARGET"), "cargo refuses without one");
+
+        let (tests, instead) = system.test_environment(&configuration).unwrap();
+        assert_eq!(tests["CARGO_PROFILE_RELEASE_PANIC"], "abort");
+        assert!(!tests.contains_key("CARGO_UNSTABLE_BUILD_STD"));
+        assert_eq!(tests["CARGO_TARGET_DIR"], env["CARGO_TARGET_DIR"]);
+        assert!(instead.contains("ordinary standard library"));
+
+        let command = system.reproduction_command(&target(), &configuration);
+        assert!(command.starts_with("cargo +nightly build"), "{command}");
+        assert!(command.contains("-Zpanic-immediate-abort"), "{command}");
+
+        // And nothing of it is in any other build.
+        let usual = system.environment_for(&BuildConfiguration::default_release());
+        assert!(!usual.contains_key("RUSTUP_TOOLCHAIN"));
+        assert!(system.test_environment(&BuildConfiguration::default_release()).is_none());
     }
 
     #[test]
