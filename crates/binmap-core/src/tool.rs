@@ -43,6 +43,11 @@ impl ToolOutput {
     }
 }
 
+/// Asked about a compiler that is not there, rustup fetches it, whether the
+/// question was to build or only what is installed. This has it say so instead:
+/// nobody who opened a project agreed to a download.
+pub const NO_INSTALL: (&str, &str) = ("RUSTUP_AUTO_INSTALL", "0");
+
 /// Runs external tools against one project, recording every one.
 #[derive(Debug, Clone)]
 pub struct ToolRunner {
@@ -81,7 +86,7 @@ impl ToolRunner {
             .unwrap_or_else(|| self.root.clone());
 
         let mut command = Command::new(&invocation.tool);
-        command.args(&invocation.arguments).current_dir(&directory);
+        command.args(&invocation.arguments).current_dir(&directory).env(NO_INSTALL.0, NO_INSTALL.1);
         for (key, value) in env {
             command.env(key, value);
         }
@@ -119,6 +124,7 @@ impl ToolRunner {
     pub fn is_available(&self, tool: &str) -> bool {
         Command::new(tool)
             .arg("--version")
+            .env(NO_INSTALL.0, NO_INSTALL.1)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()
@@ -221,6 +227,13 @@ mod tests {
         assert!(matches!(error, Error::ToolUnavailable { .. }));
         assert_eq!(store.len(), 1, "the attempt is a fact about the machine");
         assert!(store.records()[0].output.contains("failed to spawn"));
+    }
+
+    #[test]
+    fn nothing_that_is_run_may_install_a_compiler() {
+        let runner = ToolRunner::new(EvidenceStore::new(), ".");
+        let asked = ToolInvocation::new("sh", ["-c", "echo $RUSTUP_AUTO_INSTALL"]);
+        assert_eq!(runner.run(asked).unwrap().stdout.trim(), "0");
     }
 
     #[test]

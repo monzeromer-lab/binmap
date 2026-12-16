@@ -162,9 +162,7 @@ fn cross_check_tool(
 fn nightly(runner: &ToolRunner) -> Probe {
     let remedy = crate::cargo::INSTALL_NIGHTLY;
 
-    let Ok(output) =
-        runner.run(ToolInvocation::new("rustup", ["component", "list", "--toolchain", "nightly"]))
-    else {
+    let Ok(installed) = crate::cargo::nightly_with_source(runner) else {
         return Probe::needs(
             RUST,
             "nightly with rust-src",
@@ -174,8 +172,6 @@ fn nightly(runner: &ToolRunner) -> Probe {
         )
         .with_action("Re-check");
     };
-
-    let installed = output.succeeded() && crate::cargo::has_rust_src(&output.stdout);
 
     if installed {
         Probe::present(RUST, "nightly with rust-src", "panic = \"immediate-abort\" can be swept")

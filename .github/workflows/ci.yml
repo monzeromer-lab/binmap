@@ -46,6 +46,12 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+      # Asked what a missing nightly has, rustup used to go and fetch it.
+      - name: Nothing installed a compiler
+        run: |
+          rustup toolchain list
+          if rustup toolchain list | grep -q nightly; then exit 1; fi
+
   boundary:
     name: Architectural boundary
     runs-on: ubuntu-latest

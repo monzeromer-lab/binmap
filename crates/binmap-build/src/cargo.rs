@@ -219,10 +219,8 @@ impl CargoBuildSystem {
         if let Some(triple) = self.triple().filter(|triple| triple.contains("-none")) {
             return Some(format!("{WHAT}, and {triple} has none."));
         }
-        let components = ["component", "list", "--toolchain", "nightly"];
-        let found = self.runner.run(ToolInvocation::new("rustup", components));
-        match found {
-            Ok(output) if has_rust_src(&output.stdout) => None,
+        match nightly_with_source(&self.runner) {
+            Ok(true) => None,
             _ => Some(format!(
                 "{WHAT}, which needs nightly and its source. Install them with \
                  `{INSTALL_NIGHTLY}`, or take it out of binmap.toml."
@@ -244,8 +242,28 @@ const STANDARD_LIBRARY: &str = "std,panic_abort";
 pub(crate) const INSTALL_NIGHTLY: &str =
     "rustup toolchain install nightly && rustup component add rust-src --toolchain nightly";
 
-/// Whether `rustup component list` says the library's source is there.
-pub(crate) fn has_rust_src(listed: &str) -> bool {
+/// Whether nightly and the library's source are here.
+///
+/// Whether nightly is here at all comes first, because an older rustup answers
+/// what a missing one has by installing it, and cannot be told not to.
+pub(crate) fn nightly_with_source(runner: &ToolRunner) -> Result<bool> {
+    let toolchains = runner.run(ToolInvocation::new("rustup", ["toolchain", "list"]))?;
+    if !has_nightly(&toolchains.stdout) {
+        return Ok(false);
+    }
+    let components = ["component", "list", "--toolchain", "nightly"];
+    let listed = runner.run(ToolInvocation::new("rustup", components))?;
+    Ok(listed.succeeded() && has_rust_src(&listed.stdout))
+}
+
+/// `nightly-x86_64-…`, and not `nightly-2026-11-19-…`, which is another one.
+fn has_nightly(listed: &str) -> bool {
+    listed.lines().filter_map(|line| line.trim().strip_prefix("nightly")).any(|rest| {
+        rest.strip_prefix('-').is_none_or(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()))
+    })
+}
+
+fn has_rust_src(listed: &str) -> bool {
     listed.lines().any(|line| line.starts_with("rust-src") && line.contains("(installed)"))
 }
 
@@ -367,6 +385,16 @@ mod tests {
     use binmap_core::config::{Lto, OptLevel};
     use binmap_core::evidence::EvidenceStore;
     use binmap_core::traits::TargetFamily;
+
+    #[test]
+    fn a_dated_nightly_is_not_the_one_that_is_asked_for() {
+        // As rustup 1.29 lists them.
+        let dated = "stable-x86_64-unknown-linux-gnu (active, default)\n\
+                     nightly-2026-11-19-x86_64-unknown-linux-gnu\n";
+        assert!(!has_nightly(dated));
+        assert!(has_nightly(&format!("{dated}nightly-x86_64-unknown-linux-gnu\n")));
+        assert!(!has_nightly("no installed toolchains"));
+    }
 
     fn system() -> CargoBuildSystem {
         CargoBuildSystem::new(ToolRunner::new(EvidenceStore::new(), "."), "/tmp/binmap-target")
