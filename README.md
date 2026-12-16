@@ -257,6 +257,8 @@ Linux x86-64 and a Rust toolchain. Everything else is optional and the
 app's This computer page says what each missing thing costs, with the command
 that fixes it:
 
+- To build it: the headers of fontconfig, Wayland, xkbcommon and xcb.
+  `.github/workflows/ci.yml` has the packages' names for Ubuntu.
 - `hyperfine` — runtime measurement. Without it runtime is not an objective.
 - `bloaty` — a cross-check on size attribution.
 - `miri` — the sanitizer gate.

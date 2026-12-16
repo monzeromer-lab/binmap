@@ -24,6 +24,14 @@ const TOO_NEW: [&str; 7] = ["326", "332", "435", "436", "437", "439", "441"];
 /// What such a kernel answers: there is no such call.
 const NO_SUCH_CALL: i32 = -38;
 
+/// Every instruction set the C library chooses by that the recorder cannot
+/// follow. A name the library does not know is passed over, so the list is for
+/// every processor and every version: a machine with AVX-512 picks its versions
+/// without asking for AVX2.
+const PLAIN: &str = "glibc.cpu.hwcaps=-AVX512F,-AVX512VL,-AVX512BW,-AVX512DQ,-AVX512CD,-AVX2,-AVX,\
+                     -AVX_Fast_Unaligned_Load,-BMI1,-BMI2,-LZCNT,-MOVBE,-ERMS,-FSRM,-RTM,-XSAVEC,\
+                     -XSAVE";
+
 pub struct Session {
     child: Child,
     stdin: ChildStdin,
@@ -61,7 +69,7 @@ impl Session {
             // The recorder steps over each instruction itself, and does not
             // know the newest ones. The C library has plain versions of
             // everything it uses them for.
-            .env("GLIBC_TUNABLES", "glibc.cpu.hwcaps=-AVX512F,-AVX2,-AVX,-ERMS,-XSAVEC,-XSAVE")
+            .env("GLIBC_TUNABLES", PLAIN)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

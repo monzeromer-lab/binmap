@@ -32,6 +32,14 @@ jobs:
       - name: Format
         run: cargo fmt --all --check
 
+      # What the window is drawn with. Without these nothing here builds, and
+      # the tests below never ran.
+      - name: System libraries
+        run: >
+          sudo apt-get update && sudo apt-get install -y
+          libfontconfig-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev
+          libx11-xcb-dev libxcb1-dev
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
