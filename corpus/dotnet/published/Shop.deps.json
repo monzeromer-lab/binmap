@@ -1,0 +1,75 @@
+{
+  "runtimeTarget": {
+    "name": ".NETCoreApp,Version=v10.0",
+    "signature": ""
+  },
+  "compilationOptions": {},
+  "targets": {
+    ".NETCoreApp,Version=v10.0": {
+      "Shop/1.0.0": {
+        "dependencies": {
+          "Phrases": "1.0.0",
+          "Prices": "1.0.0"
+        },
+        "runtime": {
+          "Shop.dll": {}
+        }
+      },
+      "Phrases/1.0.0": {
+        "runtime": {
+          "lib/net10.0/Phrases.dll": {
+            "assemblyVersion": "1.0.0.0",
+            "fileVersion": "1.0.0.0"
+          }
+        },
+        "resources": {
+          "lib/net10.0/de/Phrases.resources.dll": {
+            "locale": "de"
+          },
+          "lib/net10.0/fr/Phrases.resources.dll": {
+            "locale": "fr"
+          }
+        },
+        "runtimeTargets": {
+          "runtimes/linux-x64/native/libphrases.so": {
+            "rid": "linux-x64",
+            "assetType": "native",
+            "fileVersion": "0.0.0.0"
+          },
+          "runtimes/win-x64/native/phrases.dll": {
+            "rid": "win-x64",
+            "assetType": "native",
+            "fileVersion": "0.0.0.0"
+          }
+        }
+      },
+      "Prices/1.0.0": {
+        "runtime": {
+          "Prices.dll": {
+            "assemblyVersion": "1.0.0.0",
+            "fileVersion": "1.0.0.0"
+          }
+        }
+      }
+    }
+  },
+  "libraries": {
+    "Shop/1.0.0": {
+      "type": "project",
+      "serviceable": false,
+      "sha512": ""
+    },
+    "Phrases/1.0.0": {
+      "type": "package",
+      "serviceable": true,
+      "sha512": "sha512-GU7U5ueJvp3FAw/hKfiRKUShOMT5oYZH2kVdLfFO8iBovsQBDuwvosiMGk1f0VeUCCXQImkbBR6aQU2vGSS6pw==",
+      "path": "phrases/1.0.0",
+      "hashPath": "phrases.1.0.0.nupkg.sha512"
+    },
+    "Prices/1.0.0": {
+      "type": "project",
+      "serviceable": false,
+      "sha512": ""
+    }
+  }
+}

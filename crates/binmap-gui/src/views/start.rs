@@ -46,7 +46,7 @@ pub fn page(
                 .child(
                     div()
                         .text_color(c.quiet)
-                        .child("The folder with Cargo.toml or package.json in it. Opening changes nothing in it."),
+                        .child("The folder with Cargo.toml, package.json or a .csproj in it. Opening changes nothing in it."),
                 )
                 .child(
                     div().flex().gap(px(8.)).child(choose).child(button(

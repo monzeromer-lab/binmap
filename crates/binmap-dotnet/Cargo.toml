@@ -1,6 +1,6 @@
 [package]
 name = "binmap-dotnet"
-description = "The C# backend: the ILC dependency graph, trim warnings, and the NativeAOT sweep"
+description = "The C# backend: what a published program is made of, the ILC dependency graph, and trim warnings"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

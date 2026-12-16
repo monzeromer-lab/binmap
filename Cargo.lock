@@ -759,6 +759,7 @@ dependencies = [
  "binmap-binary",
  "binmap-core",
  "binmap-crash",
+ "binmap-dotnet",
  "binmap-measure",
  "binmap-perf",
  "binmap-replay",

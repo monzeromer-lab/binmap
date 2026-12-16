@@ -6,7 +6,7 @@
 //! was kept. With no name, or a wrong one, it lists them.
 
 use binmap_core::Capability;
-use binmap_core::attribution::Owner;
+use binmap_core::attribution::{Owner, Remark};
 use binmap_core::crash::{FrameConfidence, Held, Instruction, StackEntry, Variable};
 use binmap_core::facade::ProbeStatus;
 use binmap_core::gate::GateResult;
@@ -17,7 +17,7 @@ use binmap_gui::testing::{ScriptedEngine, crash, load, replay, tried};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-const PAGES: [&str; 22] = [
+const PAGES: [&str; 24] = [
     "summary",
     "map",
     "settings",
@@ -35,6 +35,8 @@ const PAGES: [&str; 22] = [
     "running",
     "refused",
     "change-fails",
+    "csharp",
+    "csharp-case",
     "small-summary",
     "small-map",
     "small-settings",
@@ -144,6 +146,35 @@ fn bundle() -> Control {
     control
 }
 
+/// A C# program, with the sizes of the one in `corpus/dotnet/published`.
+fn csharp() -> Control {
+    let debug = Remark {
+        id: "debug-files".into(),
+        title: "Debug files ship with it".into(),
+        detail: "The program runs without its 2 .pdb files. Publishing with -p:DebugType=none \
+                 leaves out those of your own projects."
+            .into(),
+        cost: "Errors no longer say which file and line they came from.".into(),
+        saves_at_most: 22_200,
+        rule: "debug-files-are-published".into(),
+        area: Some("debug files".into()),
+    };
+    let sizes = [
+        ("what starts it", Owner::Compiler, 80_506),
+        ("debug files", Owner::Compiler, 22_200),
+        ("Phrases", Owner::Dependency, 19_776),
+        ("Shop", Owner::Yours, 10_752),
+        ("Prices", Owner::Yours, 4_608),
+        ("stock.json", Owner::Yours, 29),
+    ];
+    let can = [Capability::SizeAttribution, Capability::DeploymentSize];
+    let engine = ScriptedEngine::new()
+        .with_target("Shop.csproj::Shop", "C# program", &can)
+        .with_folder(&sizes, 13, debug)
+        .finishing();
+    Control::new(Arc::new(engine), "shop")
+}
+
 /// A program nobody has measured yet.
 fn empty() -> Control {
     let engine = ScriptedEngine::new().with_target("app::app", "bin", EVERYTHING);
@@ -161,11 +192,13 @@ fn settle(control: &mut Control) {
 fn page(name: &str) -> Control {
     let mut control = match name {
         "bundle" => bundle(),
+        "csharp" | "csharp-case" => csharp(),
         "empty" => empty(),
         _ => measured(),
     };
     let go = |control: &mut Control, place| drop(control.act(Action::Go(place)));
     match name {
+        "csharp-case" => go(&mut control, Place::Case("weight-debug-files".into())),
         "map" => go(&mut control, Place::Map),
         "settings" => go(&mut control, Place::Settings),
         "change" => {

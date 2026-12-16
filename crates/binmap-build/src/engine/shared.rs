@@ -101,7 +101,11 @@ impl Inner {
                 .is_some_and(|current| current.delivered.is_some());
         let swept = !self.runs_of(target).is_empty()
             || self.pages.lock().expect("pages poisoned").contains_key(target);
+        let folder = (self.sizes.lock().expect("sizes poisoned").get(target))
+            .and_then(|sizes| sizes.current.as_ref())
+            .is_some_and(|current| current.files.is_some());
         [
+            has(Capability::DeploymentSize, folder),
             has(
                 Capability::SizeAttribution,
                 self.sizes.lock().expect("sizes poisoned").contains_key(target),
@@ -172,6 +176,7 @@ mod tests {
             monomorphizations: Vec::new(),
             remarks: Vec::new(),
             delivered: None,
+            files: None,
             attributed_bytes: 15,
             inferred_fraction: 0.0,
             generic_arguments_available: true,

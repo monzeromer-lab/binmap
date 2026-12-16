@@ -21,6 +21,9 @@ pub enum Capability {
     /// Compressed sizes are meaningful, because the artifact is served
     /// compressed.
     CompressedSize,
+    /// What ships is a folder of files that somebody else's build left, and it
+    /// is measured as it is.
+    DeploymentSize,
     /// Symbols map to source spans.
     SourceMapping,
     /// Generic instantiations can be grouped.
@@ -47,6 +50,7 @@ impl Capability {
             Capability::ConfigurationSweep => "sweep build configurations",
             Capability::SizeAttribution => "attribute size to packages and functions",
             Capability::CompressedSize => "report gzip and brotli sizes",
+            Capability::DeploymentSize => "measure the folder it ships as",
             Capability::SourceMapping => "map the artifact back to source",
             Capability::Monomorphization => "group generic instantiations",
             Capability::CrashAnalysis => "analyse core dumps",
@@ -82,6 +86,12 @@ impl Capabilities {
     /// Whether this is a page that is served, and not a program on disk.
     pub fn is_a_page(&self) -> bool {
         self.has(Capability::LoadTime)
+    }
+
+    /// Whether its size is read from what is already built. Nothing is built
+    /// to find it out.
+    pub fn is_read_as_built(&self) -> bool {
+        self.is_a_page() || self.has(Capability::DeploymentSize)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = Capability> + '_ {
@@ -143,6 +153,7 @@ impl Capability {
             Capability::CompressedSize | Capability::LoadTime => "1.5",
             Capability::SourceMapping | Capability::CrashAnalysis | Capability::Disassembly => "2",
             Capability::PerformanceAttribution => "3",
+            Capability::DeploymentSize => "3.5",
             Capability::ReplayDebugging => "4",
         }
     }

@@ -350,6 +350,7 @@ pub fn attribute(table: &SymbolTable, own_crates: &[String]) -> Attribution {
         monomorphizations,
         remarks: Vec::new(),
         delivered: None,
+        files: None,
         inferred_fraction: table.inferred_fraction,
         generic_arguments_available: table.mangling() != Some(Mangling::Legacy),
     }

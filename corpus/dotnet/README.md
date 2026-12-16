@@ -1,10 +1,22 @@
 # corpus/dotnet
 
-Fixtures for the C# backend, in the shapes `TOOLING-DOTNET` documents.
+`shop` is a C# program with a library of its own and a package that has
+translations and files for two platforms. `published` is what SDK 10.0.405 made
+of it. `reference` prints what .NET's own reader says is in an assembly, and
+`reference/published.tsv` is what it said of those. To make them again, with
+`corpus/dotnet` copied somewhere else and that as the current folder:
 
-**These were not produced by a real .NET SDK.** There is none on the machine
-this was developed on, so unlike every other corpus here they have not met the
-toolchain they describe. `§3` marks several property names as changing across
+```bash
+mkdir packages
+dotnet pack shop/Phrases -c Release -o packages "-p:PathMap=$PWD=/shop"
+dotnet publish shop/App -c Release "-p:PathMap=$PWD=/shop"
+```
+
+## Not from a real SDK
+
+`example.dgml` and `publish.log` are in the shapes `TOOLING-DOTNET` documents.
+**They were not produced by a real .NET SDK**: the native compiler and the
+trimmer are packages of their own, and were not there. `§3` marks several property names as changing across
 SDK versions, and `binmap_dotnet::configuration::UNVERIFIED` lists them.
 
 ```bash

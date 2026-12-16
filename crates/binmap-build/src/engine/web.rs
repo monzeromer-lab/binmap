@@ -4,12 +4,13 @@
 //! Orchestration only: the reading and the measuring are `binmap-web`'s.
 
 use super::{FindingCollector, Inner};
+use binmap_core::attribution::Attribution;
 use binmap_core::config::ProjectConfig;
 use binmap_core::error::{Error, Result};
 use binmap_core::event::{Cancellation, EngineEvent, EventSink, RunId};
 use binmap_core::evidence::{EvidenceId, ToolInvocation};
 use binmap_core::facade::{Measurement, Product, SweepSummary};
-use binmap_core::finding::{Finding, FindingDraft, FindingKind, Impact, Provenance};
+use binmap_core::finding::{Confidence, Finding, FindingDraft, FindingKind, Impact, Provenance};
 use binmap_core::gate::{Gate, GateOutcome, GateResult, VerificationReport};
 use binmap_core::location::Location;
 use binmap_core::profile::ProfileReport;
@@ -105,19 +106,44 @@ impl Inner {
         let evidence = self.runner.store().complete(pending, text, 0);
         cancellation.check()?;
 
+        let confidence = project.detection.chosen.ceiling();
+        let sent = attribution.delivered.as_ref().map_or(0, |sent| sent.first);
+        let summary = format!(
+            "{} built, {} of it compressed for a first visit",
+            bytes(attribution.attributed_bytes),
+            bytes(sent)
+        );
+        self.keep_size(run, target, events, attribution, (evidence, confidence));
+        Ok(summary)
+    }
+
+    /// Keep a size that was read from what was built, and what its rules
+    /// noticed, with the record of reading it and how sure it is.
+    pub(super) fn keep_size(
+        &self,
+        run: &RunId,
+        target: &Target,
+        events: &dyn EventSink,
+        attribution: Attribution,
+        (evidence, confidence): (EvidenceId, Confidence),
+    ) {
+        let prefix = match attribution.files {
+            Some(_) => "cs-",
+            None => "web-",
+        };
         let found: Vec<Finding> = attribution
             .remarks
             .iter()
             .filter_map(|remark| {
                 let draft = FindingDraft::new(
-                    format!("web-{}", remark.id),
+                    format!("{prefix}{}", remark.id),
                     FindingKind::SizeAttribution,
                     remark.title.clone(),
                 )
                 .detail(format!("{} {}", remark.detail, remark.cost))
                 .at(Location::symbol(remark.area.clone().unwrap_or_default()))
                 .impact(Impact::size(-(remark.saves_at_most as i64)))
-                .confidence(project.detection.chosen.ceiling())
+                .confidence(confidence)
                 .provenance(Provenance::Derived { rule: remark.rule.clone() })
                 .cite(evidence.clone());
                 Finding::new(draft, self.runner.store()).ok()
@@ -130,22 +156,15 @@ impl Inner {
                 finding: Box::new(finding.clone()),
             });
         }
-        self.drop_findings(&target.id, &["web-"]);
+        self.drop_findings(&target.id, &[prefix]);
         self.keep_findings(&target.id, found);
 
-        let sent = attribution.delivered.as_ref().map_or(0, |sent| sent.first);
-        let summary = format!(
-            "{} built, {} of it compressed for a first visit",
-            bytes(attribution.attributed_bytes),
-            bytes(sent)
-        );
         self.sizes
             .lock()
             .expect("sizes poisoned")
             .entry(target.id.clone())
             .or_default()
             .record(attribution);
-        Ok(summary)
     }
 
     pub(super) fn run_page_sweep(
@@ -243,7 +262,7 @@ impl Inner {
     }
 
     /// Save, and say how it went. In that order, as everywhere.
-    fn page_ended(
+    pub(super) fn page_ended(
         &self,
         run: RunId,
         target: &Target,

@@ -277,6 +277,36 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      # Published here and now, and not only as it was when it was committed.
+      - name: What a C# program ships as
+        run: |
+          cp -r corpus/dotnet /tmp/cs && mkdir /tmp/cs/packages && cd /tmp/cs
+          dotnet pack shop/Phrases -c Release -o packages
+          dotnet publish shop/App -c Release
+          dotnet build reference -c Release -o reference/out
+          cd - && cargo build --release -p binmap-eval
+          target/release/binmap-eval size /tmp/cs/shop | tee /tmp/cs/size.txt
+          grep -q "Shop.Prices.Table" /tmp/cs/size.txt
+          grep -q "Translations into 2 languages" /tmp/cs/size.txt
+          all=$(find /tmp/cs/shop/App/bin/Release/net10.0/publish -type f -printf '%s\n' \
+            | paste -sd+ | bc)
+          grep -q "^$all bytes in 13 files" /tmp/cs/size.txt
+
+      # Every assembly the SDK came with, against .NET's own reader.
+      - name: Type sizes agree with .NET
+        run: |
+          sdk=$(dirname "$(readlink -f "$(command -v dotnet)")")
+          find "$sdk" -name '*.dll' | sort > /tmp/cs/all.txt
+          xargs /tmp/cs/reference/out/reference < /tmp/cs/all.txt > /tmp/cs/theirs.tsv
+          xargs cargo run --release -q -p binmap-dotnet --example types \
+            < /tmp/cs/all.txt > /tmp/cs/ours.tsv
+          grep -c "^T" /tmp/cs/ours.tsv
+          cmp /tmp/cs/theirs.tsv /tmp/cs/ours.tsv
+
       # The fixtures are the shapes TOOLING-DOTNET documents, not output from
       # a real SDK — stated in corpus/dotnet/README.md rather than implied.
       - name: Why is this in the binary

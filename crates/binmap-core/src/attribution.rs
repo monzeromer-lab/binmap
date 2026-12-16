@@ -188,7 +188,8 @@ pub struct Remark {
     pub detail: String,
     /// What acting on it gives up.
     pub cost: String,
-    /// The most it could save, before compression.
+    /// The most it could save, before compression. Where what ships is a
+    /// folder, the size of the files it is about.
     pub saves_at_most: u64,
     pub rule: String,
     /// The area it is about.
@@ -213,6 +214,9 @@ pub struct Attribution {
     pub remarks: Vec<Remark>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivered: Option<Delivered>,
+    /// How many files it is, where what ships is a folder and not one file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<u32>,
     /// Bytes the symbol table accounts for.
     pub attributed_bytes: u64,
     /// How much of the attribution rests on inferred sizes.

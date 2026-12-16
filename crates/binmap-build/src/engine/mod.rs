@@ -8,6 +8,7 @@
 //! detach onto a background thread while the caller keeps using the engine.
 //! Nothing here blocks a caller, and nothing here paints.
 
+mod dotnet;
 mod kept;
 mod load;
 pub mod manifest;
@@ -169,15 +170,18 @@ impl BinmapEngine {
     ) -> Result<Self> {
         // A page may be beside a program, or be all there is.
         let page = load::target(&config);
-        let mut targets = match page {
-            Some(_) if !config.root.join("Cargo.toml").is_file() => Vec::new(),
-            _ => CargoBuildSystem::new(
+        let programs = dotnet::targets(&config);
+        let others = page.is_some() || !programs.is_empty();
+        let mut targets = match others && !config.root.join("Cargo.toml").is_file() {
+            true => Vec::new(),
+            false => CargoBuildSystem::new(
                 ToolRunner::new(EvidenceStore::new(), config.root.clone()),
                 config.target_directory.clone(),
             )
             .targets(&config.root)?,
         };
         targets.extend(page);
+        targets.extend(programs);
         Ok(Self::open_with_targets(config, gates, benchmark, targets))
     }
 
@@ -990,6 +994,9 @@ impl Inner {
     ) {
         if target.capabilities.is_a_page() {
             return self.run_page_size(run, target, events, cancellation);
+        }
+        if target.family == binmap_core::TargetFamily::CSharp {
+            return self.run_published_size(run, target, events, cancellation);
         }
         let analysis = crate::attribute::SizeAnalysis {
             builder: &self.builder,

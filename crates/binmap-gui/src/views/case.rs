@@ -247,6 +247,12 @@ fn no_fix(ui: &Ui, s: &AppState) -> Div {
             "Binmap finds this and does not fix it. If it still crashes after a change, give it \
              the new core dump."
         }
+        Some(Subject::Weight { .. })
+            if s.capabilities().is_read_as_built() && !s.capabilities().is_a_page() =>
+        {
+            "Binmap finds this and does not fix it. Publish it again without them, then measure \
+             again."
+        }
         Some(Subject::Load) => "Build it again after a change, then measure again.",
         _ => {
             "Binmap finds this and does not fix it. Change the code, then measure again to see \

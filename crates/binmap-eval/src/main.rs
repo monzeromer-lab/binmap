@@ -563,6 +563,9 @@ fn size(options: &Options) -> Result<bool, String> {
     if let Some(sent) = &attribution.delivered {
         return page_size(&attribution, sent);
     }
+    if let Some(files) = attribution.files {
+        return published_size(&attribution, files);
+    }
 
     println!();
     println!("by category:");
@@ -711,6 +714,29 @@ fn choose(
             }
         }
     })
+}
+
+/// What a C# program ships as.
+fn published_size(
+    attribution: &binmap_core::attribution::Attribution,
+    files: u32,
+) -> Result<bool, String> {
+    for region in attribution.regions.iter().take(12) {
+        println!("\n{:<44} {:>12}  {}", region.name, region.bytes, region.owner.label());
+        for (item, bytes) in region.largest.iter().take(5) {
+            println!("  {item:<42} {bytes:>12}");
+        }
+    }
+    for remark in &attribution.remarks {
+        println!("\n◈ {} (about {} bytes)", remark.title, remark.saves_at_most);
+        println!("  {}", remark.detail);
+        println!("  Costs: {}", remark.cost);
+    }
+    println!(
+        "\n{} bytes in {files} files, all of them accounted for",
+        attribution.attributed_bytes
+    );
+    Ok(true)
 }
 
 /// What a page's build is made of. It has packages, and no generics.

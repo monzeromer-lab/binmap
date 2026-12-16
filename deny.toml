@@ -71,7 +71,7 @@ wrappers = ["binmap-build", "binmap-eval"]
 # warnings. An analysis like the others, so the interface may not reach it.
 [[bans.deny]]
 name = "binmap-dotnet"
-wrappers = ["binmap-eval"]
+wrappers = ["binmap-build", "binmap-eval"]
 
 # binmap-replay drives a debugger. The interface renders a timeline whose
 # shape it knows; controlling a replay is not something a view may do.

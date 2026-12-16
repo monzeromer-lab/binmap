@@ -7,7 +7,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    #[error("no cargo project at {0}")]
+    #[error("no Cargo.toml, package.json, .sln or .csproj in {0}")]
     NoProject(PathBuf),
 
     #[error("{path} is not readable: {source}")]

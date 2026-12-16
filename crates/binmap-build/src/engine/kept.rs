@@ -67,6 +67,7 @@ mod tests {
             monomorphizations: Vec::new(),
             remarks: Vec::new(),
             delivered: None,
+            files: None,
             attributed_bytes: bytes,
             inferred_fraction: 0.0,
             generic_arguments_available: true,

@@ -176,7 +176,7 @@ impl Question {
     /// What asking costs, before it is asked.
     pub fn price(self, can: &Capabilities) -> &'static str {
         match self {
-            Question::Size if can.is_a_page() => "Reads what you built, and builds nothing.",
+            Question::Size if can.is_read_as_built() => "Reads what you built, and builds nothing.",
             Question::Speed if can.is_a_page() => "Runs your workload in Node.",
             Question::Size => "Builds it once, in Binmap's own folder.",
             Question::Speed => "Builds it, then runs your program.",
@@ -846,7 +846,7 @@ fn copies(attribution: &Attribution, own: &[String]) -> Vec<Case> {
         .collect()
 }
 
-/// What a page carries that it may not need, the heaviest first.
+/// What a page or a folder carries that it may not need, the heaviest first.
 fn weight(attribution: &Attribution) -> Vec<Case> {
     let remarks = attribution.remarks.iter().take(PER_KIND);
     remarks
@@ -865,7 +865,11 @@ fn weight(attribution: &Attribution) -> Vec<Case> {
                 subject: Subject::Weight { area: remark.area.clone() },
                 title: remark.title.clone(),
                 figure: signed_bytes(-(remark.saves_at_most as i64)),
-                unit: "at most, before compression".into(),
+                unit: match attribution.files {
+                    // Removing files changes the others a little too.
+                    Some(_) => "about, going by the size of the files".into(),
+                    None => "at most, before compression".into(),
+                },
                 cost: remark.cost.clone(),
                 proof: Proof::Unproven,
                 facts,
@@ -913,6 +917,9 @@ fn headline(cases: &[Case], readings: &Readings) -> String {
         parts.push(format!("{} to save", case.figure.trim_start_matches('−')));
     } else if let Some(case) = better(false) {
         let what = match case.subject {
+            Subject::Weight { .. } if readings.attribution.is_some_and(|a| a.files.is_some()) => {
+                "files it may not need"
+            }
             Subject::Weight { .. } => "code the page may not need",
             _ => "repeated code",
         };
@@ -979,6 +986,13 @@ fn scores(readings: &Readings, can: &Capabilities) -> Vec<Score> {
                 label: "Size",
                 value: bytes(now.attributed_bytes),
                 note: match (&now.delivered, sweep.and_then(|sweep| sweep.baseline_bytes)) {
+                    _ if now.files.is_some() => {
+                        let files = now.files.unwrap_or_default();
+                        format!(
+                            "{}, everything it ships as",
+                            crate::map::counted(files.into(), "file")
+                        )
+                    }
                     (Some(sent), _) => {
                         format!("{} to download first, compressed", bytes(sent.first))
                     }
@@ -1000,7 +1014,7 @@ fn scores(readings: &Readings, can: &Capabilities) -> Vec<Score> {
                     bars: None,
                 }
             }
-            _ if can.is_a_page() => blank("Size", "Reads what you built"),
+            _ if can.is_read_as_built() => blank("Size", "Reads what you built"),
             _ => blank("Size", "Takes one build"),
         });
     }

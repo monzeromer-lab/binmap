@@ -19,6 +19,7 @@ by the harness. Parts of the plan are not built, and
 | Phase 1.5 | JS/TS | Source maps, bundler metadata, three-number size, per-chunk initial load |
 | Phase 2 | Rust | Core dumps, CFI unwinding across modules, crash classification; an MCP server |
 | Phase 2.5 | C# | Partly: why an item is in a NativeAOT binary, and trim and AOT warnings. From the harness only |
+| Phase 3.5 | C# | Partly: what a published program is made of, by file and by type |
 | Phase 3 | all | Sampling, flamegraphs, differential profiling, V8 profiles |
 | Phase 4 | Rust | Records a crash in gdb and follows the bad value back to the line that set it |
 | Beyond the plan | any built page | How long it takes to load in Chrome, and what on |
@@ -33,8 +34,10 @@ Phase 4   PASS  the line that set the bad value named for 65% (needs 60%)
 
 **What has and has not met real artifacts.** Everything Rust, JavaScript and
 TypeScript is tested against output from real toolchains — cargo, esbuild,
-gdb, node. The C# backend reads shapes the documentation describes: there is
-no .NET SDK here, and `UNVERIFIED` lists the property names the design marks
+gdb, node. So is what a published C# program is made of: .NET's own reader
+gives the same size for every type in the SDK's assemblies. The rest of the C#
+backend reads shapes the documentation describes, because the native compiler
+and the trimmer are packages the SDK does not come with, and `UNVERIFIED` lists the property names the design marks
 as changing across SDK versions. It says so where a reader will see it rather than in
 a footnote.
 
@@ -87,9 +90,12 @@ cargo run --release -p binmap-eval -- web corpus/web-heavy
 
 The plan asks for these and they are not here.
 
-- **C#.** Two readers exist, for the ILC dependency graph and for a build
-  log's trim and AOT warnings. There is no sweep, no size attribution, no crash
-  or speed analysis, and nothing of it in the application.
+- **C#.** A program that was published to run on .NET is measured as it is, in
+  the application too. One published with NativeAOT or as a single file is
+  refused, and one that brings the runtime with it has not been tried. The ILC
+  dependency graph and a build log's trim and AOT warnings are read from the
+  harness only, and neither has met a real one. There is no sweep, so nothing
+  says what NativeAOT would save, and no crash or speed analysis.
 - **Web builds by anything but esbuild, Vite and webpack.** Sizes are read from
   an esbuild metafile or from source maps, whoever wrote them. Trying other
   settings needs a build script that calls one of the three directly; a
@@ -129,7 +135,7 @@ The plan asks for these and they are not here.
   17.1 does not record a few instructions, so a value that passed through one,
   such as `popcnt` or `bsf`, can be lost on the way back.
 - **In a profile:** no hardware counters, so no cache or branch misses.
-- **Pictures of every state.** `scripts/pictures.sh` draws twenty-two
+- **Pictures of every state.** `scripts/pictures.sh` draws twenty-four
   pages with made-up results and compares each with the picture kept of it: a
   few of them failing, running or empty, and five in the smallest window.
   Hovering, scrolling and larger windows are not compared.
@@ -349,7 +355,7 @@ cargo run --release -p binmap-eval -- acceptance corpus/tiny
 | `binmap-perf` | The sampler, flamegraphs, what got slower |
 | `binmap-replay` | Recording in gdb, and the search back for the line at fault |
 | `binmap-web` | Source maps, bundler metadata, the web sweep, load time in Chrome |
-| `binmap-dotnet` | The ILC dependency graph, trim and AOT warnings |
+| `binmap-dotnet` | What a published C# program is made of, the ILC dependency graph, trim and AOT warnings |
 | `binmap-agent` | The tool registry, the model loop, the finding gate, the MCP server |
 | `binmap-build` | Cargo integration, the sweep, the environment probe, the engine |
 | `binmap-session` | `binmap.json`, redaction, import |

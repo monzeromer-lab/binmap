@@ -3,7 +3,7 @@
 //! It answers with whatever a test put in it, so a state that would take a
 //! ninety-six build sweep to reach is one line.
 
-use binmap_core::attribution::{Attribution, Owner, Region};
+use binmap_core::attribution::{Attribution, Owner, Region, Remark};
 use binmap_core::config::TrustTier;
 use binmap_core::configuration::BuildConfiguration;
 use binmap_core::crash::{CrashReport, Grounding};
@@ -110,6 +110,14 @@ impl ScriptedEngine {
 
     pub fn with_sizes(self, regions: &[(&str, Owner, u64)]) -> Self {
         self.held().attribution = Some(sizes(regions));
+        self
+    }
+
+    /// Sizes that are of a folder of files, and what was noticed about them.
+    pub fn with_folder(self, regions: &[(&str, Owner, u64)], files: u32, saw: Remark) -> Self {
+        let remarks = vec![saw];
+        self.held().attribution =
+            Some(Attribution { files: Some(files), remarks, ..sizes(regions) });
         self
     }
 
@@ -276,6 +284,7 @@ fn sizes(regions: &[(&str, Owner, u64)]) -> Attribution {
         monomorphizations: Vec::new(),
         remarks: Vec::new(),
         delivered: None,
+        files: None,
         attributed_bytes: regions.iter().map(|(_, _, bytes)| bytes).sum(),
         inferred_fraction: 0.0,
         generic_arguments_available: true,

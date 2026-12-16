@@ -401,8 +401,15 @@ impl ProjectConfig {
         let root = root.canonicalize().unwrap_or(root);
         // Where each kind of project already keeps what can be thrown away.
         let is_web = root.join("package.json").is_file() && !root.join("Cargo.toml").is_file();
+        let is_csharp = !root.join("Cargo.toml").is_file()
+            && std::fs::read_dir(&root).into_iter().flatten().flatten().any(|entry| {
+                let path = entry.path();
+                let ending = path.extension().and_then(|ending| ending.to_str());
+                matches!(ending, Some("csproj" | "sln" | "slnx"))
+            });
         let target_directory = match is_web {
             true => root.join("node_modules").join(".binmap"),
+            false if is_csharp => root.join("obj").join("binmap"),
             false => root.join("target").join("binmap"),
         };
         Self {

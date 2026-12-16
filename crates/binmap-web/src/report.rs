@@ -225,6 +225,7 @@ impl Bytes {
             monomorphizations: Vec::new(),
             remarks: Vec::new(),
             delivered: Some(Delivered { first, later, compression: settings.describe() }),
+            files: None,
             inferred_fraction: 0.0,
             generic_arguments_available: true,
         }

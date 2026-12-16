@@ -68,6 +68,7 @@ fn attribution(crates: &[(&str, u64)]) -> Attribution {
         monomorphizations: Vec::new(),
         remarks: Vec::new(),
         delivered: None,
+        files: None,
         attributed_bytes: crates.iter().map(|(_, bytes)| bytes).sum(),
         inferred_fraction: 0.0,
         generic_arguments_available: true,

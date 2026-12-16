@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>Shop</AssemblyName>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <NeutralLanguage>en</NeutralLanguage>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Prices/Prices.csproj" />
+    <PackageReference Include="Phrases" Version="1.0.0" />
+    <Content Include="stock.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

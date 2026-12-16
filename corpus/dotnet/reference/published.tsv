@@ -1,0 +1,8 @@
+F	Shop.dll	10752	5832	0	0	Shop
+T	Program	593
+T	Till	1042
+F	Prices.dll	4608	1920	0	64	Prices
+T	Shop.Prices.Table	173
+F	Phrases.dll	4608	1580	224	0	Phrases
+T	Phrases.Phrase	50
+F	fr/Phrases.resources.dll	3584	992	216	0	Phrases.resources
