@@ -113,6 +113,21 @@ impl Symbolizer {
         !self.source.is_empty()
     }
 
+    /// Whether the name [`resolve`](Self::resolve) gives is the function's own.
+    ///
+    /// A stripped library keeps only what it exports, so code between two
+    /// exports takes the name of the one before it. As a hint in a stack that
+    /// is better than nothing; in a ranking it is a function that never ran.
+    pub fn is_named(&self, address: u64) -> bool {
+        use binmap_binary::Sizing;
+        !self.symbols.stripped
+            || self.source.at(address).is_some()
+            || self.symbols.containing(address).is_some_and(|symbol| {
+                symbol.sizing == Sizing::Declared
+                    && (symbol.address..symbol.address + symbol.size).contains(&address)
+            })
+    }
+
     /// Resolve one link-time address.
     pub fn resolve(&self, address: u64) -> Resolved {
         let symbol = self.symbols.containing(address);

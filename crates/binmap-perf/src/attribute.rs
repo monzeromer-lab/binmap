@@ -81,6 +81,12 @@ pub struct Attributed {
     /// Hottest by self time first, which is the ranking that answers "where is
     /// the time going".
     pub hot: Vec<Hot>,
+    /// Self samples by the function that physically owns them, largest first.
+    ///
+    /// Counted per sample rather than rolled up from `hot`. One inlined helper
+    /// has one row there and as many owners as it has callers, so the roll-up
+    /// gave every sample of `Range::next` to whichever caller came first.
+    pub owners: Vec<(String, u64)>,
     pub total_samples: u64,
     /// Samples whose address resolved to nothing.
     ///
@@ -98,7 +104,6 @@ impl Attributed {
         (self.total_samples - self.unresolved_samples) as f64 / self.total_samples as f64
     }
 
-    /// The functions that are the reader's own.
     /// Self samples rolled up to the function that physically owns them.
     ///
     /// The ranking to use when asking "which function regressed", as distinct
@@ -106,16 +111,10 @@ impl Attributed {
     /// answer to the first question, because it is not a function anyone can
     /// change.
     pub fn by_owner(&self) -> Vec<(String, u64)> {
-        let mut totals: BTreeMap<&str, u64> = BTreeMap::new();
-        for hot in &self.hot {
-            *totals.entry(hot.owner.as_str()).or_insert(0) += hot.self_samples;
-        }
-        let mut owners: Vec<(String, u64)> =
-            totals.into_iter().map(|(name, count)| (name.to_string(), count)).collect();
-        owners.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
-        owners
+        self.owners.clone()
     }
 
+    /// The functions that are the reader's own.
     pub fn yours(&self, own: &[String]) -> Vec<&Hot> {
         self.hot
             .iter()
@@ -131,6 +130,37 @@ impl Attributed {
             self.coverage() * 100.0
         )
     }
+}
+
+/// Samples by function and line: which line of each function was running.
+///
+/// A sample inside something inlined counts twice over, once for the inlined
+/// function's own line and once for the line of the caller that invoked it.
+/// Those answer two questions — "where in `rotate_left`" and "where in *my*
+/// function" — and a listing of the caller that left the second out would show
+/// a hot function with no hot lines.
+pub type LineHits = BTreeMap<(String, String), BTreeMap<u32, u64>>;
+
+/// Count samples per line, keyed by `(function, file)`.
+pub fn lines<F>(profile: &Profile, mut resolve: F) -> LineHits
+where
+    F: FnMut(u64) -> Resolved,
+{
+    let mut hits = LineHits::new();
+    for (address, count) in profile.self_samples() {
+        for location in resolve(address).locations {
+            let (Some(function), Some(file), Some(line)) =
+                (location.function, location.file, location.line)
+            else {
+                continue;
+            };
+            // Line zero is DWARF for "the compiler made this up".
+            if line > 0 {
+                *hits.entry((function, file)).or_default().entry(line).or_insert(0) += count;
+            }
+        }
+    }
+    hits
 }
 
 /// Attribute a profile.
@@ -158,6 +188,7 @@ where
     let mut self_counts: BTreeMap<String, (u64, Option<String>, Option<u32>, bool, String)> =
         BTreeMap::new();
     let mut total_counts: BTreeMap<String, u64> = BTreeMap::new();
+    let mut owner_counts: BTreeMap<String, u64> = BTreeMap::new();
     let mut unresolved = 0u64;
 
     for (stack, count) in &profile.stacks {
@@ -173,6 +204,7 @@ where
                     .physical()
                     .and_then(|physical| physical.function.clone())
                     .unwrap_or_else(|| name.clone());
+                *owner_counts.entry(owner.clone()).or_insert(0) += count;
                 let entry = self_counts.entry(name).or_insert((
                     0,
                     innermost.file.clone(),
@@ -238,5 +270,8 @@ where
             .then(left.function.cmp(&right.function))
     });
 
-    Attributed { hot, total_samples: profile.total(), unresolved_samples: unresolved }
+    let mut owners: Vec<(String, u64)> = owner_counts.into_iter().collect();
+    owners.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
+
+    Attributed { hot, owners, total_samples: profile.total(), unresolved_samples: unresolved }
 }

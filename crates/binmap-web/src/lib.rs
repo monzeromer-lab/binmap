@@ -14,6 +14,7 @@
 
 pub mod configuration;
 pub mod findings;
+pub mod load;
 pub mod metafile;
 pub mod project;
 pub mod size;

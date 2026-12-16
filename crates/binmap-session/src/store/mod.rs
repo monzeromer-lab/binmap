@@ -45,8 +45,20 @@ impl SessionStore {
         let path = self.path_for(&artifact.target.id);
         let json = serde_json::to_string_pretty(artifact)
             .map_err(|source| Error::serialization("writing the session", source))?;
-        std::fs::write(&path, json).map_err(|source| Error::io(&path, source))?;
+        // Beside it and then moved over it, so that stopping in the middle
+        // leaves the last one whole rather than half of this one.
+        let unfinished = path.with_extension("unfinished");
+        std::fs::write(&unfinished, json).map_err(|source| Error::io(&unfinished, source))?;
+        std::fs::rename(&unfinished, &path).map_err(|source| Error::io(&path, source))?;
         Ok(path)
+    }
+
+    /// Move a session that cannot be read out of the way of the next one.
+    pub fn set_aside(&self, target_id: &str) -> Result<PathBuf> {
+        let path = self.path_for(target_id);
+        let aside = path.with_extension("unreadable.json");
+        std::fs::rename(&path, &aside).map_err(|source| Error::io(&path, source))?;
+        Ok(aside)
     }
 
     pub fn load(&self, target_id: &str) -> Result<Option<ImportOutcome>> {
@@ -79,12 +91,8 @@ impl SessionStore {
 
         for evidence in &mut copy.evidence {
             evidence.output = self.redactor.redact(&evidence.output, &mut report);
-            evidence.invocation.arguments = evidence
-                .invocation
-                .arguments
-                .iter()
-                .map(|argument| self.redactor.redact(argument, &mut report))
-                .collect();
+            evidence.invocation.arguments =
+                self.redactor.redact_arguments(&evidence.invocation.arguments, &mut report);
             if let Some(directory) = &evidence.invocation.working_directory {
                 evidence.invocation.working_directory =
                     Some(self.redactor.redact(directory, &mut report));
@@ -120,12 +128,26 @@ impl SessionStore {
             }
         }
 
+        // Everything that is not an evidence record. Findings, gate reports and
+        // run state all carry paths — a sweep's build directories, a
+        // profile's source files — and went out untouched until a profile made
+        // that obvious.
+        let mut document = serde_json::to_value(&copy)
+            .map_err(|source| Error::serialization("writing the export", source))?;
+        for section in ["findings", "gates", "runs", "attribution"] {
+            if let Some(value) = document.get_mut(section) {
+                self.redactor.redact_value(value, &mut report);
+            }
+        }
+
         copy.redacted = if report.is_empty() { None } else { Some(report.clone()) };
 
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|source| Error::io(parent, source))?;
         }
-        let json = serde_json::to_string_pretty(&copy)
+        document["redacted"] = serde_json::to_value(&copy.redacted)
+            .map_err(|source| Error::serialization("writing the export", source))?;
+        let json = serde_json::to_string_pretty(&document)
             .map_err(|source| Error::serialization("writing the export", source))?;
         std::fs::write(path, json).map_err(|source| Error::io(path, source))?;
         Ok(report)

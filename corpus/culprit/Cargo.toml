@@ -1,0 +1,10 @@
+[package]
+name = "culprit"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Programs that crash in one place because of a value written in another, for replay debugging."
+
+[profile.release]
+debug = 2
+strip = "none"

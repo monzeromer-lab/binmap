@@ -9,33 +9,41 @@ lto, codegen-units, panic, strip, overflow-checks — measures size, runtime and
 build time for each, verifies every one against your own tests, and derives the
 Pareto frontier over what it measured.
 
-**Status: every phase in the plan implemented; four of them pass their own
-acceptance criterion, measured on every CI run.**
+**Status: Phases 0, 1, 2, 3 and 4 pass their own acceptance criteria, measured
+by the harness. Parts of the plan are not built, and
+[they are listed below](#what-is-not-built).**
 
 | | Backend | What it does |
 |---|---|---|
 | Phase 0–1 | Rust | Configuration sweeps, size attribution, monomorphization, collapse strategies |
 | Phase 1.5 | JS/TS | Source maps, bundler metadata, three-number size, per-chunk initial load |
-| Phase 2 | Rust | Core dumps, CFI unwinding across modules, crash classification; MCP and ACP |
-| Phase 2.5 | C# | The ILC dependency graph, trim and AOT warnings, the NativeAOT matrix |
+| Phase 2 | Rust | Core dumps, CFI unwinding across modules, crash classification; an MCP server |
+| Phase 2.5 | C# | Partly: why an item is in a NativeAOT binary, and trim and AOT warnings. From the harness only |
 | Phase 3 | all | Sampling, flamegraphs, differential profiling, V8 profiles |
-| Phase 4 | Rust | Replay preflight and GDB/MI reverse execution |
+| Phase 4 | Rust | Records a crash in gdb and follows the bad value back to the line that set it |
+| Beyond the plan | any built page | How long it takes to load in Chrome, and what on |
 
 ```
-Phase 1   PASS  top three generics identified · 24.4% smaller · grounding 1.000
+Phase 1   PASS  top three generics identified · 25.0% smaller · grounding 1.000
 Phase 2   PASS  correct line in top three for 90% (needs 70%)
                 deterministic layer symbolized 99% of frames (needs 95%)
 Phase 3   PASS  responsible function in top three for 100% (needs 70%)
+Phase 4   PASS  the line that set the bad value named for 65% (needs 60%)
 ```
 
 **What has and has not met real artifacts.** Everything Rust, JavaScript and
 TypeScript is tested against output from real toolchains — cargo, esbuild,
 gdb, node. The C# backend reads shapes the documentation describes: there is
 no .NET SDK here, and `UNVERIFIED` lists the property names the design marks
-as changing across SDK versions. Replay is the same: `rr` is not installed and
-needs a kernel setting only root can change, so the GDB/MI shapes are gdb's
-documented ones. Both say so where a reader will see it rather than in a
-footnote.
+as changing across SDK versions. It says so where a reader will see it rather than in
+a footnote.
+
+**Phase 4's 65% is on our own programs.** The twenty crashes in
+`corpus/culprit` and the search that solves them were written by the same
+hand, so expect less from a program neither has met. It records with gdb and
+not `rr`, which needs a kernel setting only root can change: the crash is run
+again thousands of times slower, the last five million instructions are kept,
+and a line that set a value to what it already was is passed by.
 
 **On the web, size is three numbers.** Raw bytes are nearly irrelevant to a
 web user; what costs them latency is what crosses the network, and the two do
@@ -65,6 +73,7 @@ Each criterion is measured rather than asserted, on every CI run:
 cargo run --release -p binmap-eval -- acceptance1 corpus/stress
 cargo run --release -p binmap-eval -- acceptance2
 cargo run --release -p binmap-eval -- acceptance3
+cargo run --release -p binmap-eval -- acceptance4
 ```
 
 And the web backend runs against two corpus projects, one clean and one
@@ -73,6 +82,33 @@ deliberately badly configured with real npm packages:
 ```
 cargo run --release -p binmap-eval -- web corpus/web-heavy
 ```
+
+## What is not built
+
+The plan asks for these and they are not here.
+
+- **C#.** Two readers exist, for the ILC dependency graph and for a build
+  log's trim and AOT warnings. There is no sweep, no size attribution, no crash
+  or speed analysis, and nothing of it in the application.
+- **JavaScript and TypeScript in the application.** Load time is. Sizes, the
+  web sweep and V8 profiles are reached through `binmap-eval web`, `web-sweep`
+  and `v8`. The sweep does not vary browserslist or source maps.
+- **Editing your source.** Binmap writes build settings into `Cargo.toml` and
+  nothing else. There is no Autonomous tier, and no way to verify a source
+  change.
+- **Agents over ACP.** The message shapes are there; nothing starts an agent.
+  An agent can reach Binmap the other way, over MCP.
+- **Keys.** A model's key is read from the environment. There is no key store
+  and no screen for one.
+- **In a crash:** values that were optimised away, the disassembly, and the
+  panic's own message are not shown. Stepping through a recording is limited to
+  the stops the search found: you cannot set a watchpoint of your own.
+- **In a profile:** no hardware counters, so no cache or branch misses.
+- **The `build-std` axis**, which needs nightly and is refused.
+- **Opening someone else's `binmap.json`.** Export works, and Binmap reads back
+  its own sessions.
+- **Interface tests that compare pictures.** Pages are tested for what they
+  offer and not for how they look.
 
 ## What it will not do
 
@@ -113,13 +149,17 @@ beside the numbers, not in a footnote.
 cargo run --release -p binmap -- path/to/your/crate
 ```
 
-The first run walks three steps — what is missing and the exact fix, what was
-discovered, and who is going to think about it — and every step is skippable.
-Reopening a project restores what the last session measured.
+The path may be a Rust project, or a web one for its load time. Nothing is measured until you ask.
+What has been measured becomes one list, in one order: broken, then slower,
+then what could be better. Reopening a project restores it.
 
-Keyboard: `⌘K` command palette, `⌘⇧T` sweep, `⌘⇧E` export, `⌘⇧L` theme,
-`Escape` to dismiss or cancel. Every action the interface offers is in the
-palette; a control that exists only as a click is a bug.
+**To do** is that list. **Browse** is a map of the program by size, by time, or
+by what a crash passed through. The Summary says where it stands and what
+changed.
+
+Keyboard: `Ctrl K` finds or does anything, the arrow keys move through the
+list, `Escape` closes or cancels. Every action the interface offers is under
+`Ctrl K`; a control that exists only as a click is a bug.
 
 ## Configuring a sweep
 
@@ -145,6 +185,51 @@ An axis value Binmap does not recognise is refused by name rather than dropped:
 sweeping a matrix you did not ask for and reporting results you would read as
 covering it is worse than refusing to start.
 
+## Configuring the rest
+
+Also optional, and in the same file.
+
+```toml
+# What to run when measuring speed.
+[perf]
+arguments = ["build"]
+seconds = 20
+
+# What to run when recording a crash. Otherwise what the core dump was given.
+[replay]
+arguments = ["bad-input.txt"]
+seconds = 300
+
+# What to load, and as if on what. These are the defaults.
+[load]
+folder = "dist"        # otherwise where the bundler puts it
+page = "/"
+network = "slow-4g"    # or "fast-4g", "local"
+cpu = 4                # times slower
+loads = 9
+# limit-ms = 2500      # off unless set: no two loads take the same time
+```
+
+Two more settings are for the gates and for the model:
+
+```toml
+# How your tests are run. Otherwise `cargo test --release`.
+[test]
+program = "cargo"
+arguments = ["nextest", "run", "--release"]
+
+# Off unless set: a question to a cloud model sends it the names of your
+# functions and the figures measured about them.
+[models]
+allow-cloud = true
+```
+
+A section or a setting Binmap does not know is refused by name.
+
+Each analysis has a command that needs no window: `binmap-eval profile`, `replay` and
+`load`. `load` blocks every server but its own, so nothing leaves your machine,
+and lists what the page asked others for.
+
 ## The gates
 
 Every configuration is verified before it is offered, **under its own profile**
@@ -169,18 +254,19 @@ sounds, and a tool implying otherwise is misleading you about safety.
 ## Requirements
 
 Linux x86-64 and a Rust toolchain. Everything else is optional and the
-Environment panel says what each missing thing costs, with the command that
-fixes it:
+app's This computer page says what each missing thing costs, with the command
+that fixes it:
 
 - `hyperfine` — runtime measurement. Without it runtime is not an objective.
 - `bloaty` — a cross-check on size attribution.
-- nightly with `rust-src` — the `build-std` axis.
 - `miri` — the sanitizer gate.
+- `gdb` — following a crash back to the line that set the bad value.
+- Chrome or Chromium — load time.
 
 ## Development
 
 ```bash
-cargo test --workspace      # 340 tests, no model calls
+cargo test --workspace      # no model calls
 cargo clippy --workspace --all-targets
 cargo deny check bans       # the architectural boundary, enforced
 ```
@@ -199,7 +285,7 @@ cargo run --release -p binmap-eval -- diff before/app after/app --own myapp
 cargo run --release -p binmap-eval -- acceptance corpus/tiny
 ```
 
-`corpus/` holds seven reference projects, each there to make one claim testable.
+`corpus/` holds the reference projects, each there to make one claim testable.
 [corpus/README.md](corpus/README.md) says which.
 
 ### Layout
@@ -210,7 +296,12 @@ cargo run --release -p binmap-eval -- acceptance corpus/tiny
 | `binmap-verify` | The gate harness |
 | `binmap-measure` | Size, sections, hyperfine, significance, the Pareto frontier |
 | `binmap-binary` | ELF symbol tables, demangling, attribution, diffing, DWARF |
-| `binmap-agent` | The tool registry, the finding gate |
+| `binmap-crash` | Core dumps, unwinding, reconstructed values, crash classification |
+| `binmap-perf` | The sampler, flamegraphs, what got slower |
+| `binmap-replay` | Recording in gdb, and the search back for the line at fault |
+| `binmap-web` | Source maps, bundler metadata, the web sweep, load time in Chrome |
+| `binmap-dotnet` | The ILC dependency graph, trim and AOT warnings |
+| `binmap-agent` | The tool registry, the model loop, the finding gate, the MCP server |
 | `binmap-build` | Cargo integration, the sweep, the environment probe, the engine |
 | `binmap-session` | `binmap.json`, redaction, import |
 | `binmap-gui` | The GPUI application — the only product surface |

@@ -8,20 +8,15 @@
 //! analysis; the dependency graph is what prevents it now, and that is only
 //! true for as long as this manifest stays short.
 //!
-//! Everything in [`state`] is framework-independent on purpose: it applies
-//! engine events, decides what the nav rail shows, and holds what the
-//! Inspector renders, all as plain data that a unit test can drive with
-//! scripted events and no window.
+//! [`state`] and [`control`] know nothing about windows, on purpose: what a
+//! page would show and what a press would do are plain data, and a test can
+//! drive all of it against a scripted engine.
 
 pub mod app;
+pub mod control;
 pub mod dispatch;
 pub mod state;
 pub mod testing;
 pub mod theme;
 pub mod views;
 pub mod widgets;
-
-pub use app::Binmap;
-pub use dispatch::{Dispatch, clickable};
-pub use state::{AppState, NavEntry, RunProgress, View};
-pub use theme::{Appearance, Colours, Theme};

@@ -164,6 +164,37 @@ fn parse_fields(input: &str) -> BTreeMap<String, String> {
     fields
 }
 
+/// The tuples of a list kept as raw text, as in `stack=[frame={..},frame={..}]`.
+pub fn items(raw: &str) -> Vec<BTreeMap<String, String>> {
+    let Some(inside) = raw.trim().strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) else {
+        return Vec::new();
+    };
+    let (mut found, mut depth, mut start) = (Vec::new(), 0, 0);
+    let (mut in_string, mut escaped) = (false, false);
+    for (at, byte) in inside.bytes().enumerate() {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if in_string => escaped = true,
+            b'"' => in_string = !in_string,
+            _ if in_string => {}
+            b'{' => {
+                depth += 1;
+                if depth == 1 {
+                    start = at + 1;
+                }
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    found.push(parse_fields(&inside[start..at]));
+                }
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
 /// Strip surrounding quotes and undo C escaping.
 fn unquote(value: &str) -> String {
     let value = value.trim();

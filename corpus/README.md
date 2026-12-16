@@ -16,6 +16,7 @@ compile them; the integration tests that need one point at it explicitly.
 | `embedded` | an embedded crate | `no_std`. The size levers that matter to people who count bytes are not the ones that matter to a desktop binary: there is no formatting machinery, no allocator and no panic strings to remove. A tool tuned only against crates full of `println!` reports large easy wins and is useless here. |
 | `deep` | an application with a deep dependency tree | Proportion. Twenty-five crates, and most of the bytes belong to code the author did not write. That is the common case, and the one attribution has to get right — a tool that says "your code is 4 KB" without saying where the other 1.5 MB went has answered the wrong question. |
 | `wasm` | a WASM target | Size is the whole story for something served over a network, and the levers differ. It is also the entry that proved the section reader was not reading WASM at all: `object`'s `wasm` feature was off, so a `.wasm` module reported no sections — which is not degrading honestly, it is not looking. |
+| `culprit` | — | Twenty crashes where the line that crashed is not the line at fault. Each fault is marked in the source, and Phase 4 is scored on how many it names. The programs and the search were written by the same hand, so the score flatters it. |
 
 ## Notes worth keeping
 

@@ -124,7 +124,7 @@ fn every_tool_description_is_a_briefing_not_a_label() {
     // An external agent arrives knowing nothing and has only this string. A
     // high rejection rate in Mode B means these are unclear, not that the
     // agent is bad.
-    for tool in Registry::phase_one().tools() {
+    for tool in Registry::built_in().tools() {
         assert!(
             tool.description.len() > 80,
             "`{}` is described in {} characters",
@@ -145,7 +145,7 @@ fn every_tool_description_is_a_briefing_not_a_label() {
 fn nothing_phase_one_exposes_changes_anything() {
     // One problem at a time: in Phase 1 the trust question is entirely about
     // what a model may conclude, not what it may do.
-    for tool in Registry::phase_one().tools() {
+    for tool in Registry::built_in().tools() {
         assert!(!tool.side_effects, "`{}` has side effects", tool.name);
         assert_eq!(tool.required_tier, TrustTier::Observe);
     }
@@ -163,7 +163,7 @@ fn registering_one_name_twice_is_an_error_not_a_replacement() {
 fn asking_for_a_tool_that_does_not_exist_names_the_ones_that_do() {
     // A model that asked for the wrong tool can correct itself given the list
     // and cannot given "no".
-    let registry = Registry::phase_one();
+    let registry = Registry::built_in();
     let call = ToolCall { tool: "read_the_source".into(), arguments: serde_json::json!({}) };
     let error = registry.authorize(&call, TrustTier::Observe).unwrap_err().to_string();
 
@@ -192,7 +192,7 @@ fn a_tool_above_the_session_tier_is_refused_before_it_runs() {
 fn the_mcp_description_is_generated_from_the_same_registry() {
     // A tool written twice means the abstraction has broken, so the MCP view
     // is derived rather than maintained.
-    let registry = Registry::phase_one();
+    let registry = Registry::built_in();
     let mcp = registry.as_mcp();
     let tools = mcp["tools"].as_array().expect("an array of tools");
 

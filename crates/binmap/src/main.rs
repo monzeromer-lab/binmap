@@ -7,43 +7,33 @@
 //! computes, so a view cannot call an analysis even by accident. Keep this
 //! file short, and keep that manifest shorter.
 
+mod recent;
+
 use binmap_build::engine::BinmapEngine;
 use binmap_core::config::ProjectConfig;
 use binmap_core::evidence::ToolInvocation;
 use binmap_core::facade::Engine;
 use binmap_verify::GatePlan;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-fn main() -> std::process::ExitCode {
-    // N8: not a command-line tool. The one argument this accepts is a project
-    // to open, which is the launcher question §11 leaves open — not a command
-    // line, and deliberately not growing into one.
-    let root = std::env::args()
-        .nth(1)
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| ".".into()));
+fn main() {
+    // N8: not a command-line tool. The one argument is a project to open.
+    // Started from inside one, that one; otherwise the window asks.
+    let project = std::env::args().nth(1).map(PathBuf::from).or_else(|| {
+        std::env::current_dir().ok().filter(|folder| {
+            ["Cargo.toml", "package.json"].iter().any(|name| folder.join(name).is_file())
+        })
+    });
+    binmap_gui::app::run(Arc::new(open), Arc::new(recent::RecentProjects::default()), project);
+}
 
-    let config = ProjectConfig::new(&root);
+/// The interface only ever sees what this returns.
+fn open(project: &Path) -> Result<Arc<dyn Engine>, String> {
     let gates = GatePlan::new(ToolInvocation::new("cargo", ["build", "--release", "--quiet"]))
         .testing_with(ToolInvocation::new("cargo", ["test", "--release", "--quiet"]));
-
-    let engine = match BinmapEngine::open(config, gates) {
-        Ok(engine) => engine,
-        Err(error) => {
-            eprintln!("binmap: {error}");
-            return std::process::ExitCode::FAILURE;
-        }
-    };
-
-    // The interface only ever sees this.
-    let engine: Arc<dyn Engine> = Arc::new(engine);
-
-    // The project's own name, as the title bar shows it.
-    let project = root
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| root.display().to_string());
-
-    binmap_gui::app::run(engine, project, Some(root.display().to_string()));
-    std::process::ExitCode::SUCCESS
+    match BinmapEngine::open(ProjectConfig::new(project), gates) {
+        Ok(engine) => Ok(Arc::new(engine)),
+        Err(error) => Err(error.to_string()),
+    }
 }

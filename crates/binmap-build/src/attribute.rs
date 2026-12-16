@@ -43,7 +43,7 @@ impl SizeAnalysis<'_> {
     ) -> Result<Attribution> {
         events.emit(EngineEvent::Started {
             run: run.clone(),
-            description: format!("Attributing {}", target.name),
+            description: format!("Measuring the size of {}", target.name),
             total: Some(3),
         });
 
@@ -51,7 +51,7 @@ impl SizeAnalysis<'_> {
         events.emit(EngineEvent::Progress {
             run: run.clone(),
             completed: 1,
-            message: "Building the target as it ships".into(),
+            message: "Building it as you ship it".into(),
         });
         let outcome = self.builder.build(target, &BuildConfiguration::default_release())?;
         let artifact = outcome.artifact.ok_or_else(|| {
@@ -62,7 +62,7 @@ impl SizeAnalysis<'_> {
         events.emit(EngineEvent::Progress {
             run: run.clone(),
             completed: 2,
-            message: "Reading the symbol table".into(),
+            message: "Reading what is in the file".into(),
         });
         let (table, evidence) = self.read(&artifact)?;
 
@@ -86,7 +86,7 @@ impl SizeAnalysis<'_> {
         events.emit(EngineEvent::Progress {
             run: run.clone(),
             completed: 3,
-            message: format!("Attributing {} symbols", table.symbols.len()),
+            message: format!("Sorting {} pieces by who wrote them", table.symbols.len()),
         });
         let attribution = binmap_binary::attribute(&table, &self.own_crates);
 

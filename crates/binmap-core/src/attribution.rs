@@ -126,6 +126,45 @@ impl Monomorphization {
     }
 }
 
+/// Who put a region's bytes in the program.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Owner {
+    Yours,
+    Dependency,
+    Std,
+    /// Nobody wrote it: the compiler and the linker made it out of everything
+    /// else.
+    Compiler,
+}
+
+impl Owner {
+    pub const ALL: [Owner; 4] = [Owner::Yours, Owner::Dependency, Owner::Std, Owner::Compiler];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Owner::Yours => "Your code",
+            Owner::Dependency => "Dependencies",
+            Owner::Std => "Standard library",
+            Owner::Compiler => "Added by the compiler",
+        }
+    }
+}
+
+/// One area of the program.
+///
+/// Unlike [`Attribution::crates`] and [`Attribution::drivers`], which each
+/// divide the whole program their own way, these do not overlap: every byte is
+/// in exactly one. That is what makes them fit to draw as a map.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Region {
+    pub name: String,
+    pub owner: Owner,
+    pub bytes: u64,
+    /// The largest things in it. The rest is the difference from `bytes`.
+    pub largest: Vec<(String, u64)>,
+}
+
 /// Everything the attribution layer produces from one symbol table.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Attribution {
@@ -133,6 +172,10 @@ pub struct Attribution {
     pub crates: Vec<Group>,
     /// Bytes per category, largest first.
     pub drivers: Vec<(Driver, u64)>,
+    /// The program cut up once, largest first. Empty in a session written
+    /// before there was a map.
+    #[serde(default)]
+    pub regions: Vec<Region>,
     /// Generics with more than one instantiation, by aggregate cost.
     pub monomorphizations: Vec<Monomorphization>,
     /// Bytes the symbol table accounts for.
@@ -142,4 +185,85 @@ pub struct Attribution {
     /// `false` where the binary used legacy mangling, in which case generic
     /// grouping is prefix matching and worth less.
     pub generic_arguments_available: bool,
+}
+
+/// The crate a function belongs to, read from its demangled name.
+///
+/// `None` where the name has no crate in it: C, assembly, and linker tables.
+pub fn crate_of(function: &str) -> Option<&str> {
+    let Some(rest) = function.strip_prefix('<') else { return leading_crate(function) };
+    let (subject, implements, _) = split_qualified(rest);
+    // `<[T] as serde::Serialize>::serialize`: a built-in type belongs to no
+    // crate, and only the trait's own crate may implement a trait for it.
+    leading_crate(subject).or_else(|| leading_crate(implements?))
+}
+
+/// `<Type as Trait>::item` as its three parts, given what follows the first
+/// `<`.
+pub fn split_qualified(rest: &str) -> (&str, Option<&str>, &str) {
+    let bytes = rest.as_bytes();
+    let mut depth = 0usize;
+    let mut split = None;
+    let mut end = bytes.len();
+    for (index, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'<' => depth += 1,
+            // The arrow of a function type closes nothing.
+            b'>' if index > 0 && bytes[index - 1] == b'-' => {}
+            b'>' if depth == 0 => {
+                end = index;
+                break;
+            }
+            b'>' => depth -= 1,
+            b' ' if depth == 0 && split.is_none() && bytes[index..].starts_with(b" as ") => {
+                split = Some(index);
+            }
+            _ => {}
+        }
+    }
+    let item = rest.get(end + 1..).unwrap_or_default();
+    match split {
+        Some(at) => (&rest[..at], Some(&rest[at + 4..end]), item),
+        None => (&rest[..end], None, item),
+    }
+}
+
+/// `&mut app::Thing` is `app`'s. `&str` and `[u8; 4]` are nobody's.
+fn leading_crate(path: &str) -> Option<&str> {
+    let mut path = path;
+    loop {
+        let shorter = path.trim_start_matches(['<', '&', '*', '(', '[', ' ']);
+        let shorter = ["mut ", "dyn ", "const "]
+            .iter()
+            .fold(shorter, |text, word| text.strip_prefix(word).unwrap_or(text));
+        if shorter == path {
+            break;
+        }
+        path = shorter;
+    }
+    let end = path.find(|c: char| !c.is_alphanumeric() && c != '_').unwrap_or(path.len());
+    (end > 0 && path[end..].starts_with("::")).then(|| &path[..end])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_is_filed_under_the_crate_that_had_to_write_it() {
+        for (function, expected) in [
+            ("app::router::dispatch", Some("app")),
+            ("<app::Thing as core::fmt::Debug>::fmt", Some("app")),
+            ("<&mut app::Thing as Iterator>::next", Some("app")),
+            ("<app::Thing>::new::{closure#0}", Some("app")),
+            ("<&str as core::fmt::Debug>::fmt", Some("core")),
+            ("<[u8; 4] as serde_core::ser::Serialize>::serialize", Some("serde_core")),
+            ("<fn(u8) -> bool as regex::Predicate>::test", Some("regex")),
+            ("<app::Map<fn(u8) -> u8> as core::ops::Index>::index", Some("app")),
+            ("memcpy", None),
+            ("GCC_except_table12", None),
+        ] {
+            assert_eq!(crate_of(function), expected, "{function}");
+        }
+    }
 }

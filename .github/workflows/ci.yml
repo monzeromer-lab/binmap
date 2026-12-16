@@ -268,3 +268,21 @@ jobs:
           for rule in web-whole-library-import web-polyfill-cost web-node-polyfill; do
             echo "$output" | grep -q "$rule" || { echo "::error::$rule did not fire"; exit 1; }
           done
+
+  replay:
+    name: Phase 4, following a crash back
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      # Without gdb the live tests pass by doing nothing.
+      - name: gdb
+        run: sudo apt-get update && sudo apt-get install -y gdb
+
+      - name: Recording tests
+        run: cargo test --release -p binmap-replay
+
+      - name: Phase 4 acceptance criterion
+        run: cargo run --release -p binmap-eval -- acceptance4

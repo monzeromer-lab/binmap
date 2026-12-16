@@ -38,6 +38,17 @@ fn bin_kind() -> String {
     "bin".to_string()
 }
 
+/// The target to show first: a program before a library, and one whose
+/// artifact can be read before one that can only be built.
+pub fn opens_on(targets: &[Target]) -> Option<&Target> {
+    use crate::capability::Capability;
+    targets
+        .iter()
+        .find(|target| target.kind == "bin" && target.capabilities.has(Capability::SizeAttribution))
+        .or_else(|| targets.iter().find(|t| t.capabilities.has(Capability::SizeAttribution)))
+        .or_else(|| targets.first())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]

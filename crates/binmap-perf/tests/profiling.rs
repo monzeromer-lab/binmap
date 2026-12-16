@@ -366,3 +366,38 @@ fn a_function_with_no_inlining_owns_itself() {
     let cold = attributed.hot.iter().find(|h| h.function == "app::cold").expect("cold");
     assert_eq!(cold.owner, "app::cold");
 }
+
+#[test]
+fn a_helper_inlined_into_two_callers_is_shared_between_them() {
+    // `Range::next` is inlined into every loop in a program. Giving all of its
+    // samples to one caller made that caller look hotter than it was and the
+    // other cooler, by an amount nothing on screen explained.
+    let shared = |address: u64| {
+        let at = |function: &str, inlined: bool| Location {
+            function: Some(function.into()),
+            file: Some("src/lib.rs".into()),
+            line: Some(1),
+            inlined,
+        };
+        let caller = if address == 0x1 { "app::one" } else { "app::two" };
+        Resolved { locations: vec![at("core::next", true), at(caller, false)] }
+    };
+    let attributed = attribute(&a_profile(&[(&[0x1], 30), (&[0x2], 70)]), shared);
+    assert_eq!(attributed.hot[0].self_samples, 100, "one helper, one row");
+    assert_eq!(attributed.by_owner(), [("app::two".to_string(), 70), ("app::one".to_string(), 30)]);
+}
+
+#[test]
+fn the_more_functions_are_compared_the_more_a_change_has_to_prove() {
+    // Two runs of the same WebFluent build, 300 functions each, reported three
+    // slowdowns. One comparison in twenty clears two standard errors by luck.
+    use binmap_core::profile::{Basis::Share, significant_delta};
+    let (before, after) = (5, 16);
+    assert_eq!(significant_delta(Share, before, 800, after, 800, 1), Some(11));
+    assert_eq!(significant_delta(Share, before, 800, after, 800, 300), None);
+    assert_eq!(
+        significant_delta(Share, before, 800, 60, 800, 300),
+        Some(55),
+        "a real one still shows"
+    );
+}

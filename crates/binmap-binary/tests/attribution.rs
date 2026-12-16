@@ -25,7 +25,7 @@ fn table(symbols: Vec<Symbol>) -> SymbolTable {
 fn a_generic_and_its_arguments_are_separated() {
     let origin = split("app::Router<hyper::Body>::dispatch");
     assert_eq!(origin.crate_name, "app");
-    assert_eq!(origin.generic_path, "app::Router");
+    assert_eq!(origin.generic_path, "app::Router::dispatch");
     assert_eq!(origin.arguments.as_deref(), Some("<hyper::Body>"));
 }
 
@@ -34,7 +34,7 @@ fn nested_generic_arguments_are_not_cut_in_the_middle() {
     // The naive `find('<')..find('>')` splits this at the inner bracket and
     // produces a grouping key that groups nothing.
     let origin = split("app::Cache<BTreeMap<String, Vec<u8>>>::get");
-    assert_eq!(origin.generic_path, "app::Cache");
+    assert_eq!(origin.generic_path, "app::Cache::get");
     assert_eq!(origin.arguments.as_deref(), Some("<BTreeMap<String, Vec<u8>>>"));
 }
 
@@ -203,7 +203,7 @@ fn instantiations_of_one_generic_are_grouped_with_their_aggregate_cost() {
     let tally = attribution
         .monomorphizations
         .iter()
-        .find(|m| m.generic_path == "app::Tally")
+        .find(|m| m.generic_path == "app::Tally::describe")
         .expect("three instantiations were grouped");
 
     assert_eq!(tally.instantiations, 3);
@@ -212,6 +212,46 @@ fn instantiations_of_one_generic_are_grouped_with_their_aggregate_cost() {
     assert_eq!(tally.arguments[0].1, 1800);
     // Collapsing keeps the largest, so that is what cannot be saved.
     assert_eq!(tally.collapsible_bytes(), 1200 + 900);
+}
+
+#[test]
+fn two_methods_of_one_generic_type_are_not_two_copies_of_anything() {
+    let methods = table(vec![
+        symbol("app::Router<app::A>::get", "_R1", 500, ".text"),
+        symbol("app::Router<app::B>::set", "_R2", 500, ".text"),
+    ]);
+    let attribution = attribute(&methods, &["app".to_string()]);
+    assert!(attribution.monomorphizations.is_empty(), "{:?}", attribution.monomorphizations);
+
+    let both = split("app::Router<app::A>::map::<u8>");
+    assert_eq!(both.generic_path, "app::Router::map");
+    assert_eq!(both.arguments.as_deref(), Some("<app::A><u8>"));
+}
+
+#[test]
+fn the_map_has_every_byte_once_and_files_it_under_who_wrote_it() {
+    use binmap_core::attribution::Owner;
+    let own = ["app".to_string()];
+    let mut symbols = a_realistic_table().symbols;
+    symbols.push(symbol("<app::Tally as core::fmt::Debug>::fmt", "_R9", 70, ".text"));
+    symbols.push(symbol("<&str as core::fmt::Debug>::fmt", "_R10", 30, ".text"));
+    symbols.push(symbol("core::ptr::drop_glue::<app::Session>", "_R11", 50, ".text"));
+    symbols.push(symbol("anything", "_R12", 900, ".eh_frame"));
+    let table = table(symbols);
+    let regions = attribute(&table, &own).regions;
+
+    assert_eq!(regions.iter().map(|r| r.bytes).sum::<u64>(), table.total_bytes());
+    let region =
+        |name: &str| regions.iter().find(|r| r.name == name).unwrap_or_else(|| panic!("{name}"));
+    // Formatting, by cost. Still theirs to edit.
+    assert_eq!(region("app").bytes, 1200 + 1800 + 900 + 400 + 70);
+    assert_eq!(region("app").owner, Owner::Yours);
+    assert_eq!(region("app").largest[0], ("app::Tally::describe".to_string(), 3900));
+    assert_eq!(region("core").owner, Owner::Std);
+    assert_eq!(region("drop code").bytes, 50);
+    assert_eq!(region("unwind tables").owner, Owner::Compiler);
+    assert_eq!(region("serde_json").owner, Owner::Dependency);
+    assert!(!regions.iter().any(|r| r.name.contains('&')), "`&str` is not a crate");
 }
 
 #[test]
@@ -234,7 +274,7 @@ fn monomorphizations_are_ranked_by_what_they_cost_in_total() {
         symbol("app::Large<u16>::f", "_R6", 5000, ".text"),
     ]);
     let attribution = attribute(&mixed, &["app".to_string()]);
-    assert_eq!(attribution.monomorphizations[0].generic_path, "app::Large");
+    assert_eq!(attribution.monomorphizations[0].generic_path, "app::Large::f");
     assert!(attribution.monomorphizations[0].instantiations < 4);
 }
 
@@ -270,4 +310,21 @@ fn an_empty_table_attributes_nothing_and_does_not_panic() {
     assert_eq!(attribution.attributed_bytes, 0);
     assert!(attribution.crates.is_empty());
     assert!(attribution.monomorphizations.is_empty());
+}
+
+#[test]
+fn a_method_of_a_generic_type_groups_across_the_types_it_was_used_with() {
+    let a = split("<app::Table<(u8, app::K)>>::grow::<app::hash::<u8>::{closure#0}>");
+    let b = split("<app::Table<u16>>::grow::<app::hash::<u16>::{closure#0}>");
+    assert_eq!(a.generic_path, "app::Table::grow");
+    assert_eq!(a.generic_path, b.generic_path);
+    assert_ne!(a.arguments, b.arguments);
+    assert_eq!(a.crate_name, "app");
+
+    // Two things somebody wrote, not two copies of one.
+    let from_a = split("<app::Wrapper<u8> as core::convert::From<app::A>>::from");
+    let from_b = split("<app::Wrapper<u8> as core::convert::From<app::B>>::from");
+    assert_ne!(from_a.generic_path, from_b.generic_path);
+    assert_eq!(from_a.arguments, None);
+    assert_eq!(split("<app::Thing>::new").arguments, None);
 }

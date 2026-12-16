@@ -24,6 +24,21 @@ use binmap_core::evidence::EvidenceStore;
 use serde_json::json;
 use std::sync::Mutex;
 
+/// Answers every call, and records that it did.
+struct Answers<'a>(&'a binmap_core::evidence::EvidenceStore);
+
+impl binmap_agent::Tools for Answers<'_> {
+    fn call(&self, call: &binmap_agent::ToolCall) -> binmap_agent::ToolOutput {
+        let invocation = binmap_core::evidence::ToolInvocation::new(
+            call.tool.clone(),
+            [call.arguments.to_string()],
+        );
+        let text = "fmt: 412 bytes".to_string();
+        let evidence = self.0.complete(self.0.begin(invocation), text.clone(), 0);
+        binmap_agent::ToolOutput { text, evidence: Some(evidence), failed: false }
+    }
+}
+
 /// A backend that replies from a script and records what it was asked.
 struct Scripted {
     replies: Mutex<std::collections::VecDeque<CompletionResponse>>,
@@ -105,7 +120,7 @@ fn a_real_tool(registry: &Registry) -> String {
 fn a_tool_call_without_a_hypothesis_does_not_run() {
     // The control that matters. The model asks for a tool and states no
     // belief; the loop must refuse to run it and say why.
-    let registry = Registry::phase_one();
+    let registry = Registry::built_in();
     let tool = a_real_tool(&registry);
     let store = EvidenceStore::new();
     let mut gate = Gate::new();
@@ -121,6 +136,9 @@ fn a_tool_call_without_a_hypothesis_does_not_run() {
         registry: &registry,
         gate: &mut gate,
         store: &store,
+        tools: &Answers(&store),
+        on_event: None,
+        cancellation: Default::default(),
         config: AgentConfig::default(),
         tier: TrustTier::Observe,
     };
@@ -143,7 +161,7 @@ fn a_tool_call_without_a_hypothesis_does_not_run() {
 fn a_tool_call_with_a_hypothesis_does_run() {
     // The complement. A control that blocked everything would pass the test
     // above while making the loop useless.
-    let registry = Registry::phase_one();
+    let registry = Registry::built_in();
     let tool = a_real_tool(&registry);
     let store = EvidenceStore::new();
     let mut gate = Gate::new();
@@ -161,6 +179,9 @@ fn a_tool_call_with_a_hypothesis_does_run() {
         registry: &registry,
         gate: &mut gate,
         store: &store,
+        tools: &Answers(&store),
+        on_event: None,
+        cancellation: Default::default(),
         config: AgentConfig::default(),
         tier: TrustTier::Observe,
     };
@@ -186,7 +207,7 @@ fn a_tool_call_with_a_hypothesis_does_run() {
 
 #[test]
 fn a_hypothesis_is_not_required_when_it_is_turned_off() {
-    let registry = Registry::phase_one();
+    let registry = Registry::built_in();
     let tool = a_real_tool(&registry);
     let store = EvidenceStore::new();
     let mut gate = Gate::new();
@@ -197,6 +218,9 @@ fn a_hypothesis_is_not_required_when_it_is_turned_off() {
         registry: &registry,
         gate: &mut gate,
         store: &store,
+        tools: &Answers(&store),
+        on_event: None,
+        cancellation: Default::default(),
         config: AgentConfig { require_hypothesis: false, ..AgentConfig::default() },
         tier: TrustTier::Observe,
     };
@@ -216,7 +240,7 @@ fn a_hypothesis_is_not_required_when_it_is_turned_off() {
 fn running_out_of_steps_yields_the_best_hypothesis_marked_unverified() {
     // §8: "a partial answer honestly labelled is useful; a fabricated
     // confident answer is worse than nothing."
-    let registry = Registry::phase_one();
+    let registry = Registry::built_in();
     let tool = a_real_tool(&registry);
     let store = EvidenceStore::new();
     let mut gate = Gate::new();
@@ -241,6 +265,9 @@ fn running_out_of_steps_yields_the_best_hypothesis_marked_unverified() {
         registry: &registry,
         gate: &mut gate,
         store: &store,
+        tools: &Answers(&store),
+        on_event: None,
+        cancellation: Default::default(),
         config: AgentConfig { max_steps: 3, ..AgentConfig::default() },
         tier: TrustTier::Observe,
     };
@@ -268,7 +295,7 @@ fn running_out_of_steps_yields_the_best_hypothesis_marked_unverified() {
 fn a_concluded_session_has_no_unverified_hypothesis_left_over() {
     // The complement: a session that finished has its answer in `findings`,
     // cited. Reporting a leftover speculation too would double-count it.
-    let registry = Registry::phase_one();
+    let registry = Registry::built_in();
     let store = EvidenceStore::new();
     let mut gate = Gate::new();
 
@@ -280,6 +307,9 @@ fn a_concluded_session_has_no_unverified_hypothesis_left_over() {
         registry: &registry,
         gate: &mut gate,
         store: &store,
+        tools: &Answers(&store),
+        on_event: None,
+        cancellation: Default::default(),
         config: AgentConfig::default(),
         tier: TrustTier::Observe,
     };
@@ -293,7 +323,7 @@ fn a_concluded_session_has_no_unverified_hypothesis_left_over() {
 fn a_conclusion_citing_nothing_is_refused() {
     // The gate. A session that ran no tools has no evidence, so its conclusion
     // is ungrounded by construction — and must not become a finding.
-    let registry = Registry::phase_one();
+    let registry = Registry::built_in();
     let store = EvidenceStore::new();
     let mut gate = Gate::new();
 
@@ -306,6 +336,9 @@ fn a_conclusion_citing_nothing_is_refused() {
         registry: &registry,
         gate: &mut gate,
         store: &store,
+        tools: &Answers(&store),
+        on_event: None,
+        cancellation: Default::default(),
         config: AgentConfig::default(),
         tier: TrustTier::Observe,
     };
@@ -325,7 +358,7 @@ fn a_conclusion_citing_nothing_is_refused() {
 
 #[test]
 fn a_conclusion_citing_real_evidence_becomes_a_finding() {
-    let registry = Registry::phase_one();
+    let registry = Registry::built_in();
     let tool = a_real_tool(&registry);
     let store = EvidenceStore::new();
     let mut gate = Gate::new();
@@ -339,6 +372,9 @@ fn a_conclusion_citing_real_evidence_becomes_a_finding() {
         registry: &registry,
         gate: &mut gate,
         store: &store,
+        tools: &Answers(&store),
+        on_event: None,
+        cancellation: Default::default(),
         config: AgentConfig::default(),
         tier: TrustTier::Observe,
     };
@@ -356,7 +392,7 @@ fn a_conclusion_citing_real_evidence_becomes_a_finding() {
 fn a_backend_that_fails_leaves_a_transcript_rather_than_an_error() {
     // The transcript *is* the product here. An `Err` would throw away the
     // record of what went wrong, which is the one thing a user needs.
-    let registry = Registry::phase_one();
+    let registry = Registry::built_in();
     let store = EvidenceStore::new();
     let mut gate = Gate::new();
 
@@ -366,6 +402,9 @@ fn a_backend_that_fails_leaves_a_transcript_rather_than_an_error() {
         registry: &registry,
         gate: &mut gate,
         store: &store,
+        tools: &Answers(&store),
+        on_event: None,
+        cancellation: Default::default(),
         config: AgentConfig::default(),
         tier: TrustTier::Observe,
     };
@@ -386,7 +425,7 @@ fn a_backend_that_fails_leaves_a_transcript_rather_than_an_error() {
 fn a_session_against_the_null_backend_says_there_is_no_reasoner() {
     // The configuration the whole suite runs under. It must fail with a
     // sentence a user can act on, not an empty panel.
-    let registry = Registry::phase_one();
+    let registry = Registry::built_in();
     let store = EvidenceStore::new();
     let mut gate = Gate::new();
     let backend = binmap_agent::NullBackend::new();
@@ -396,6 +435,9 @@ fn a_session_against_the_null_backend_says_there_is_no_reasoner() {
         registry: &registry,
         gate: &mut gate,
         store: &store,
+        tools: &Answers(&store),
+        on_event: None,
+        cancellation: Default::default(),
         config: AgentConfig::default(),
         tier: TrustTier::Observe,
     };

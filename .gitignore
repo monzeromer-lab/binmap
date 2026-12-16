@@ -17,5 +17,7 @@ corpus/web-heavy/dist/
 # binary that produced them. `corpus/crasher/capture.sh` regenerates the pair.
 corpus/crasher/cores/
 corpus/crasher/target/
+corpus/culprit/cores/
+corpus/culprit/target/
 corpus/hotloop/target/
 corpus/web/profiles/

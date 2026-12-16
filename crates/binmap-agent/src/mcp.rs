@@ -24,8 +24,9 @@
 //!   claim it liked.
 
 use crate::registry::{Registry, ToolCall};
+pub use crate::registry::{ToolOutput, Tools};
 use binmap_core::config::TrustTier;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 /// The protocol version this server speaks.
@@ -55,27 +56,6 @@ pub mod code {
     /// refused. Distinguished so a client can tell "I asked wrongly" from "I
     /// am not allowed".
     pub const NOT_PERMITTED: i64 = -32000;
-}
-
-/// What a tool call returned.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ToolOutput {
-    pub text: String,
-    /// The identifier a claim may cite for this.
-    ///
-    /// Minted by the evidence store before the output was returned, like
-    /// everything else. An agent cannot invent one that survives the airlock.
-    pub evidence: Option<String>,
-    pub failed: bool,
-}
-
-/// What the server is willing to do on the caller's behalf.
-///
-/// Injected rather than reached for, so the protocol layer can be tested
-/// without an engine and so the server cannot widen its own reach.
-pub trait Tools {
-    /// Run a tool that has already been authorised.
-    fn call(&self, call: &ToolCall) -> ToolOutput;
 }
 
 /// One MCP session.
@@ -197,7 +177,8 @@ impl<'a> Server<'a> {
             // prose to cite correctly.
             "content": [{"type": "text", "text": output.text}],
             "isError": output.failed,
-            "_meta": {"binmap/evidence": output.evidence},
+            // Nothing to cite in a call that found nothing.
+            "_meta": {"binmap/evidence": output.evidence.filter(|_| !output.failed)},
         }))
     }
 }

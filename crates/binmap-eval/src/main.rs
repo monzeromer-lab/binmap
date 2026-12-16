@@ -13,7 +13,7 @@
 use binmap_build::engine::BinmapEngine;
 use binmap_build::sweep::SweepState;
 use binmap_core::config::ProjectConfig;
-use binmap_core::event::{Cancellation, EngineEvent, EventSink, RunId};
+use binmap_core::event::{Cancellation, EngineEvent, EventSink};
 use binmap_core::evidence::ToolInvocation;
 use binmap_core::facade::{Engine, ProbeStatus, Request};
 use binmap_session::SessionStore;
@@ -43,6 +43,12 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Print what is worth doing about a target, in order, from what earlier
+    /// runs measured. Measures nothing itself unless told to.
+    Todo(TodoOptions),
+    /// Print the map the app draws: every area of the program, through one
+    /// lens. Measures nothing.
+    Map(MapOptions),
     /// Check the environment and report what is missing, with the exact fix.
     Doctor(Options),
     /// List the targets this project offers and what Binmap can do with each.
@@ -88,6 +94,25 @@ enum Command {
     /// Injects regressions into a program with a known hot function and checks
     /// the responsible one is identified in the top three.
     Acceptance3(Acceptance3Options),
+    /// Profile a target through the engine, as the Perf view does.
+    ///
+    /// Samples a running program and compares it with the last session's
+    /// profile if there is one.
+    Profile(ProfileOptions),
+    /// Record a target until it crashes, and follow the value that did it back
+    /// to the line that set it (Phase 4).
+    Replay(ReplayOptions),
+    /// Load a built page in Chrome several times, and say what the time went
+    /// on.
+    ///
+    /// A measurement and not a gate: it fails only where `[load] limit-ms` or
+    /// `--limit-ms` says what is too long.
+    Load(LoadOptions),
+    /// Measure Phase 4's acceptance criterion.
+    ///
+    /// Twenty injected bugs: the root-cause line named within forty steps for
+    /// at least 60%.
+    Acceptance4(Acceptance4Options),
     /// Read a V8 CPU profile and map it back to TypeScript.
     V8(V8Options),
     /// Read an ILC dependency graph and say why an item is in the binary.
@@ -110,6 +135,44 @@ enum Command {
 }
 
 #[derive(Args, Debug, Clone)]
+struct MapOptions {
+    #[command(flatten)]
+    open: Options,
+    /// What to colour it by: size, time, crash or change.
+    #[arg(long, default_value = "size")]
+    lens: String,
+    /// Say everything known about one area instead.
+    #[arg(long)]
+    area: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+struct TodoOptions {
+    #[command(flatten)]
+    open: Options,
+    /// Answer every question on the list that can be answered unattended:
+    /// size, speed, and the crash dumps found beside the project.
+    #[arg(long)]
+    check: bool,
+    /// Go on with a sweep that was stopped before every build was tried.
+    #[arg(long)]
+    carry_on: bool,
+    /// Print every command behind what is shown, with how it ended.
+    #[arg(long)]
+    log: bool,
+    /// Compare later measurements with the current ones.
+    #[arg(long)]
+    rebase: bool,
+    /// Write this measured configuration into Cargo.toml, as the app's Apply
+    /// does. Only ever point this at a throwaway copy.
+    #[arg(long)]
+    apply: Option<String>,
+    /// Take the last applied configuration back out.
+    #[arg(long, conflicts_with = "apply")]
+    undo: bool,
+}
+
+#[derive(Args, Debug, Clone)]
 struct Acceptance2Options {
     /// The crasher corpus, holding `cores/` and the built binary.
     #[arg(default_value = "corpus/crasher")]
@@ -125,6 +188,67 @@ struct Acceptance3Options {
     /// noise, at the cost of a slower run.
     #[arg(long, default_value = "6")]
     seconds: u64,
+}
+
+#[derive(Args, Debug, Clone)]
+struct ProfileOptions {
+    #[command(flatten)]
+    open: Options,
+    /// How long to sample for. Overrides `[perf] seconds` in binmap.toml.
+    #[arg(long)]
+    seconds: Option<u32>,
+    /// Show the physical call tree instead of the one with inlining undone.
+    #[arg(long)]
+    physical: bool,
+    /// Make this the profile later ones are compared with.
+    #[arg(long)]
+    rebase: bool,
+    /// Passed to the program. Overrides `[perf] arguments` in binmap.toml.
+    #[arg(last = true)]
+    arguments: Vec<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+struct ReplayOptions {
+    #[command(flatten)]
+    open: Options,
+    /// Passed to the program. Overrides `[replay] arguments` in binmap.toml.
+    #[arg(last = true)]
+    arguments: Vec<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+struct LoadOptions {
+    #[command(flatten)]
+    open: Options,
+    /// The built site, from the project root. Otherwise where the bundler
+    /// puts it.
+    #[arg(long)]
+    folder: Option<PathBuf>,
+    /// Which page of it.
+    #[arg(long)]
+    page: Option<String>,
+    /// slow-4g, fast-4g or local.
+    #[arg(long)]
+    network: Option<String>,
+    /// How many times slower to make the processor.
+    #[arg(long)]
+    cpu: Option<u32>,
+    #[arg(long)]
+    loads: Option<usize>,
+    /// Fail when the page clearly takes longer than this.
+    #[arg(long)]
+    limit_ms: Option<u32>,
+}
+
+#[derive(Args, Debug, Clone)]
+struct Acceptance4Options {
+    /// The corpus of injected bugs.
+    #[arg(default_value = "corpus/culprit")]
+    root: PathBuf,
+    /// Print every step of the searches that missed.
+    #[arg(long)]
+    steps: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -253,6 +377,8 @@ mod tests;
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match &cli.command {
+        Command::Todo(options) => todo(options),
+        Command::Map(options) => map(options),
         Command::Doctor(options) => doctor(options),
         Command::Targets(options) => targets(options),
         Command::Sweep(options) => sweep(options),
@@ -268,6 +394,10 @@ fn main() -> ExitCode {
         Command::Mcp(options) => mcp(options),
         Command::Acceptance2(options) => acceptance_phase_two(options),
         Command::Acceptance3(options) => acceptance_phase_three(options),
+        Command::Profile(options) => profile(options),
+        Command::Replay(options) => replay(options),
+        Command::Load(options) => load(options),
+        Command::Acceptance4(options) => acceptance_phase_four(options),
         Command::V8(options) => v8(options),
         Command::Ready(options) => ready(options),
         Command::Dgml(options) => dgml(options),
@@ -379,7 +509,7 @@ fn size(options: &Options) -> Result<bool, String> {
         .map_err(|error| error.to_string())?;
     events.wait();
 
-    let Some(attribution) = engine.attribution() else {
+    let Some(attribution) = engine.attribution(&target.id) else {
         // Exiting nonzero with nothing on stderr leaves the reader guessing.
         // If the run failed, that reason is the answer; if it somehow did not,
         // say that instead of printing an empty report.
@@ -425,6 +555,14 @@ fn size(options: &Options) -> Result<bool, String> {
 }
 
 fn open(options: &Options) -> Result<BinmapEngine, String> {
+    open_with(options, |_| {})
+}
+
+/// Open a project, with the command line's settings over `binmap.toml`'s.
+fn open_with(
+    options: &Options,
+    overrides: impl FnOnce(&mut ProjectConfig),
+) -> Result<BinmapEngine, String> {
     let mut config = ProjectConfig::new(&options.root);
     if let Some(jobs) = options.jobs {
         config.parallelism = jobs.max(1);
@@ -433,7 +571,500 @@ fn open(options: &Options) -> Result<BinmapEngine, String> {
     // an easier standard than the application.
     let gates = GatePlan::new(ToolInvocation::new("cargo", ["build", "--release", "--quiet"]))
         .testing_with(ToolInvocation::new("cargo", ["test", "--release", "--quiet"]));
-    BinmapEngine::open(config, gates).map_err(|error| error.to_string())
+    BinmapEngine::open_overriding(config, gates, overrides).map_err(|error| error.to_string())
+}
+
+/// The target an analysis should run on.
+///
+/// Says which targets there are and why none qualifies. "No target can" sends
+/// the reader looking for a setting.
+fn choose(
+    engine: &BinmapEngine,
+    wanted: Option<&str>,
+    needs: binmap_core::Capability,
+) -> Result<binmap_core::Target, String> {
+    let targets = engine.targets().map_err(|error| error.to_string())?;
+    let found = match wanted {
+        Some(wanted) => targets.iter().find(|target| target.id == wanted),
+        None => targets.iter().find(|target| target.capabilities.has(needs)),
+    };
+    found.cloned().ok_or_else(|| {
+        let offered: Vec<String> =
+            targets.iter().map(|target| format!("{} ({})", target.id, target.kind)).collect();
+        match wanted {
+            Some(wanted) => {
+                format!("no target `{wanted}` here. This project offers: {}", offered.join(", "))
+            }
+            None => {
+                format!("nothing here offers {needs}. This project offers: {}", offered.join(", "))
+            }
+        }
+    })
+}
+
+/// Start a request and wait for its terminal event.
+fn run_to_end(engine: &BinmapEngine, request: Request) -> Result<(), String> {
+    let events = Arc::new(Printer::new());
+    engine.start(request, events.clone()).map_err(|error| error.to_string())?;
+    events.wait();
+    match events.failure() {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Record a crash and follow it back (`F4.1`–`F4.5`).
+fn replay(options: &ReplayOptions) -> Result<bool, String> {
+    let engine = open_with(&options.open, |config| {
+        if !options.arguments.is_empty() {
+            config.replay.arguments = Some(options.arguments.clone());
+        }
+    })?;
+    let target =
+        choose(&engine, options.open.target.as_deref(), binmap_core::Capability::ReplayDebugging)?;
+    run_to_end(&engine, Request::Replay { target: target.id.clone() })?;
+    let report = engine.replay(&target.id).ok_or("the run finished and left no recording")?;
+    println!("\n  ran    {}", report.command);
+    println!("  with   {}, {} instructions recorded", report.recorder, report.instructions);
+    println!("  ended  {}\n", report.ended);
+    print_moments(&report);
+    println!("\nhow it was followed:");
+    for step in &report.steps {
+        println!("  {step}");
+    }
+    Ok(true)
+}
+
+fn load(options: &LoadOptions) -> Result<bool, String> {
+    use binmap_core::load::{Network, Spread, milliseconds};
+    use binmap_core::worklist::bytes;
+
+    let network = match &options.network {
+        None => None,
+        Some(name) => Some(
+            Network::ALL
+                .into_iter()
+                .find(|network| network.name() == name)
+                .ok_or_else(|| format!("`{name}` is not slow-4g, fast-4g or local"))?,
+        ),
+    };
+    let engine = open_with(&options.open, |config| {
+        let load = &mut config.load;
+        load.folder = options.folder.clone().or(load.folder.take());
+        load.page = options.page.clone().unwrap_or_else(|| load.page.clone());
+        load.network = network.unwrap_or(load.network);
+        load.cpu = options.cpu.unwrap_or(load.cpu).max(1);
+        load.loads = options.loads.unwrap_or(load.loads).max(5);
+        load.limit_ms = options.limit_ms.or(load.limit_ms);
+    })?;
+    let target =
+        choose(&engine, options.open.target.as_deref(), binmap_core::Capability::LoadTime)?;
+    run_to_end(&engine, Request::Load { target: target.id.clone() })?;
+    let report = engine.load(&target.id).ok_or("the run finished and measured nothing")?;
+    let spread = |time: &Spread| {
+        format!("{:>8} ±{:<8}", milliseconds(time.median), milliseconds(time.half()))
+    };
+
+    println!("\n  {}  {}", report.page, report.conditions());
+    println!("  {}", report.browser);
+    let until = if report.shows_content { "shows its content" } else { "has loaded" };
+    println!("  {} until it {until}\n", spread(&report.until).trim());
+    for part in &report.phases {
+        let share = report.share(part.time.median) * 100.0;
+        println!("  {:<20} {} {share:>3.0}%", part.phase.label(), spread(&part.time));
+    }
+    println!(
+        "\n  {:<44} {:>9} {:>10} {:>10} {:>10}",
+        "file", "bytes", "on its own", "compile", "run"
+    );
+    for file in &report.files {
+        println!(
+            "  {:<44} {:>9} {:>10} {:>10} {:>10}{}",
+            truncate(&file.path, 44),
+            bytes(file.bytes),
+            report.milliseconds_for(file.bytes).map(milliseconds).unwrap_or_default(),
+            milliseconds(file.parse_and_compile.median),
+            milliseconds(file.run.median),
+            if file.first { "" } else { "  later" }
+        );
+    }
+    println!("\n  varied by {:.1}% between loads", report.noise() * 100.0);
+    for case in engine.worklist(&target.id).cases {
+        for fact in case.facts.iter().skip(1) {
+            println!("  {}", fact.statement);
+        }
+    }
+    Ok(report.is_too_slow() != Some(true))
+}
+
+fn print_moments(report: &binmap_core::replay::ReplayReport) {
+    for moment in &report.moments {
+        println!(
+            "  {:<8} {:>9}  {}:{}  {} = {}",
+            moment.kind.label(),
+            moment.at,
+            moment.file,
+            moment.line,
+            moment.function,
+            moment.value
+        );
+        for (name, value) in &moment.variables {
+            println!("             {name} = {value}");
+        }
+    }
+    if let Some(cause) = report.cause() {
+        println!("  {}", report.origin.describe(&cause.value));
+    }
+}
+
+/// Phase 4: on twenty injected bugs, the root-cause line is located within a
+/// forty-step budget for at least 60%.
+fn acceptance_phase_four(options: &Acceptance4Options) -> Result<bool, String> {
+    let root = options
+        .root
+        .canonicalize()
+        .map_err(|error| format!("could not open {}: {error}", options.root.display()))?;
+    let source = std::fs::read_to_string(root.join("src/main.rs"))
+        .map_err(|error| format!("could not read the corpus's source: {error}"))?;
+    // The line to find for each bug, read out of the source's own markers.
+    let bugs: Vec<(&str, u32)> = source
+        .lines()
+        .zip(1..)
+        .filter(|(line, _)| !line.starts_with("//!"))
+        .filter_map(|(line, number)| Some((line.split_once("// cause: ")?.1.trim(), number)))
+        .collect();
+    if bugs.len() < 20 {
+        return Err(format!("the criterion needs twenty injected bugs; here are {}", bugs.len()));
+    }
+    let built = std::process::Command::new("cargo")
+        .args(["build", "--release", "--quiet"])
+        .current_dir(&root)
+        .status()
+        .map_err(|error| format!("could not run cargo: {error}"))?;
+    if !built.success() {
+        return Err("the corpus did not build".into());
+    }
+
+    let (mut named, mut on_the_way) = (0, 0);
+    for (bug, line) in &bugs {
+        let found = binmap_replay::explain(
+            &binmap_replay::Run {
+                target: "culprit".into(),
+                program: root.join("target/release/culprit"),
+                arguments: vec![bug.to_string()],
+                directory: root.clone(),
+                root: root.clone(),
+                limit: std::time::Duration::from_secs(120),
+            },
+            Cancellation::new(),
+            &mut |_| {},
+        );
+        let report = match found {
+            Ok(report) => report,
+            Err(error) => {
+                println!("  failed  {bug:<18} {error}");
+                continue;
+            }
+        };
+        let answer = report.cause().map(|cause| cause.line);
+        let seen = report.moments.iter().any(|moment| moment.line == *line);
+        named += usize::from(answer == Some(*line));
+        on_the_way += usize::from(seen);
+        println!(
+            "  {:<7} {bug:<18} line {line}, named {}, in {} steps",
+            match (answer == Some(*line), seen) {
+                (true, _) => "found",
+                (false, true) => "passed",
+                (false, false) => "missed",
+            },
+            answer.map_or("none".into(), |line| line.to_string()),
+            report.steps.len(),
+        );
+        if options.steps && answer != Some(*line) {
+            print_moments(&report);
+            for step in &report.steps {
+                println!("      {step}");
+            }
+        }
+    }
+
+    let share = named as f64 / bugs.len() as f64;
+    println!(
+        "\n  the line named is the cause in {named} of {} ({:.0}%)",
+        bugs.len(),
+        share * 100.0
+    );
+    println!("  the cause is somewhere on the way in {on_the_way} of {}", bugs.len());
+    println!("  the criterion is 60% named, within {} steps", binmap_replay::trace::STEPS);
+    Ok(share >= 0.6)
+}
+
+/// Profile a target (`F3.1`–`F3.4`).
+fn profile(options: &ProfileOptions) -> Result<bool, String> {
+    let engine = open_with(&options.open, |config| {
+        if let Some(seconds) = options.seconds {
+            config.perf.seconds = seconds.max(1);
+        }
+        if !options.arguments.is_empty() {
+            config.perf.arguments = options.arguments.clone();
+        }
+    })?;
+    let target = choose(
+        &engine,
+        options.open.target.as_deref(),
+        binmap_core::Capability::PerformanceAttribution,
+    )?;
+    engine.restore_session(&target.id).map_err(|error| error.to_string())?;
+    run_to_end(&engine, Request::Profile { target: target.id.clone() })?;
+    let report = engine.profile(&target.id).ok_or("the run finished and left no profile")?;
+
+    println!("\n{}", report.describe());
+    println!("  ran    {}", report.command);
+    println!("  built  {}", report.build);
+    for caveat in report.caveats() {
+        println!("  ! {caveat}");
+    }
+
+    println!("\nwhere your time goes, counting what was inlined:");
+    for (function, samples) in report.owners.iter().take(12) {
+        println!(
+            "  {:>5.1}% ±{:<4.1} {function}",
+            report.share(*samples) * 100.0,
+            report.margin(*samples) * 100.0
+        );
+    }
+
+    println!("\ncall tree, {}:", if options.physical { "physical" } else { "inlining undone" });
+    for frame in report.graph(!options.physical) {
+        if report.share(frame.samples) >= 0.02 && frame.depth <= 24 {
+            println!(
+                "  {:>5.1}%  {}{}{}",
+                report.share(frame.samples) * 100.0,
+                "  ".repeat(frame.depth),
+                frame.function,
+                if frame.inlined { "  (inlined)" } else { "" }
+            );
+        }
+    }
+
+    if let Some(listing) = report.first_of_yours().and_then(|hot| report.listing(&hot.function)) {
+        println!("\n{} in {}", listing.function, listing.file);
+        if let Some(reason) = &listing.unavailable {
+            println!("  ! {reason}");
+        }
+        for line in &listing.lines {
+            let share = if line.samples > 0 {
+                format!("{:>5.1}%", report.share(line.samples) * 100.0)
+            } else {
+                "      ".into()
+            };
+            println!("  {share} {:>5}  {}", line.number, line.text);
+        }
+    }
+
+    if let Some(comparison) = &report.comparison {
+        println!("\nagainst a profile of {} samples:", comparison.baseline_samples);
+        println!("  {}", comparison.basis.describe());
+        let mut any = false;
+        for change in comparison.significant() {
+            any = true;
+            println!(
+                "  {:>5.1}% → {:>5.1}%  {}",
+                report.share_before(change.before) * 100.0,
+                report.share(change.after) * 100.0,
+                change.function
+            );
+        }
+        if !any {
+            println!("  nothing changed by more than sampling error");
+        }
+    }
+
+    println!("\nnot measured:");
+    for missing in &report.unmeasured {
+        println!("  {}", missing.metric);
+    }
+    if let Some(first) = report.unmeasured.first() {
+        println!("  {}", first.because);
+    }
+
+    if options.rebase {
+        engine.rebase(&target.id);
+        println!("\nlater profiles will be compared with this one.");
+    }
+    if let Some(path) = &options.open.export {
+        println!("\n{}", engine.export(&target, path).map_err(|error| error.to_string())?);
+    }
+    Ok(true)
+}
+
+fn todo(options: &TodoOptions) -> Result<bool, String> {
+    use binmap_core::worklist::{Group, Question};
+
+    let engine = open(&options.open)?;
+    let target = &opening_target(&engine, &options.open)?;
+    engine.restore(&target.id).map_err(|error| error.to_string())?;
+
+    if options.check {
+        for question in engine.worklist(&target.id).unchecked {
+            let target = target.id.clone();
+            let request = match question {
+                Question::Size => Request::AttributeSize { target },
+                Question::Speed => Request::Profile { target },
+                Question::Crash => match engine.cores().into_iter().next() {
+                    Some(core) => Request::AnalyseCrash { target, core },
+                    None => continue,
+                },
+                // Minutes of builds: `sweep` is there for whoever wants it.
+                Question::Load => Request::Load { target },
+                Question::Settings => continue,
+            };
+            run_to_end(&engine, request)?;
+        }
+    }
+    if options.carry_on {
+        let run = engine.holdings(&target.id).unfinished.ok_or(
+            "every sweep of this target was finished, so there is nothing to carry on with",
+        )?;
+        run_to_end(&engine, Request::ResumeSweep { run })?;
+    }
+    if let Some(wanted) = &options.apply {
+        let sweeps = engine.sweeps();
+        let measured = sweeps
+            .iter()
+            .flat_map(|sweep| &sweep.measured)
+            .find(|measured| &measured.id == wanted)
+            .ok_or_else(|| format!("no measured configuration `{wanted}`"))?;
+        let mut configuration = binmap_core::configuration::BuildConfiguration::default();
+        configuration.apply_settings(&measured.settings);
+        let proposal = engine
+            .propose_configuration(&target.id, &configuration)
+            .map_err(|error| error.to_string())?;
+        println!("{}", proposal.diff);
+        engine.set_trust_tier(binmap_core::config::TrustTier::Tune);
+        run_to_end(&engine, Request::Apply { proposal: proposal.id })?;
+    }
+    if options.undo {
+        engine.set_trust_tier(binmap_core::config::TrustTier::Tune);
+        run_to_end(&engine, Request::Undo)?;
+    }
+
+    let list = engine.worklist(&target.id);
+    println!("{}\n  {}\n", target.id, list.headline);
+    for score in &list.scores {
+        println!("  {:<10} {:<14} {}", score.label, score.value, score.note);
+    }
+    for moved in list.faster_or_slower.iter().chain(&list.bigger_or_smaller) {
+        println!("  {:>14}  {}", moved.change, moved.name);
+    }
+    for group in Group::ALL {
+        let mut cases = list.cases.iter().filter(|case| case.group == group).peekable();
+        if cases.peek().is_some() {
+            println!("\n{}", group.label());
+        }
+        for case in cases {
+            println!("  {:<12} {}", case.figure, case.title);
+            println!("               {} · {}", case.unit, case.proof.label());
+            println!("               costs: {}", case.cost);
+            for fact in &case.facts {
+                println!("               {} {}", fact.provenance.glyph(), fact.statement);
+            }
+            println!("               [{}]", case.id);
+        }
+    }
+    if !list.unchecked.is_empty() {
+        println!("\nNot checked yet");
+    }
+    for question in &list.unchecked {
+        println!("  {:<32} {}", question.title(), question.price());
+    }
+
+    if options.log {
+        println!("\nEverything that was run");
+        for record in engine.log() {
+            println!("  {:>4}  {}", record.exit_code, record.invocation.command_line());
+        }
+    }
+    if options.rebase && engine.rebase(&target.id) {
+        println!("\nlater measurements will be compared with these.");
+    }
+    if let Some(path) = &options.open.export {
+        println!("\n{}", engine.export(target, path).map_err(|error| error.to_string())?);
+    }
+    Ok(true)
+}
+
+/// The target asked for, or the one the application opens on.
+fn opening_target(
+    engine: &BinmapEngine,
+    options: &Options,
+) -> Result<binmap_core::traits::Target, String> {
+    let targets = engine.targets().map_err(|error| error.to_string())?;
+    match &options.target {
+        Some(wanted) => targets
+            .into_iter()
+            .find(|target| &target.id == wanted)
+            .ok_or_else(|| format!("no target `{wanted}` here")),
+        None => binmap_core::traits::opens_on(&targets)
+            .cloned()
+            .ok_or_else(|| "this project offers nothing to analyse".into()),
+    }
+}
+
+fn map(options: &MapOptions) -> Result<bool, String> {
+    use binmap_core::attribution::Owner;
+    use binmap_core::map::{Lens, caveat, cells, details, questions};
+
+    let lens = Lens::ALL
+        .into_iter()
+        .find(|lens| lens.label().eq_ignore_ascii_case(&options.lens))
+        .ok_or_else(|| format!("`{}` is not size, time, crash or change", options.lens))?;
+    let engine = open(&options.open)?;
+    let target = opening_target(&engine, &options.open)?;
+    engine.restore(&target.id).map_err(|error| error.to_string())?;
+
+    let held = engine.holdings(&target.id);
+    let readings = held.readings();
+    if readings.attribution.is_none() {
+        return Err(format!("{} has not been measured. Run `size` first", target.id));
+    }
+    if let Some(missing) = lens.missing(&readings) {
+        return Err(missing.into());
+    }
+    let list = engine.worklist(&target.id);
+    if let Some(area) = &options.area {
+        for detail in details(Some(area), &readings) {
+            println!("  {:<20} {}", detail.label, detail.value);
+        }
+        for asked in questions(Some(area), &list, &readings) {
+            println!("\n  {}\n    {}\n    [{}]", asked.question, asked.answer, asked.case);
+        }
+        return Ok(true);
+    }
+
+    println!("{}. {}.", target.id, lens.key());
+    let cells = cells(lens, &readings);
+    for owner in Owner::ALL {
+        let mine: Vec<_> = cells.iter().filter(|cell| cell.owner == owner).collect();
+        let total: u64 = mine.iter().map(|cell| cell.bytes).sum();
+        println!("\n{} {}", owner.label(), binmap_core::worklist::bytes(total));
+        for cell in mine.iter().take(12) {
+            let filled = "█".repeat((cell.heat * 10.0).round() as usize);
+            println!(
+                "  {:<24} {:>9}  {:<12} {filled}",
+                cell.name,
+                binmap_core::worklist::bytes(cell.bytes),
+                if lens == Lens::Size { "" } else { &cell.figure },
+            );
+        }
+        if mine.len() > 12 {
+            println!("  and {} smaller", mine.len() - 12);
+        }
+    }
+    if let Some(caveat) = caveat(lens, &readings) {
+        println!("\n{caveat}.");
+    }
+    Ok(true)
 }
 
 fn doctor(options: &Options) -> Result<bool, String> {
@@ -507,15 +1138,13 @@ impl Printer {
 
 impl EventSink for Printer {
     fn emit(&self, event: EngineEvent) {
-        if event.is_terminal() {
-            self.done.store(true, Ordering::SeqCst);
-        }
+        let terminal = event.is_terminal();
         match event {
             EngineEvent::Started { description, total, .. } => {
                 println!(
                     "started: {description}{}",
                     match total {
-                        Some(total) => format!(" ({total} configurations)"),
+                        Some(total) => format!(" ({total} steps)"),
                         None => String::new(),
                     }
                 );
@@ -546,6 +1175,11 @@ impl EventSink for Printer {
                 *self.failure.lock().expect("printer failure poisoned") = Some(error);
             }
         }
+        // Last. The waiting thread reads the failure as soon as this is set,
+        // and setting it first let a failed run be read as a successful one.
+        if terminal {
+            self.done.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -560,7 +1194,11 @@ fn run_sweep(engine: &BinmapEngine, options: &Options) -> Result<(SweepState, St
         None => targets.first().cloned().ok_or("this project has no targets Binmap can measure")?,
     };
 
-    let run = RunId("eval-0001".into());
+    // What cannot be read is set aside, and a new sweep does not need it.
+    if let Err(error) = engine.restore(&target.id) {
+        eprintln!("{error}");
+    }
+    let run = engine.mint_run();
     let printer = Printer::new();
     engine.sweep_blocking(run.clone(), &target, &printer, &Cancellation::new());
     // A failed run is not a run with no results to report: it is a failure,
@@ -766,7 +1404,7 @@ fn acceptance_phase_one(options: &Options) -> Result<bool, String> {
             }
 
             let attribution = engine
-                .attribution()
+                .attribution(&target.id)
                 .ok_or("the attribution finished without producing a result")?;
 
             println!("\ntop generics by aggregate cost:");
@@ -1262,7 +1900,6 @@ fn crash(options: &CrashOptions) -> Result<bool, String> {
 fn mcp(options: &McpOptions) -> Result<bool, String> {
     use binmap_agent::mcp;
     use binmap_core::config::TrustTier;
-    use binmap_core::evidence::ToolInvocation;
 
     let tier = match options.tier.to_lowercase().as_str() {
         "observe" => TrustTier::Observe,
@@ -1277,33 +1914,16 @@ fn mcp(options: &McpOptions) -> Result<bool, String> {
     };
 
     let engine = open(&options.open)?;
-    let registry = binmap_agent::Registry::phase_one();
+    let registry = binmap_agent::Registry::built_in();
 
-    /// Tools backed by the engine's evidence store.
-    struct EngineTools<'a> {
-        store: &'a binmap_core::evidence::EvidenceStore,
-    }
-
-    impl mcp::Tools for EngineTools<'_> {
-        fn call(&self, call: &binmap_agent::registry::ToolCall) -> mcp::ToolOutput {
-            // Evidence before output, as everywhere else: the record is
-            // written first so nothing can cite a call that was never
-            // recorded.
-            let pending = self.store.begin(ToolInvocation::new(
-                format!("mcp:{}", call.tool),
-                [call.arguments.to_string()],
-            ));
-            let text = format!(
-                "`{}` is registered and was authorised. Phase 2 exposes its schema over MCP; \
-                 the analysis behind it is reached through orchestration.",
-                call.tool
-            );
-            let evidence = self.store.complete(pending, text.clone(), 0);
-            mcp::ToolOutput { text, evidence: Some(evidence.to_string()), failed: false }
-        }
-    }
-
-    let tools = EngineTools { store: engine.evidence_store() };
+    let target =
+        choose(&engine, options.open.target.as_deref(), binmap_core::Capability::SizeAttribution)
+            .or_else(|_| {
+            let load = binmap_core::Capability::LoadTime;
+            choose(&engine, options.open.target.as_deref(), load)
+        })?;
+    engine.restore_session(&target.id).map_err(|error| error.to_string())?;
+    let tools = binmap_build::engine::Measured::of(&engine, &target);
     let mut server = mcp::Server::new(&registry, &tools, tier);
 
     // stdout is the protocol channel, so nothing else may write to it. Every
@@ -1489,6 +2109,7 @@ fn acceptance_phase_two(options: &Acceptance2Options) -> Result<bool, String> {
 fn acceptance_phase_three(options: &Acceptance3Options) -> Result<bool, String> {
     use binmap_perf::attribute::attribute;
     use binmap_perf::flame::compare;
+    use binmap_perf::resolve::Resolver;
     use binmap_perf::sampler::{Plan, profile_with};
 
     let program = options.root.join("target/release/hotloop");
@@ -1505,31 +2126,6 @@ fn acceptance_phase_three(options: &Acceptance3Options) -> Result<bool, String> 
         duration: std::time::Duration::from_secs(options.seconds),
     };
 
-    // Resolve addresses through the modules a profile reports, which is the
-    // same layer the crash analyser uses.
-    let resolve_with = |modules: &binmap_crash::modules::Modules,
-                        profile: &binmap_perf::sample::Profile| {
-        let mut by_module: std::collections::BTreeMap<String, Vec<u64>> = Default::default();
-        for stack in profile.stacks.keys() {
-            for address in &stack.addresses {
-                if let Some((module, link)) = modules
-                    .containing(*address)
-                    .and_then(|module| module.to_link_time(*address).map(|l| (module, l)))
-                {
-                    by_module.entry(module.path.clone()).or_default().push(link);
-                }
-            }
-        }
-        by_module
-            .iter()
-            .filter_map(|(module, addresses)| {
-                binmap_crash::symbolize::Symbolizer::load(std::path::Path::new(module), addresses)
-                    .ok()
-                    .map(|symbolizer| (module.clone(), symbolizer))
-            })
-            .collect::<std::collections::BTreeMap<String, _>>()
-    };
-
     println!("baseline profile ({}s)...", options.seconds);
     let (baseline, baseline_modules) =
         profile_with(&program, &[], &[], plan).map_err(|error| error.to_string())?;
@@ -1542,14 +2138,8 @@ fn acceptance_phase_three(options: &Acceptance3Options) -> Result<bool, String> 
         ));
     }
 
-    let baseline_symbolizers = resolve_with(&baseline_modules, &baseline);
-    let baseline_attributed = attribute(&baseline, |address| {
-        baseline_modules
-            .containing(address)
-            .and_then(|module| module.to_link_time(address).map(|l| (module.path.clone(), l)))
-            .and_then(|(path, link)| baseline_symbolizers.get(&path).map(|s| s.resolve(link)))
-            .unwrap_or_default()
-    });
+    let baseline_resolver = Resolver::for_profile(&baseline, &baseline_modules);
+    let baseline_attributed = attribute(&baseline, |address| baseline_resolver.resolve(address));
 
     // Each worker, made slower by a factor that puts the change well over the
     // criterion's 10%.
@@ -1568,14 +2158,8 @@ fn acceptance_phase_three(options: &Acceptance3Options) -> Result<bool, String> 
 
             let (regressed, modules) = profile_with(&program, &[], &environment, plan)
                 .map_err(|error| error.to_string())?;
-            let symbolizers = resolve_with(&modules, &regressed);
-            let attributed = attribute(&regressed, |address| {
-                modules
-                    .containing(address)
-                    .and_then(|m| m.to_link_time(address).map(|l| (m.path.clone(), l)))
-                    .and_then(|(path, link)| symbolizers.get(&path).map(|s| s.resolve(link)))
-                    .unwrap_or_default()
-            });
+            let resolver = Resolver::for_profile(&regressed, &modules);
+            let attributed = attribute(&regressed, |address| resolver.resolve(address));
 
             let changes = compare(&baseline, &regressed, &baseline_attributed, &attributed);
 
@@ -1690,14 +2274,17 @@ fn ready(options: &Options) -> Result<bool, String> {
     );
 
     println!("\nreplay:");
-    let replay = binmap_replay::readiness();
-    println!("  {}", replay.describe().replace('\n', "\n  "));
+    let recorder = binmap_replay::session::version();
+    println!("  {}", recorder.as_deref().unwrap_or("gdb is not installed, and it is the recorder"));
+    println!("  rr, which is faster and not used yet:");
+    let rr = binmap_replay::readiness();
+    println!("    {}", rr.describe().replace('\n', "\n    "));
 
     // Not a failure: a machine that cannot record is a normal machine, and
     // every other analysis in this product works on it.
     println!(
         "\nrecording is {}available on this machine.",
-        if replay.can_record() { "" } else { "not " }
+        if recorder.is_some() { "" } else { "not " }
     );
     Ok(true)
 }

@@ -18,10 +18,11 @@ use crate::backend::{
     CompletionRequest, CompletionResponse, FinishReason, Message, ModelBackend, Usage,
 };
 use crate::gate::{Claim, Gate};
-use crate::registry::Registry;
+use crate::registry::{Registry, Tools};
 use binmap_core::config::TrustTier;
 use binmap_core::error::Result;
-use binmap_core::evidence::{EvidenceId, EvidenceStore, ToolInvocation};
+use binmap_core::event::Cancellation;
+use binmap_core::evidence::{EvidenceId, EvidenceStore};
 use binmap_core::finding::{Confidence, Finding, FindingKind, Provenance};
 use binmap_core::transcript::{CallStatus, Origin, StopReason, Transcript, TranscriptEvent};
 use serde::{Deserialize, Serialize};
@@ -194,11 +195,25 @@ pub struct Session<'a> {
     /// it refused could not be one.
     pub gate: &'a mut Gate,
     pub store: &'a EvidenceStore,
+    /// What answers a call, once it has been authorised.
+    pub tools: &'a dyn Tools,
     pub config: AgentConfig,
     pub tier: TrustTier,
+    /// Told of each entry as it is written, so a reader can watch.
+    pub on_event: Option<&'a dyn Fn(&TranscriptEvent)>,
+    /// Looked at between steps. A model that is already thinking is not
+    /// interrupted; what it says next is dropped.
+    pub cancellation: Cancellation,
 }
 
 impl Session<'_> {
+    fn note(&self, transcript: &mut Transcript, event: TranscriptEvent) {
+        if let Some(tell) = self.on_event {
+            tell(&event);
+        }
+        transcript.push(event);
+    }
+
     /// Run until the model concludes or the budget runs out.
     ///
     /// Never returns `Err` for a model that misbehaved: that is a transcript
@@ -214,14 +229,20 @@ impl Session<'_> {
         // Only what this session recorded may be cited.
         let mut minted: Vec<EvidenceId> = Vec::new();
 
-        transcript.push(TranscriptEvent::Started {
-            reasoner: self.backend.id().to_string(),
-            origin: Origin::Native,
-        });
+        self.note(
+            &mut transcript,
+            TranscriptEvent::Started {
+                reasoner: self.backend.id().to_string(),
+                origin: Origin::Native,
+            },
+        );
 
         let mut messages = vec![Message::system(self.system_prompt()), Message::user(question)];
 
         let stop_reason = loop {
+            if self.cancellation.is_cancelled() {
+                break StopReason::Cancelled;
+            }
             if let Some(limit) = spend.exceeded(&self.config, started.elapsed()) {
                 break StopReason::BudgetExhausted { limit };
             }
@@ -237,6 +258,9 @@ impl Session<'_> {
                 Ok(response) => response,
                 Err(error) => break StopReason::Failed { error: error.to_string() },
             };
+            if self.cancellation.is_cancelled() {
+                break StopReason::Cancelled;
+            }
             spend.usage += response.usage;
             if let Some(cost) = self
                 .backend
@@ -247,28 +271,34 @@ impl Session<'_> {
             }
 
             if let Some(reasoning) = &response.reasoning {
-                transcript.push(TranscriptEvent::Thought {
-                    text: reasoning.clone(),
-                    origin: Origin::Native,
-                });
+                self.note(
+                    &mut transcript,
+                    TranscriptEvent::Thought { text: reasoning.clone(), origin: Origin::Native },
+                );
             }
 
             // Step 1: the hypothesis, before any tool runs.
             let hypothesis = parse_hypothesis(&response.content);
             if let Some(found) = &hypothesis {
                 last_hypothesis = Some(found.belief.clone());
-                transcript.push(TranscriptEvent::Hypothesis {
-                    step: spend.steps,
-                    belief: found.belief.clone(),
-                    refuted_by: found.refuted_by.clone(),
-                });
+                self.note(
+                    &mut transcript,
+                    TranscriptEvent::Hypothesis {
+                        step: spend.steps,
+                        belief: found.belief.clone(),
+                        refuted_by: found.refuted_by.clone(),
+                    },
+                );
             }
 
             if !response.content.trim().is_empty() {
-                transcript.push(TranscriptEvent::Message {
-                    text: response.content.clone(),
-                    origin: Origin::Native,
-                });
+                self.note(
+                    &mut transcript,
+                    TranscriptEvent::Message {
+                        text: response.content.clone(),
+                        origin: Origin::Native,
+                    },
+                );
             }
 
             if self.config.require_hypothesis && hypothesis.is_none() && !response.calls.is_empty()
@@ -301,42 +331,41 @@ impl Session<'_> {
             // Steps 2 and 3: run what it asked for, recording evidence.
             messages.push(Message::assistant(response.content.clone()));
             for identified in &response.calls {
-                transcript.push(TranscriptEvent::ToolCall {
-                    id: identified.id.clone(),
-                    tool: identified.call.tool.clone(),
-                    arguments: identified.call.arguments.clone(),
-                    origin: Origin::Native,
-                });
+                self.note(
+                    &mut transcript,
+                    TranscriptEvent::ToolCall {
+                        id: identified.id.clone(),
+                        tool: identified.call.tool.clone(),
+                        arguments: identified.call.arguments.clone(),
+                        origin: Origin::Native,
+                    },
+                );
 
                 let (status, summary) = match self.registry.authorize(&identified.call, self.tier) {
                     Ok(_) => {
-                        // Evidence before output, as everywhere else: the
-                        // record is written first so nothing can cite a call
-                        // that was never recorded.
-                        let pending = self.store.begin(ToolInvocation::new(
-                            format!("agent:{}", identified.call.tool),
-                            [identified.call.arguments.to_string()],
-                        ));
-                        let output = format!(
-                            "`{}` is registered and was authorised at the {} tier. Phase 1 \
-                             exposes its schema to the loop; the analysis behind it is reached \
-                             through orchestration, which is Phase 2's wiring.",
-                            identified.call.tool,
-                            self.tier.label()
-                        );
-                        let evidence = self.store.complete(pending, output.clone(), 0);
-                        minted.push(evidence);
-                        (CallStatus::Succeeded, output)
+                        let output = self.tools.call(&identified.call);
+                        match output.evidence {
+                            // A call that found nothing supports no claim.
+                            Some(evidence) if !output.failed => {
+                                let text = format!("[evidence {evidence}]\n{}", output.text);
+                                minted.push(evidence);
+                                (CallStatus::Succeeded, text)
+                            }
+                            _ => (CallStatus::Failed, output.text),
+                        }
                     }
                     Err(error) => (CallStatus::Failed, error.to_string()),
                 };
 
-                transcript.push(TranscriptEvent::ToolResult {
-                    id: identified.id.clone(),
-                    status,
-                    summary: summary.clone(),
-                    evidence: None,
-                });
+                self.note(
+                    &mut transcript,
+                    TranscriptEvent::ToolResult {
+                        id: identified.id.clone(),
+                        status,
+                        summary: summary.clone(),
+                        evidence: None,
+                    },
+                );
                 messages.push(Message::tool(identified.id.clone(), summary));
             }
 
@@ -357,11 +386,14 @@ impl Session<'_> {
             _ => last_hypothesis.clone(),
         };
 
-        transcript.push(TranscriptEvent::Finished {
-            reason: stop_reason.clone(),
-            steps: spend.steps,
-            elapsed: started.elapsed(),
-        });
+        self.note(
+            &mut transcript,
+            TranscriptEvent::Finished {
+                reason: stop_reason.clone(),
+                steps: spend.steps,
+                elapsed: started.elapsed(),
+            },
+        );
 
         SessionOutcome {
             transcript,
@@ -402,7 +434,9 @@ impl Session<'_> {
     /// present prose as a finding.
     fn system_prompt(&self) -> String {
         format!(
-            "You are analysing a compiled binary's size with {} read-only tools. Work in steps.\n\
+            "You are analysing a compiled program with {} read-only tools. They return what was \
+             already measured; one that says something was not measured cannot be made to. Work \
+             in steps.\n\
              \n\
              Every step, before calling any tool, write exactly two lines:\n\
              Hypothesis: <what you believe>\n\
@@ -455,17 +489,23 @@ impl Session<'_> {
         let provenance = Provenance::InferredNatively { model: self.backend.id().to_string() };
         match self.gate.admit(claim, provenance, self.store) {
             Ok(finding) => {
-                transcript.push(TranscriptEvent::ClaimAccepted {
-                    claim: statement,
-                    finding: finding.id().to_string(),
-                });
+                self.note(
+                    transcript,
+                    TranscriptEvent::ClaimAccepted {
+                        claim: statement,
+                        finding: finding.id().to_string(),
+                    },
+                );
                 findings.push(finding);
             }
             Err(rejection) => {
-                transcript.push(TranscriptEvent::ClaimRejected {
-                    claim: statement,
-                    reason: rejection.describe(),
-                });
+                self.note(
+                    transcript,
+                    TranscriptEvent::ClaimRejected {
+                        claim: statement,
+                        reason: rejection.describe(),
+                    },
+                );
             }
         }
     }

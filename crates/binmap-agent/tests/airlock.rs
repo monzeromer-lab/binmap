@@ -30,7 +30,7 @@ impl Tools for StoreBacked<'_> {
             self.store.begin(ToolInvocation::new(format!("mcp:{}", call.tool), ["--".to_string()]));
         let text = format!("ran {}", call.tool);
         let evidence = self.store.complete(pending, text.clone(), 0);
-        ToolOutput { text, evidence: Some(evidence.to_string()), failed: false }
+        ToolOutput { text, evidence: Some(evidence), failed: false }
     }
 }
 
@@ -42,7 +42,7 @@ fn request(method: &str, params: serde_json::Value, id: Option<i64>) -> Request 
 /// Everything an external agent would do: connect, call a tool, keep the
 /// identifier it was given.
 fn an_external_session(store: &EvidenceStore, calls: usize) -> Vec<EvidenceId> {
-    let registry = Registry::phase_one();
+    let registry = Registry::built_in();
     let tools = StoreBacked { store };
     let mut server = Server::new(&registry, &tools, TrustTier::Observe);
     server.handle(&request("initialize", json!({}), Some(1)));

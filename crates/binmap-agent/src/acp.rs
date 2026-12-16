@@ -19,10 +19,9 @@
 //!   visible warning, not a permission prompt". A prompt would make it the
 //!   user's mistake to click through.
 //!
-//! The protocol types come from `agent-client-protocol-schema`, the official
-//! crate's type half. The transport is ours because the engine is blocking
-//! everywhere else; the types are the part that drifts with the protocol, and
-//! those are not hand-rolled.
+//! Both the messages and the transport are ours, read as JSON by field name,
+//! because the engine is blocking everywhere else. The cost is that nothing
+//! but the tests notices when the protocol changes.
 
 use binmap_core::config::TrustTier;
 use binmap_core::transcript::{Origin, TranscriptEvent};

@@ -437,3 +437,15 @@ fn an_address_is_attributed_to_the_module_that_owns_it() {
     // And an address in nothing is in nothing.
     assert!(modules.containing(0x10).is_none());
 }
+
+/// The kernel's note of the command ends after 79 bytes, and a path alone can
+/// be longer than that. Run again without its last argument, a program does
+/// not crash, or crashes of something else.
+#[test]
+fn what_the_program_was_given_is_read_whole() {
+    let Some((core, ..)) = segv() else { return };
+    let dump = CoreDump::parse(&core).expect("a real core parses");
+    let [program, argument] = dump.arguments.as_slice() else { panic!("{:?}", dump.arguments) };
+    assert!(program.ends_with("crasher"), "{program}");
+    assert_eq!(argument, "null_write");
+}

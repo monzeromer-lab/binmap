@@ -1,87 +1,75 @@
-//! A fake engine, for driving the interface without building anything.
+//! A scripted engine, for driving the interface without building anything.
 //!
-//! DESIGN-GUI §8 asks for "view state against a fake `Engine` returning
-//! scripted `EngineEvent`s", and this is it. Everything it returns is
-//! scripted, so a test can put the interface into a state that would otherwise
-//! take a ninety-six configuration sweep to reach.
-//!
-//! It is real enough to be worth trusting: findings come out of a real
-//! `EvidenceStore` through the real `Finding::new`, so a test cannot
-//! accidentally assert against a claim the product could never construct.
+//! It answers with whatever a test put in it, so a state that would take a
+//! ninety-six build sweep to reach is one line.
 
+use binmap_core::attribution::{Attribution, Owner, Region};
 use binmap_core::config::TrustTier;
 use binmap_core::configuration::BuildConfiguration;
+use binmap_core::crash::{CrashReport, Grounding};
 use binmap_core::event::{Cancellation, EngineEvent, EventSink, RunId};
-use binmap_core::evidence::{Evidence, EvidenceStore, ToolInvocation};
+use binmap_core::evidence::Evidence;
 use binmap_core::facade::{
     Engine, Measurement, Probe, ProbeStatus, Proposal, Request, SweepSummary,
 };
-use binmap_core::finding::{Confidence, Finding, FindingDraft, FindingKind, Impact, Provenance};
+use binmap_core::finding::Finding;
 use binmap_core::gate::{Gate, GateOutcome, GateResult, VerificationReport};
+use binmap_core::load::{LoadReport, Network, Phase, PhaseTime, Spread};
+use binmap_core::reasoner::Reasoner;
+use binmap_core::replay::{Moment, MomentKind, Origin, ReplayReport};
 use binmap_core::traits::{Target, TargetFamily};
 use binmap_core::{Capabilities, Capability};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-/// An engine that measures nothing and answers everything.
-pub struct ScriptedEngine {
-    store: EvidenceStore,
-    targets: Vec<Target>,
-    probes: Vec<Probe>,
-    findings: Mutex<Vec<Finding>>,
-    sweeps: Mutex<Vec<SweepSummary>>,
-    tier: Mutex<TrustTier>,
-    /// What every `start` will emit, in order.
-    script: Mutex<Vec<EngineEvent>>,
-    /// Recorded so a test can assert a run was actually requested.
-    pub started: Mutex<Vec<Request>>,
-    pub restores: Mutex<Vec<String>>,
-    pub exports: Mutex<Vec<String>>,
-    benchmark: Option<String>,
-    attribution: Mutex<Option<binmap_core::attribution::Attribution>>,
-    /// What the picker is offered. Empty means only the deterministic choice,
-    /// which is what an engine with no model layer has.
-    reasoners: Vec<binmap_core::reasoner::Reasoner>,
+/// What a test can change while the interface is holding the engine.
+#[derive(Default)]
+struct Held {
+    attribution: Option<Attribution>,
+    earlier: Option<Attribution>,
+    crash: Option<CrashReport>,
+    sweeps: Vec<SweepSummary>,
+    /// What the next crash analysis will find.
+    next_crash: Option<CrashReport>,
+    /// What the next recording will find.
+    next_load: Option<LoadReport>,
+    load: Option<LoadReport>,
+    next_replay: Option<ReplayReport>,
+    replay: Option<ReplayReport>,
+    tier: TrustTier,
+    applied: Option<String>,
 }
 
-impl Default for ScriptedEngine {
-    fn default() -> Self {
-        Self::new()
-    }
+#[derive(Default)]
+pub struct ScriptedEngine {
+    targets: Vec<Target>,
+    probes: Vec<Probe>,
+    cores: Vec<PathBuf>,
+    /// Besides the choice of none, which is always offered.
+    reasoners: Vec<Reasoner>,
+    held: Mutex<Held>,
+    /// Emitted by every `start`. Empty means the run starts and stays running.
+    script: Mutex<Vec<EngineEvent>>,
+    pub started: Mutex<Vec<Request>>,
+    pub restored: Mutex<Vec<String>>,
+    pub exported: Mutex<Vec<String>>,
 }
 
 impl ScriptedEngine {
     pub fn new() -> Self {
-        Self {
-            store: EvidenceStore::new(),
-            targets: Vec::new(),
-            probes: Vec::new(),
-            findings: Mutex::new(Vec::new()),
-            sweeps: Mutex::new(Vec::new()),
-            tier: Mutex::new(TrustTier::default()),
-            script: Mutex::new(Vec::new()),
-            started: Mutex::new(Vec::new()),
-            restores: Mutex::new(Vec::new()),
-            exports: Mutex::new(Vec::new()),
-            benchmark: None,
-            attribution: Mutex::new(None),
-            reasoners: Vec::new(),
-        }
+        Self::default()
     }
 
-    /// Offer a reasoner to the picker.
-    pub fn with_reasoner(mut self, reasoner: binmap_core::reasoner::Reasoner) -> Self {
-        self.reasoners.push(reasoner);
-        self
+    fn held(&self) -> std::sync::MutexGuard<'_, Held> {
+        self.held.lock().expect("a test panicked while holding the engine")
     }
 
-    /// A target that can only be swept — Phase 0's real shape, and the one
-    /// that makes the nav rail's capability filtering observable.
-    pub fn with_target(mut self, id: &str, capabilities: &[Capability]) -> Self {
+    pub fn with_target(mut self, id: &str, kind: &str, capabilities: &[Capability]) -> Self {
         self.targets.push(Target {
             id: id.to_string(),
             name: id.rsplit("::").next().unwrap_or(id).to_string(),
             family: TargetFamily::Rust,
-            kind: "bin".to_string(),
+            kind: kind.to_string(),
             package: id.split("::").next().unwrap_or(id).to_string(),
             manifest: "Cargo.toml".into(),
             capabilities: capabilities.iter().copied().collect::<Capabilities>(),
@@ -89,94 +77,197 @@ impl ScriptedEngine {
         self
     }
 
-    /// Declare a benchmark, so runtime becomes an objective.
-    pub fn with_benchmark(mut self, command: &str) -> Self {
-        self.benchmark = Some(command.to_string());
-        self
-    }
-
     pub fn with_probe(mut self, name: &str, status: ProbeStatus) -> Self {
         self.probes.push(match status {
-            ProbeStatus::Present => Probe::present("Rust target", name, "present"),
-            other => Probe::needs("Rust target", name, other, "missing", "cargo install it")
-                .with_action("Re-check"),
+            ProbeStatus::Present => Probe::present("Rust", name, "present"),
+            other => Probe::needs("Rust", name, other, "missing", "cargo install it"),
         });
         self
     }
 
-    /// Record a tool invocation and return the identifier a finding may cite.
-    ///
-    /// Named `record` rather than `evidence` so it does not shadow the trait's
-    /// `Engine::evidence`, which answers a different question.
-    pub fn record(&self, tool: &str, output: &str) -> binmap_core::EvidenceId {
-        let pending = self.store.begin(ToolInvocation::new(tool, ["--scripted"]));
-        self.store.complete(pending, output, 0)
-    }
-
-    /// A grounded finding, built the only way findings can be built.
-    pub fn with_finding(self, id: &str, kind: FindingKind, title: &str) -> Self {
-        let evidence = self.record("cargo", "scripted output");
-        let finding = Finding::new(
-            FindingDraft::new(id, kind, title)
-                .cite(evidence)
-                .detail("scripted")
-                .impact(Impact::size(-1024))
-                .confidence(Confidence::Certain)
-                .provenance(Provenance::Measured),
-            &self.store,
-        )
-        .expect("a scripted finding is grounded");
-        self.findings.lock().expect("poisoned").push(finding);
+    pub fn with_core(mut self, path: &str) -> Self {
+        self.cores.push(path.into());
         self
     }
 
-    /// A sweep with `passing` configurations that passed and `rejected` that
-    /// did not, the first passing one on the frontier.
+    pub fn with_reasoner(mut self, reasoner: Reasoner) -> Self {
+        self.reasoners.push(reasoner);
+        self
+    }
+
+    pub fn with_sizes(self, regions: &[(&str, Owner, u64)]) -> Self {
+        self.held().attribution = Some(sizes(regions));
+        self
+    }
+
+    pub fn with_earlier_sizes(self, regions: &[(&str, Owner, u64)]) -> Self {
+        self.held().earlier = Some(sizes(regions));
+        self
+    }
+
+    /// A crash that an analysis will find, once asked for.
+    pub fn finding_crash(self, crash: CrashReport) -> Self {
+        self.held().next_crash = Some(crash);
+        self
+    }
+
+    pub fn finding_load(self, load: LoadReport) -> Self {
+        self.held().next_load = Some(load);
+        self
+    }
+
+    pub fn finding_cause(self, replay: ReplayReport) -> Self {
+        self.held().next_replay = Some(replay);
+        self
+    }
+
+    /// A sweep with `passing` builds that passed, each smaller than the one
+    /// before it, and then `rejected` smaller ones that did not.
     pub fn with_sweep(self, target: &str, passing: usize, rejected: usize) -> Self {
-        let mut measured = Vec::new();
-        for index in 0..(passing + rejected) {
-            let ok = index < passing;
-            let report = VerificationReport {
-                candidate: format!("cfg-{index}"),
-                outcomes: vec![
-                    GateOutcome::new(Gate::Builds, GateResult::Passed, "builds"),
-                    GateOutcome::new(
-                        Gate::TestsPass,
-                        if ok { GateResult::Passed } else { GateResult::Failed },
-                        if ok { "the suite passes" } else { "failures:" },
-                    ),
-                ],
-            };
-            measured.push(Measurement {
-                id: format!("cfg-{index}"),
-                flags: format!("opt-level={index}"),
-                settings: vec![("opt-level".into(), index.to_string())],
-                size_bytes: Some(1_000_000 - index as u64 * 1_000),
-                size_delta: Some(-(index as i64) * 1_000),
+        let measured = (0..passing + rejected).map(|index| {
+            let passed = index < passing;
+            let result = if passed { GateResult::Passed } else { GateResult::Failed };
+            let size = 900_000 - index as u64 * 100_000;
+            Measurement {
+                id: format!("build-{index}"),
+                flags: String::new(),
+                settings: vec![("codegen-units".into(), (index + 1).to_string())],
+                size_bytes: Some(size),
+                size_delta: Some(size as i64 - 1_000_000),
                 runtime_nanos: None,
                 build_time_nanos: None,
-                gates: report,
-                on_frontier: index == 0,
+                gates: VerificationReport {
+                    candidate: format!("build-{index}"),
+                    outcomes: vec![
+                        GateOutcome::new(Gate::Builds, GateResult::Passed, "it builds"),
+                        GateOutcome::new(Gate::TestsPass, result, "the tests"),
+                    ],
+                },
+                on_frontier: passed && index + 1 == passing,
                 built: true,
-            });
-        }
-
-        self.sweeps.lock().expect("poisoned").push(SweepSummary {
+            }
+        });
+        let sweep = SweepSummary {
             run: RunId("scripted".into()),
             target: target.to_string(),
             baseline_bytes: Some(1_000_000),
-            noise_floor: Some(0.009),
-            noise_floor_samples: 40,
-            measured,
+            noise_floor: None,
+            noise_floor_samples: 0,
+            measured: measured.collect(),
             complete: true,
-        });
+        };
+        self.held().sweeps.push(sweep);
         self
     }
 
-    /// What `start` will emit.
-    pub fn scripting(self, events: Vec<EngineEvent>) -> Self {
-        *self.script.lock().expect("poisoned") = events;
+    /// What every `start` will emit from now on.
+    pub fn script(&self, events: Vec<EngineEvent>) {
+        *self.script.lock().expect("a test panicked while scripting") = events;
+    }
+
+    /// Every `start` runs to its end at once.
+    pub fn finishing(self) -> Self {
+        self.script(vec![started(None), finished("Done.")]);
         self
+    }
+}
+
+pub fn run() -> RunId {
+    RunId("scripted".into())
+}
+
+pub fn started(total: Option<usize>) -> EngineEvent {
+    EngineEvent::Started { run: run(), description: "Building".into(), total }
+}
+
+pub fn finished(summary: &str) -> EngineEvent {
+    EngineEvent::Finished { run: run(), summary: summary.into() }
+}
+
+fn sizes(regions: &[(&str, Owner, u64)]) -> Attribution {
+    Attribution {
+        crates: Vec::new(),
+        drivers: Vec::new(),
+        regions: regions
+            .iter()
+            .map(|(name, owner, bytes)| Region {
+                name: name.to_string(),
+                owner: *owner,
+                bytes: *bytes,
+                largest: Vec::new(),
+            })
+            .collect(),
+        monomorphizations: Vec::new(),
+        attributed_bytes: regions.iter().map(|(_, _, bytes)| bytes).sum(),
+        inferred_fraction: 0.0,
+        generic_arguments_available: true,
+    }
+}
+
+/// A page that took two seconds, three quarters of it downloading.
+pub fn load() -> LoadReport {
+    let part =
+        |phase, median| PhaseTime { phase, time: Spread { median, low: median, high: median } };
+    LoadReport {
+        page: "/".into(),
+        stand_in: None,
+        browser: "Chrome".into(),
+        network: Network::Slow4g,
+        cpu: 4.0,
+        loads: 9,
+        until: Spread { median: 2_000.0, low: 1_990.0, high: 2_010.0 },
+        shows_content: true,
+        phases: vec![part(Phase::Download, 1_500.0), part(Phase::RunScript, 500.0)],
+        files: Vec::new(),
+        elsewhere: Vec::new(),
+        limit_ms: None,
+    }
+}
+
+/// A value set in `src/parse.rs:4`, passed on, and fatal in `src/main.rs:12`.
+pub fn replay() -> ReplayReport {
+    let moment = |at, kind, file: &str, line| Moment {
+        at,
+        kind,
+        value: "64".into(),
+        function: "app::run".into(),
+        file: file.into(),
+        line,
+        variables: vec![("length".into(), "64".into())],
+    };
+    ReplayReport {
+        target: "app".into(),
+        command: "app".into(),
+        recorder: "gdb 17.1".into(),
+        ended: "SIGSEGV, segmentation fault".into(),
+        instructions: 900,
+        moments: vec![
+            moment(100, MomentKind::Written, "src/parse.rs", 4),
+            moment(400, MomentKind::Read, "src/main.rs", 9),
+            moment(900, MomentKind::Crashed, "src/main.rs", 12),
+        ],
+        origin: Origin::Constant,
+        steps: vec!["crashed at `mov rax, [rcx]` with 64".into()],
+    }
+}
+
+/// A crash in `entries`, innermost first.
+pub fn crash(entries: Vec<binmap_core::crash::StackEntry>) -> CrashReport {
+    CrashReport {
+        title: "Null pointer read".into(),
+        what_to_look_at: "The pointer read on this line.".into(),
+        provenance: Grounding {
+            binary_matches: true,
+            correspondence: "The build ids match.".into(),
+            bias_corroborated: true,
+            resolved: entries.len(),
+            total: entries.len(),
+            incomplete_because: None,
+        },
+        entries,
+        pid: 7,
+        signal: 11,
+        ran: Vec::new(),
     }
 }
 
@@ -189,11 +280,9 @@ impl Engine for ScriptedEngine {
         self.probes.clone()
     }
 
-    fn reasoners(&self) -> Vec<binmap_core::reasoner::Reasoner> {
-        // Always with "None" last, as the real table does: §9.1 lists the
-        // deterministic choice beside the others rather than hiding it.
+    fn reasoners(&self) -> Vec<Reasoner> {
         let mut offered = self.reasoners.clone();
-        offered.push(binmap_core::reasoner::Reasoner::none());
+        offered.push(Reasoner::none());
         offered
     }
 
@@ -202,74 +291,112 @@ impl Engine for ScriptedEngine {
         request: Request,
         events: Arc<dyn EventSink>,
     ) -> binmap_core::Result<(RunId, Cancellation)> {
-        self.started.lock().expect("poisoned").push(request);
-        let run = RunId("scripted".into());
-        for event in self.script.lock().expect("poisoned").iter() {
+        match &request {
+            Request::AnalyseCrash { .. } => {
+                let mut held = self.held();
+                held.crash = held.next_crash.take();
+            }
+            Request::Replay { .. } => {
+                let mut held = self.held();
+                held.replay = held.next_replay.take();
+            }
+            Request::Load { .. } => {
+                let mut held = self.held();
+                held.load = held.next_load.take();
+            }
+            Request::Apply { proposal } => {
+                self.held().applied = Some(proposal.clone());
+            }
+            Request::Undo => self.held().applied = None,
+            _ => {}
+        }
+        self.started.lock().expect("a test panicked").push(request);
+        for event in self.script.lock().expect("a test panicked").iter() {
             events.emit(event.clone());
         }
-        Ok((run, Cancellation::new()))
+        Ok((run(), Cancellation::new()))
     }
 
     fn findings(&self) -> Vec<Finding> {
-        self.findings.lock().expect("poisoned").clone()
+        Vec::new()
     }
 
-    fn evidence(&self, finding: &str) -> Vec<Evidence> {
-        self.findings
-            .lock()
-            .expect("poisoned")
-            .iter()
-            .find(|f| f.id() == finding)
-            .map(|f| f.evidence().iter().filter_map(|id| self.store.get(id)).collect())
-            .unwrap_or_default()
+    fn evidence(&self, _: &str) -> Vec<Evidence> {
+        Vec::new()
     }
 
     fn proposals(&self) -> Vec<Proposal> {
         Vec::new()
     }
 
-    fn export_session(&self, target: &str) -> binmap_core::Result<(std::path::PathBuf, String)> {
-        self.exports.lock().expect("poisoned").push(target.to_string());
-        Ok((
-            std::path::PathBuf::from(format!("/scripted/{target}.export.binmap.json")),
-            "Redacted: 3 × home directory paths.".to_string(),
-        ))
+    fn cores(&self) -> Vec<PathBuf> {
+        self.cores.clone()
+    }
+
+    fn own_crates(&self) -> Vec<String> {
+        self.targets.iter().map(|target| target.package.clone()).collect()
+    }
+
+    fn undoable(&self) -> Option<String> {
+        self.held().applied.clone()
+    }
+
+    fn crash(&self, _: &str) -> Option<CrashReport> {
+        self.held().crash.clone()
+    }
+
+    fn load(&self, _: &str) -> Option<LoadReport> {
+        self.held().load.clone()
+    }
+
+    fn replay(&self, _: &str) -> Option<ReplayReport> {
+        self.held().replay.clone()
+    }
+
+    fn export_session(&self, target: &str) -> binmap_core::Result<(PathBuf, String)> {
+        self.exported.lock().expect("a test panicked").push(target.to_string());
+        Ok(("/scripted/export.json".into(), "Redacted: 3 home folder paths.".into()))
     }
 
     fn benchmark_command(&self) -> Option<String> {
-        self.benchmark.clone()
+        None
     }
 
-    fn restore_session(&self, target: &str) -> usize {
-        self.restores.lock().expect("poisoned").push(target.to_string());
-        0
+    fn restore_session(&self, target: &str) -> binmap_core::Result<usize> {
+        self.restored.lock().expect("a test panicked").push(target.to_string());
+        Ok(0)
     }
 
-    fn attribution(&self) -> Option<binmap_core::attribution::Attribution> {
-        self.attribution.lock().expect("poisoned").clone()
+    fn attribution(&self, _: &str) -> Option<Attribution> {
+        self.held().attribution.clone()
+    }
+
+    fn earlier_attribution(&self, _: &str) -> Option<Attribution> {
+        self.held().earlier.clone()
     }
 
     fn sweeps(&self) -> Vec<SweepSummary> {
-        self.sweeps.lock().expect("poisoned").clone()
+        self.held().sweeps.clone()
     }
 
     fn trust_tier(&self) -> TrustTier {
-        *self.tier.lock().expect("poisoned")
+        self.held().tier
     }
 
     fn set_trust_tier(&self, tier: TrustTier) {
-        *self.tier.lock().expect("poisoned") = tier;
+        self.held().tier = tier;
     }
 
     fn propose_configuration(
         &self,
+        _: &str,
         configuration: &BuildConfiguration,
     ) -> binmap_core::Result<Proposal> {
         Ok(Proposal {
             id: format!("apply-{}", configuration.name()),
             finding: String::new(),
             summary: "scripted".into(),
-            diff: String::new(),
+            diff: format!("+{}", configuration.describe()),
             writes: Vec::new(),
         })
     }

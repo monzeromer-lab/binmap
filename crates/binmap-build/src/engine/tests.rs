@@ -132,7 +132,7 @@ fn a_proposal_shows_the_diff_without_writing_anything() {
         opt_level: Some(binmap_core::config::OptLevel::Size),
         ..Default::default()
     };
-    let proposal = engine.propose_configuration(&configuration).unwrap();
+    let proposal = engine.propose_configuration("binmap::binmap", &configuration).unwrap();
 
     assert_eq!(proposal.writes, vec![manifest.clone()]);
     assert!(proposal.diff.contains("+opt-level = \"s\""), "{}", proposal.diff);
@@ -299,7 +299,7 @@ fn proposal_for(engine: &BinmapEngine, passed: bool) -> String {
     });
     engine.adopt_run(state);
 
-    engine.propose_configuration(&configuration).expect("a proposal is made").id
+    engine.propose_configuration("subject::subject", &configuration).expect("a proposal is made").id
 }
 
 #[test]
@@ -348,6 +348,50 @@ fn applying_at_tune_writes_the_profile_and_records_the_diff() {
 }
 
 #[test]
+fn an_applied_change_is_known_and_can_be_undone_after_a_restart() {
+    let (_d, config) = writable_project();
+    let manifest = config.root.join("Cargo.toml");
+    let before = std::fs::read_to_string(&manifest).unwrap();
+    let engine = engine_over(config.clone());
+    engine.set_trust_tier(TrustTier::Tune);
+    assert_eq!(engine.applied_configuration("subject::subject"), None);
+
+    let proposal = proposal_for(&engine, true);
+    engine.apply(&proposal).expect("applied");
+    let name = proposal.strip_prefix("apply-").unwrap().to_string();
+    assert_eq!(engine.applied_configuration("subject::subject"), Some(name.clone()));
+
+    let reopened = engine_over(config);
+    reopened.restore("subject::subject").expect("the session reads back");
+    assert_eq!(reopened.undoable(), Some(name));
+
+    let refused = reopened.undo().unwrap_err().to_string();
+    assert!(refused.contains("Tune"), "undoing writes too: {refused}");
+    reopened.set_trust_tier(TrustTier::Tune);
+    reopened.undo().expect("undone");
+    assert_eq!(std::fs::read_to_string(&manifest).unwrap(), before);
+    assert_eq!(reopened.undoable(), None);
+    assert_eq!(reopened.applied_configuration("subject::subject"), None);
+}
+
+#[test]
+fn undo_never_takes_the_users_own_edits_with_it() {
+    let (_d, config) = writable_project();
+    let manifest = config.root.join("Cargo.toml");
+    let engine = engine_over(config);
+    engine.set_trust_tier(TrustTier::Tune);
+    let proposal = proposal_for(&engine, true);
+    engine.apply(&proposal).expect("applied");
+
+    let edited = format!("{}# mine\n", std::fs::read_to_string(&manifest).unwrap());
+    std::fs::write(&manifest, &edited).unwrap();
+    assert_eq!(engine.undoable(), None, "not offered");
+    let refused = engine.undo().unwrap_err().to_string();
+    assert!(refused.contains("edited since"), "{refused}");
+    assert_eq!(std::fs::read_to_string(&manifest).unwrap(), edited);
+}
+
+#[test]
 fn a_configuration_its_gates_rejected_is_never_written() {
     // However good its size looked. This is what the gates are for.
     let (_d, config) = writable_project();
@@ -372,4 +416,43 @@ fn a_proposal_we_never_issued_is_refused() {
 
     let error = engine.apply("apply-invented").unwrap_err().to_string();
     assert!(error.contains("not a proposal this session produced"), "{error}");
+}
+
+/// A sweep of one build, on `target`, as a session would hold it.
+fn swept(run: &str, target: &str) -> SweepState {
+    let mut state = SweepState::new(RunId(run.into()), target, Vec::new());
+    state.baseline_bytes = Some(target.len() as u64);
+    state
+}
+
+#[test]
+fn two_targets_sessions_do_not_write_over_each_other() {
+    let (_d, config) = writable_project();
+    let (a, b) = ("subject::subject", "subject::other");
+    let target = |engine: &BinmapEngine, id: &str| {
+        let mut target = engine.target_by_id(a).unwrap();
+        target.id = id.into();
+        target
+    };
+    // Each measured while the other was not open, so both have a `run-0001`.
+    for id in [a, b] {
+        let engine = engine_over(config.clone());
+        engine.restore(id).unwrap();
+        assert_eq!(engine.mint_run().0, "run-0001");
+        engine.adopt_run(swept("run-0001", id));
+        engine.persist_for_test(&target(&engine, id)).unwrap();
+    }
+    // Then both are opened together, and one of them is saved.
+    let engine = engine_over(config.clone());
+    assert_eq!((engine.restore(a).unwrap(), engine.restore(b).unwrap()), (1, 1));
+    assert_eq!(engine.sweeps().len(), 2, "neither took the other's place");
+    for id in [a, b, a] {
+        engine.persist_for_test(&target(&engine, id)).unwrap();
+    }
+    for id in [a, b] {
+        let engine = engine_over(config.clone());
+        assert_eq!(engine.restore(id).unwrap(), 1, "only its own");
+        assert_eq!(engine.sweeps()[0].target, id);
+        assert_eq!(engine.sweeps()[0].baseline_bytes, Some(id.len() as u64));
+    }
 }

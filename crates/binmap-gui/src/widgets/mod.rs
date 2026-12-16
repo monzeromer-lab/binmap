@@ -1,15 +1,17 @@
-//! Every custom widget in the application.
+//! Everything drawn in more than one place.
 //!
-//! DESIGN-GUI §7 rule 2 puts them all in one module so a framework API change
-//! touches one place rather than every view. Nothing here knows about the
-//! engine; each takes plain data and draws it.
+//! One module, so that a framework change touches one place rather than every
+//! view. Nothing here knows about the engine.
 
-pub mod badge;
-pub mod panel;
-pub mod provenance;
+pub mod code;
+pub mod controls;
+pub mod fact;
+pub mod flame;
 pub mod squarify;
 
-pub use badge::{Badge, Tone};
-pub use panel::{Section, eyebrow};
-pub use provenance::ProvenanceBadge;
-pub use squarify::{Tile, cull, hit, squarify};
+pub use controls::{
+    button, card, chevron, figure, heading, icon, mono, page, primary, proof, quiet_button, row,
+    segmented, swatch,
+};
+pub use fact::fact;
+pub use squarify::{Tile, cull, squarify};

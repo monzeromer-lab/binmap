@@ -66,7 +66,7 @@ impl StackEntry {
     /// that matters is yours.
     pub fn is_probably_yours(&self, own: &[String]) -> bool {
         let Some(function) = &self.function else { return false };
-        own.iter().any(|crate_name| function.starts_with(&format!("{crate_name}::")))
+        crate::profile::belongs_to(function, own)
     }
 
     /// The one line a collapsed view shows.
@@ -164,6 +164,9 @@ pub struct CrashReport {
     /// The process, for the header.
     pub pid: i32,
     pub signal: i32,
+    /// The program and everything it was given. Empty where not known.
+    #[serde(default)]
+    pub ran: Vec<String>,
 }
 
 impl CrashReport {

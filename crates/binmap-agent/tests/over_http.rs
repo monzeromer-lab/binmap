@@ -18,6 +18,21 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
 
+/// Answers every call, and records that it did.
+struct Answers<'a>(&'a binmap_core::evidence::EvidenceStore);
+
+impl binmap_agent::Tools for Answers<'_> {
+    fn call(&self, call: &binmap_agent::ToolCall) -> binmap_agent::ToolOutput {
+        let invocation = binmap_core::evidence::ToolInvocation::new(
+            call.tool.clone(),
+            [call.arguments.to_string()],
+        );
+        let text = "fmt: 412 bytes".to_string();
+        let evidence = self.0.complete(self.0.begin(invocation), text.clone(), 0);
+        binmap_agent::ToolOutput { text, evidence: Some(evidence), failed: false }
+    }
+}
+
 /// Serve exactly one request, then stop.
 ///
 /// Returns the port and a receiver carrying the request body the server saw, so
@@ -107,7 +122,7 @@ fn the_registrys_tools_are_declared_on_the_wire() {
     // The one registry, reaching a provider as function declarations. If this
     // drifts, the model is offered tools that do not match what we can run.
     let (port, seen) = serve_once("200 OK", A_REPLY);
-    let registry = binmap_agent::Registry::phase_one();
+    let registry = binmap_agent::Registry::built_in();
     let tools: Vec<_> = registry.tools().cloned().collect();
     let expected = tools.len();
 
@@ -169,7 +184,7 @@ fn the_whole_loop_runs_over_http_and_gates_what_comes_back() {
     // proves the gate is in the path rather than beside it.
     let (port, _seen) = serve_once("200 OK", A_REPLY);
 
-    let registry = binmap_agent::Registry::phase_one();
+    let registry = binmap_agent::Registry::built_in();
     let store = binmap_core::evidence::EvidenceStore::new();
     let mut gate = binmap_agent::Gate::new();
     let backend = backend_on(port);
@@ -179,6 +194,9 @@ fn the_whole_loop_runs_over_http_and_gates_what_comes_back() {
         registry: &registry,
         gate: &mut gate,
         store: &store,
+        tools: &Answers(&store),
+        on_event: None,
+        cancellation: Default::default(),
         config: binmap_agent::AgentConfig::default(),
         tier: binmap_core::config::TrustTier::Observe,
     };

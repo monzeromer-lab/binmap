@@ -40,8 +40,10 @@ impl Source {
 
 /// One stack, as sampled.
 ///
-/// Addresses, innermost first, exactly as the unwinder produced them. Nothing
-/// is symbolized at this stage: a million samples resolved individually is the
+/// Addresses, innermost first. Every one after the first is the *call*, not the
+/// return address the unwinder found: the instruction after a call can belong
+/// to the next line, or to the next function. Nothing is symbolized at this
+/// stage: a million samples resolved individually is the
 /// classic way to make a profiler take longer than the program it profiled.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Stack {
@@ -116,13 +118,7 @@ impl Profile {
     /// profiler equivalent of reporting a size difference inside the noise
     /// floor.
     pub fn standard_error(&self, count: u64) -> f64 {
-        let total = self.total();
-        if total == 0 || count > total {
-            return 0.0;
-        }
-        let k = count as f64;
-        let n = total as f64;
-        (k * (n - k) / n).sqrt()
+        binmap_core::profile::standard_error(count, self.total())
     }
 
     /// Whether two counts are far enough apart to rank.
@@ -140,7 +136,7 @@ impl Profile {
     /// Below this the profile is reported as inconclusive rather than ranked.
     /// A hundred samples spread over a real program gives every function a
     /// count of one or two, and ranking those is ranking noise.
-    pub const TOO_FEW: u64 = 500;
+    pub const TOO_FEW: u64 = binmap_core::profile::TOO_FEW;
 
     pub fn has_enough_samples(&self) -> bool {
         self.total() >= Self::TOO_FEW

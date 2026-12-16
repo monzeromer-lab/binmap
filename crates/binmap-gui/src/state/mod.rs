@@ -1,357 +1,444 @@
 //! What the interface knows, as plain data.
 //!
-//! Deliberately free of any framework type. The plan's testing strategy asks
-//! for "view state against a fake engine returning scripted events", and that
-//! is only cheap if the state can be driven without a window — so it is.
+//! Deliberately free of any framework type, so that a test can put the
+//! application in any state and ask what it would show without a window.
+
+mod commands;
+
+pub use commands::Command;
 
 use binmap_core::capability::{Capabilities, Capability};
-use binmap_core::crash::CrashReport;
-use binmap_core::event::{EngineEvent, RunId};
-use binmap_core::facade::{Probe, ProbeStatus};
-use binmap_core::finding::{Finding, FindingKind};
+use binmap_core::config::TrustTier;
+use binmap_core::event::EngineEvent;
+use binmap_core::evidence::Evidence;
+use binmap_core::facade::{Probe, Proposal, SweepSummary};
+use binmap_core::map::Lens;
+use binmap_core::profile::{FlameFrame, Listing, ProfileReport};
 use binmap_core::reasoner::{Reasoner, ReasonerChoice};
-use binmap_core::traits::{Target, TargetFamily};
+use binmap_core::replay::ReplayReport;
+use binmap_core::traits::Target;
 use binmap_core::transcript::{SessionCost, Transcript, TranscriptEvent};
-use std::collections::BTreeMap;
+use binmap_core::worklist::{Case, Holdings, Question, Subject, Worklist};
+use std::path::PathBuf;
 
-/// The views the nav rail can offer.
+/// Where the reader is.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Place {
+    /// The whole program in one page.
+    #[default]
+    Summary,
+    /// One thing on the list.
+    Case(String),
+    /// Everything the profile saw, whether or not it made the list.
+    Speed,
+    /// Every build that was tried.
+    Settings,
+    Map,
+    /// What this computer has and lacks.
+    Machine,
+    /// Every command behind what is shown, and what each one said.
+    Log,
+}
+
+/// What floats over the page. One at a time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Overlay {
+    Find {
+        query: String,
+        index: usize,
+    },
+    Permission,
+    Targets,
+    /// And which of the ones found is chosen.
+    Cores {
+        index: usize,
+    },
+}
+
+/// Everything the interface can ask the application to do.
 ///
-/// A view a target cannot support is **absent** from the rail rather than
-/// present and empty (§2.5). That is a different failure from a blocked
-/// action, which states its reason instead of disappearing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum View {
-    Target,
-    Size,
-    Tune,
-    Failure,
-    Perf,
-    Load,
-    Replay,
-    Agent,
-    Environment,
-}
-
-impl View {
-    pub fn label(self) -> &'static str {
-        match self {
-            View::Target => "Target",
-            View::Size => "Size",
-            View::Tune => "Tune",
-            View::Failure => "Failure",
-            View::Perf => "Perf",
-            View::Load => "Load",
-            View::Replay => "Replay",
-            View::Agent => "Agent",
-            View::Environment => "Environment",
-        }
-    }
-
-    /// The capability this view needs. `None` for the views that are always
-    /// available whatever the target is.
-    pub fn requires(self) -> Option<Capability> {
-        match self {
-            View::Target | View::Agent | View::Environment => None,
-            View::Size => Some(Capability::SizeAttribution),
-            View::Tune => Some(Capability::ConfigurationSweep),
-            View::Failure => Some(Capability::CrashAnalysis),
-            View::Perf => Some(Capability::PerformanceAttribution),
-            View::Load => Some(Capability::LoadTime),
-            View::Replay => Some(Capability::ReplayDebugging),
-        }
-    }
-
-    /// In nav rail order.
-    pub const ALL: [View; 9] = [
-        View::Target,
-        View::Size,
-        View::Tune,
-        View::Failure,
-        View::Perf,
-        View::Load,
-        View::Replay,
-        View::Agent,
-        View::Environment,
-    ];
-}
-
-/// One entry in the nav rail, with the count the design puts beside it.
+/// A click, a key and a line in Find all produce one of these, and one place
+/// handles them. That is what makes "the keyboard reaches everything" a
+/// property rather than a promise.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NavEntry {
-    pub view: View,
-    pub findings: usize,
+pub enum Action {
+    Go(Place),
+    /// Move along the list, and the summary above it.
+    Step(i32),
+    SelectTarget(String),
+
+    Check(Question),
+    CheckCrash(PathBuf),
+    /// Look for a core dump with the file dialog.
+    ChooseCore,
+    /// Repeat whatever has been checked.
+    MeasureAgain,
+    /// Go on with a sweep that was stopped.
+    CarryOn,
+    /// Stop what is running and keep what it measured.
+    Cancel,
+
+    Lens(Lens),
+    Region(Option<String>),
+    /// Unfold a question beside the map, or fold it.
+    Question(usize),
+    Frame(usize),
+    /// Record the crash happening again, and follow the bad value back.
+    Record,
+    /// Go to one stop on that way back.
+    Moment(usize),
+    Flame(Option<usize>),
+    /// Colour by change rather than by owner.
+    Since(bool),
+    /// Show the summary against the baseline, or on its own.
+    Compare(bool),
+    /// Make what was just measured the baseline.
+    Rebase,
+
+    Configuration(String),
+    /// The whole of a list that was cut short on this page.
+    ShowAll,
+    /// Show the exact lines a configuration would write.
+    Propose(String),
+    Write,
+    PutAway,
+    Undo,
+    CopyPatch(String),
+
+    Open(Overlay),
+    Close,
+    Type(String),
+    Backspace,
+    Move(i32),
+    Confirm,
+    SetTier(TrustTier),
+    Dismiss,
+
+    ToggleAsk,
+    SelectReasoner(String),
+    StartReasoning,
+
+    Recheck,
+    /// Unfold one command's output, or fold it.
+    Entry(usize),
+    Export,
+    ChooseFolder,
+    OpenProject(PathBuf),
 }
 
-/// A run in flight, as the progress indicator reads it.
+/// Something running.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunProgress {
-    pub run: RunId,
-    pub description: String,
+pub struct Progress {
+    pub title: String,
     pub completed: usize,
     pub total: Option<usize>,
-    /// The last thing that happened, shown under the bar.
     pub message: String,
-    pub state: RunPhase,
+    /// Asked to stop, and has not yet.
+    pub stopping: bool,
+    /// Stopping leaves the part that is done, rather than nothing.
+    pub keeps: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RunPhase {
-    Running,
-    Finished {
-        summary: String,
-    },
-    /// Cancelled, keeping everything measured. Not an error.
-    Cancelled {
-        completed: usize,
-    },
-    Failed {
-        error: String,
-    },
-}
-
-impl RunProgress {
-    pub fn is_running(&self) -> bool {
-        matches!(self.state, RunPhase::Running)
-    }
-
-    /// The fraction complete, where the total is known. `None` renders as an
-    /// indeterminate bar rather than as a guess.
+impl Progress {
+    /// `None` is drawn as a bar that does not claim to know.
     pub fn fraction(&self) -> Option<f32> {
-        let total = self.total?;
-        if total == 0 {
-            return None;
-        }
+        let total = self.total.filter(|total| *total > 0)?;
         Some((self.completed as f32 / total as f32).clamp(0.0, 1.0))
     }
+}
+
+/// How something ended, until the reader puts it away.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub text: String,
+    pub bad: bool,
 }
 
 /// Everything one window shows.
 #[derive(Debug, Clone, Default)]
 pub struct AppState {
-    targets: Vec<Target>,
-    selected_target: Option<String>,
-    view: Option<View>,
-    findings: Vec<Finding>,
-    /// Findings by id, so selection survives a re-sort.
-    selected_finding: Option<String>,
-    runs: BTreeMap<RunId, RunProgress>,
-    probes: Vec<Probe>,
-    /// `U1.3`: who is going to think about this, and what they did.
-    ///
-    /// Defaults to "None", because every analysis in this phase works without
-    /// a model and a default that reached for one would say otherwise.
-    reasoner: ReasonerChoice,
-    transcript: Transcript,
-    cost: SessionCost,
-    /// Set when the user picked something that cannot be used, so the panel can
-    /// show why instead of silently ignoring the click.
-    reasoner_refusal: Option<String>,
-    /// `U2.1`: the crash under examination, if any.
-    crash: Option<CrashReport>,
-    /// Which entry the source pane is following.
-    selected_frame: Option<usize>,
-    /// The crates the user wrote. There is no marker in a symbol name for it,
-    /// so "your code" has to be told rather than inferred.
-    own_crates: Vec<String>,
-    /// Core dumps found near the project, for the Stack Pane to offer.
-    cores: Vec<std::path::PathBuf>,
+    pub project: String,
+    /// Where it is, to shorten the paths in it.
+    pub root: Option<String>,
+    pub targets: Vec<Target>,
+    pub selected_target: Option<String>,
+    pub place: Place,
+    /// The case to come back to from the map.
+    pub last_case: Option<String>,
+
+    pub holdings: Holdings,
+    pub list: Worklist,
+    /// The same, as if there were nothing to compare with.
+    alone: Worklist,
+    pub undoable: Option<String>,
+    pub on_its_own: bool,
+    /// Nothing on this page is cut short. Back to short on the next one.
+    pub show_all: bool,
+
+    pub lens: Lens,
+    pub region: Option<String>,
+    pub question: Option<usize>,
+
+    pub frame: Option<usize>,
+    /// The stop in view, when what is in view is a recording and not the dump.
+    pub moment: Option<usize>,
+    pub source: Option<Listing>,
+
+    flame: Option<usize>,
+    pub by_owner: bool,
+
+    configuration: Option<String>,
+    pub proposal: Option<Proposal>,
+
+    pub tier: TrustTier,
+    pub cores: Vec<PathBuf>,
+    pub probes: Vec<Probe>,
+    /// Looking again at this computer.
+    pub probing: bool,
+    /// Newest first. Read when its page is opened.
+    pub log: Vec<Evidence>,
+    pub entry: Option<usize>,
+    pub overlay: Option<Overlay>,
+    pub progress: Option<Progress>,
+    pub notice: Option<Notice>,
+
+    pub ask: bool,
+    pub reasoner: ReasonerChoice,
+    pub reasoner_refusal: Option<String>,
+    pub transcript: Transcript,
+    pub cost: SessionCost,
 }
 
 impl AppState {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    // -- targets ----------------------------------------------------------
-
-    pub fn set_targets(&mut self, targets: Vec<Target>) {
-        self.targets = targets;
-        if self.selected_target.is_none() {
-            self.selected_target = self.targets.first().map(|target| target.id.clone());
-        }
-        self.view = self.view.filter(|view| self.nav_entries().iter().any(|e| e.view == *view));
-    }
-
-    pub fn targets(&self) -> &[Target] {
-        &self.targets
-    }
-
-    /// Targets grouped by language, in the order the project view lists them.
-    pub fn targets_by_family(&self) -> Vec<(TargetFamily, Vec<&Target>)> {
-        let mut groups: BTreeMap<TargetFamily, Vec<&Target>> = BTreeMap::new();
-        for target in &self.targets {
-            groups.entry(target.family).or_default().push(target);
-        }
-        groups.into_iter().collect()
-    }
-
-    pub fn select_target(&mut self, id: &str) -> bool {
-        if !self.targets.iter().any(|target| target.id == id) {
-            return false;
-        }
-        self.selected_target = Some(id.to_string());
-        // A view the new target cannot support must not stay selected.
-        if self.view.is_some_and(|view| !self.nav_entries().iter().any(|e| e.view == view)) {
-            self.view = None;
-        }
-        true
-    }
-
-    pub fn selected_target(&self) -> Option<&Target> {
+    pub fn target(&self) -> Option<&Target> {
         let id = self.selected_target.as_ref()?;
         self.targets.iter().find(|target| &target.id == id)
     }
 
-    fn capabilities(&self) -> Capabilities {
-        self.selected_target().map(|target| target.capabilities.clone()).unwrap_or_default()
+    pub fn can(&self, capability: Capability) -> bool {
+        self.target().is_some_and(|target| target.capabilities.has(capability))
     }
 
-    // -- the nav rail -----------------------------------------------------
+    /// A page has no areas to draw, and a map that can never fill is a dead end.
+    pub fn has_map(&self) -> bool {
+        self.can(Capability::SizeAttribution)
+    }
 
-    /// The entries the rail shows for the selected target.
-    ///
-    /// Entries whose capability the target lacks are simply not here. That is
-    /// the rule, and it is why this returns a list rather than a list of
-    /// enabled-or-not.
-    pub fn nav_entries(&self) -> Vec<NavEntry> {
-        let capabilities = self.capabilities();
-        View::ALL
-            .into_iter()
-            .filter(|view| match view.requires() {
-                None => true,
-                Some(capability) => capabilities.has(capability),
+    /// Take in everything measured about the selected target.
+    pub fn hold(&mut self, holdings: Holdings, undoable: Option<String>) {
+        let can: Capabilities =
+            self.target().map(|target| target.capabilities.clone()).unwrap_or_default();
+        self.list = Worklist::read(&holdings.readings(), &can);
+        let mut uncompared = holdings.profile.clone();
+        if let Some(profile) = &mut uncompared {
+            profile.comparison = None;
+        }
+        let mut alone = holdings.readings();
+        alone.earlier = None;
+        alone.profile = uncompared.as_ref();
+        self.alone = Worklist::read(&alone, &can);
+
+        if self.holdings.crash != holdings.crash {
+            self.frame = None;
+        }
+        if self.holdings.replay != holdings.replay {
+            // Where the value was set, which is what was asked.
+            self.moment = holdings.replay.as_ref().map(|_| 0);
+        }
+        if self.holdings.profile != holdings.profile {
+            self.flame = None;
+        }
+        self.holdings = holdings;
+        self.undoable = undoable;
+
+        // What was open may no longer be there.
+        match &self.place {
+            Place::Case(id) if self.list.case(id).is_none() => self.place = Place::Summary,
+            Place::Map if !self.has_map() => self.place = Place::Summary,
+            Place::Speed if self.holdings.profile.is_none() => self.place = Place::Summary,
+            Place::Settings if self.holdings.sweep.is_none() => self.place = Place::Summary,
+            _ => {}
+        }
+        if self.lens.missing(&self.holdings.readings()).is_some() {
+            self.lens = Lens::Size;
+        }
+        // `Default` for a project measured once is "on its own" anyway.
+        self.on_its_own &= self.has_baseline();
+    }
+
+    pub fn has_baseline(&self) -> bool {
+        self.holdings.earlier.is_some()
+            || self.holdings.profile.as_ref().is_some_and(|profile| profile.comparison.is_some())
+    }
+
+    /// What the summary reads from.
+    pub fn summary(&self) -> &Worklist {
+        if self.on_its_own { &self.alone } else { &self.list }
+    }
+
+    /// What to call the measurement everything is compared with.
+    pub fn baseline(&self) -> String {
+        self.holdings
+            .profile
+            .as_ref()
+            .and_then(|profile| {
+                let commit = profile.comparison.as_ref()?.baseline_commit.clone();
+                // Edits that were never committed have the same name before
+                // and after, which would tell the reader nothing.
+                commit.filter(|_| {
+                    profile.comparison.as_ref().is_some_and(|c| c.baseline_commit != profile.commit)
+                })
             })
-            .map(|view| NavEntry { view, findings: self.findings_for(view).len() })
-            .collect()
+            .unwrap_or_else(|| "the baseline".into())
     }
 
-    pub fn view(&self) -> Option<View> {
-        self.view
+    pub fn has_checked_anything(&self) -> bool {
+        let h = &self.holdings;
+        h.attribution.is_some()
+            || h.sweep.is_some()
+            || h.profile.is_some()
+            || h.crash.is_some()
+            || h.load.is_some()
     }
 
-    /// Select a view. Refuses a view the target cannot support rather than
-    /// showing an empty one.
-    pub fn select_view(&mut self, view: View) -> bool {
-        if !self.nav_entries().iter().any(|entry| entry.view == view) {
-            return false;
+    /// Whether anything can be repeated. A crash cannot: it was read from a
+    /// file that says the same every time.
+    pub fn can_measure_again(&self) -> bool {
+        let h = &self.holdings;
+        h.attribution.is_some() || h.sweep.is_some() || h.profile.is_some() || h.load.is_some()
+    }
+
+    /// Whether the build in view may be written, as the page offers it.
+    pub fn can_apply(&self) -> Option<&str> {
+        let on_page = self.place == Place::Settings
+            || matches!(self.case().map(|case| &case.subject), Some(Subject::Settings { .. }));
+        let id = self.shown_configuration().filter(|_| on_page)?;
+        let build = self.sweep()?.measured.iter().find(|m| m.id == id)?;
+        let applied = self.holdings.applied.as_deref() == Some(id);
+        (build.built && build.passed() && !applied).then_some(id)
+    }
+
+    pub fn case(&self) -> Option<&Case> {
+        match &self.place {
+            Place::Case(id) => self.list.case(id),
+            _ => None,
         }
-        self.view = Some(view);
-        true
     }
 
-    // -- findings ---------------------------------------------------------
-
-    pub fn findings(&self) -> &[Finding] {
-        &self.findings
+    pub fn is_browsing(&self) -> bool {
+        self.place == Place::Map
     }
 
-    /// The findings that belong under one view.
-    pub fn findings_for(&self, view: View) -> Vec<&Finding> {
-        self.findings.iter().filter(|finding| view_for_kind(finding.kind()) == Some(view)).collect()
-    }
-
-    pub fn select_finding(&mut self, id: &str) -> bool {
-        if !self.findings.iter().any(|finding| finding.id() == id) {
-            return false;
-        }
-        self.selected_finding = Some(id.to_string());
-        true
-    }
-
-    /// What the Inspector is showing. Always present as a panel; empty is a
-    /// state it renders rather than a reason to hide.
-    pub fn selected_finding(&self) -> Option<&Finding> {
-        let id = self.selected_finding.as_ref()?;
-        self.findings.iter().find(|finding| finding.id() == id)
-    }
-
-    // -- runs -------------------------------------------------------------
-
-    pub fn runs(&self) -> impl Iterator<Item = &RunProgress> {
-        self.runs.values()
-    }
-
-    pub fn run(&self, run: &RunId) -> Option<&RunProgress> {
-        self.runs.get(run)
-    }
-
-    pub fn is_busy(&self) -> bool {
-        self.runs.values().any(RunProgress::is_running)
-    }
-
-    // -- probes -----------------------------------------------------------
-
-    pub fn set_probes(&mut self, probes: Vec<Probe>) {
-        self.probes = probes;
-    }
-
-    // -- the crash (`U2.1`) ------------------------------------------------
-
-    /// Core dumps the engine found near the project.
-    pub fn cores(&self) -> &[std::path::PathBuf] {
-        &self.cores
-    }
-
-    pub fn set_cores(&mut self, cores: Vec<std::path::PathBuf>) {
-        self.cores = cores;
-    }
-
-    pub fn crash_report(&self) -> Option<&CrashReport> {
-        self.crash.as_ref()
-    }
-
-    /// Show a crash, and select the first frame of the user's own code.
-    ///
-    /// `§U2.1`: the innermost frame of a panic is `pthread_kill`, and nobody
-    /// opened a debugger to look at that. Landing on the reader's own code is
-    /// the difference between a pane that answers the question and one that
-    /// makes them scroll for it.
-    pub fn set_crash(&mut self, report: CrashReport) {
-        self.selected_frame = report.first_of_yours(&self.own_crates);
-        self.crash = Some(report);
-    }
-
-    pub fn selected_frame(&self) -> Option<usize> {
-        self.selected_frame
-    }
-
-    /// Follow a frame. Refused for one with no source location, because the
-    /// source pane would scroll to nothing.
-    pub fn select_frame(&mut self, index: usize) -> bool {
-        let Some(report) = &self.crash else { return false };
-        match report.entries.get(index) {
-            Some(entry) if entry.file.is_some() => {
-                self.selected_frame = Some(index);
-                true
+    /// Go somewhere, if there is anything there.
+    pub fn go(&mut self, place: Place) -> bool {
+        let exists = match &place {
+            Place::Case(id) => self.list.case(id).is_some(),
+            Place::Speed => self.holdings.profile.is_some(),
+            Place::Settings => self.holdings.sweep.is_some(),
+            Place::Map => self.has_map(),
+            Place::Summary | Place::Machine | Place::Log => true,
+        };
+        if exists && self.place != place {
+            if let Place::Case(id) = &self.place {
+                self.last_case = Some(id.clone());
             }
-            _ => false,
+            self.place = place;
+            // Each page starts at its own subject.
+            self.flame = None;
+            self.configuration = None;
+            self.proposal = None;
+            self.show_all = false;
+        }
+        exists
+    }
+
+    /// The place `by` rows away in the list.
+    pub fn neighbour(&self, by: i32) -> Place {
+        let at = match &self.place {
+            Place::Case(id) => self.list.cases.iter().position(|case| &case.id == id),
+            _ => None,
+        }
+        .map_or(0, |index| index as i32 + 1);
+        match (at + by).clamp(0, self.list.cases.len() as i32) {
+            0 => Place::Summary,
+            row => Place::Case(self.list.cases[row as usize - 1].id.clone()),
         }
     }
 
-    pub fn own_crates(&self) -> Vec<String> {
-        self.own_crates.clone()
+    /// The frame in view: the chosen one, or the first the reader wrote.
+    pub fn shown_frame(&self) -> Option<usize> {
+        let crash = self.holdings.crash.as_ref()?;
+        self.frame
+            .or_else(|| crash.first_of_yours(&self.holdings.own))
+            .or_else(|| crash.entries.iter().position(|entry| entry.file.is_some()))
+            .or_else(|| (!crash.entries.is_empty()).then_some(0))
     }
 
-    /// Tell the interface which crates are the user's own.
-    pub fn set_own_crates(&mut self, crates: Vec<String>) {
-        self.own_crates = crates;
-        // A crash already shown was selected against the old list.
-        if let Some(report) = &self.crash {
-            self.selected_frame = report.first_of_yours(&self.own_crates);
-        }
+    /// The recording, while its crash is the page in view.
+    fn open_recording(&self) -> Option<&ReplayReport> {
+        let crashed = matches!(self.case()?.subject, Subject::Crash);
+        self.holdings.replay.as_ref().filter(|_| crashed)
     }
 
-    // -- the reasoner (`U1.3`) --------------------------------------------
-
-    pub fn reasoner(&self) -> &ReasonerChoice {
-        &self.reasoner
+    /// The moment before or after the one in view. From the core dump, which
+    /// is after them all, back is to the last.
+    pub fn moment_beside(&self, by: i32) -> Option<usize> {
+        let count = self.open_recording()?.moments.len();
+        let at = self.moment.unwrap_or(count);
+        at.checked_add_signed(by as isize).filter(|to| *to < count)
     }
 
-    /// Offer a set of reasoners, keeping the selection if it survives.
-    ///
-    /// A selection that is no longer available falls back to "None" rather
-    /// than staying pointed at something unusable: the panel would otherwise
-    /// show a chosen row that cannot be run.
+    /// The bar in view: the chosen one, or the widest of what the page is
+    /// about.
+    pub fn shown_flame(&self) -> Option<usize> {
+        let profile = self.holdings.profile.as_ref()?;
+        self.flame.or_else(|| {
+            let subject = match self.case().map(|case| &case.subject) {
+                Some(Subject::Slowdown { function }) => function.as_str(),
+                _ => profile.first_of_yours()?.function.as_str(),
+            };
+            widest(profile, subject)
+        })
+    }
+
+    pub fn set_flame(&mut self, index: Option<usize>) {
+        let frames = self.holdings.profile.as_ref().map_or(0, |profile| profile.logical.len());
+        self.flame = index.filter(|index| *index < frames);
+    }
+
+    /// The bar the drawing is zoomed into. Only a click zooms.
+    pub fn zoom(&self) -> Option<usize> {
+        self.flame
+    }
+
+    pub fn sweep(&self) -> Option<&SweepSummary> {
+        self.holdings.sweep.as_ref()
+    }
+
+    /// The build in view: the chosen one, or the one the page is about.
+    pub fn shown_configuration(&self) -> Option<&str> {
+        self.configuration.as_deref().or_else(|| {
+            match self.case().map(|case| &case.subject) {
+                Some(Subject::Settings { configuration }) => Some(configuration),
+                // On the page of all of them, the one worth having.
+                _ => self.list.cases.iter().find_map(|case| match &case.subject {
+                    Subject::Settings { configuration } => Some(configuration),
+                    _ => None,
+                }),
+            }
+            .map(String::as_str)
+        })
+    }
+
+    pub fn choose_configuration(&mut self, id: String) {
+        self.proposal = None;
+        self.configuration = Some(id);
+    }
+
+    // -- the reasoner -----------------------------------------------------
+
+    /// Offer a set of reasoners. One that can no longer be used is not left
+    /// selected.
     pub fn set_reasoners(&mut self, available: Vec<Reasoner>) {
         let kept = available
             .iter()
@@ -364,116 +451,39 @@ impl AppState {
 
     /// Choose one, or keep why it could not be chosen.
     pub fn select_reasoner(&mut self, id: &str) -> bool {
-        match self.reasoner.select(id) {
-            Ok(()) => {
-                self.reasoner_refusal = None;
-                true
-            }
-            Err(reason) => {
-                self.reasoner_refusal = Some(reason);
-                false
-            }
-        }
+        self.reasoner_refusal = self.reasoner.select(id).err();
+        self.reasoner_refusal.is_none()
     }
 
-    /// Why the last choice was refused, if it was.
-    pub fn reasoner_refusal(&self) -> Option<&str> {
-        self.reasoner_refusal.as_deref()
-    }
-
-    pub fn transcript(&self) -> &Transcript {
-        &self.transcript
-    }
-
-    pub fn push_transcript(&mut self, event: TranscriptEvent) {
-        self.transcript.push(event);
-    }
-
-    pub fn set_transcript(&mut self, transcript: Transcript) {
-        self.transcript = transcript;
-    }
-
-    pub fn session_cost(&self) -> SessionCost {
-        self.cost
-    }
-
-    pub fn set_session_cost(&mut self, cost: SessionCost) {
-        self.cost = cost;
-    }
-
-    /// Whether a reasoning session can be started.
-    ///
-    /// Both halves matter: "None" is a legitimate choice that simply has
-    /// nothing to ask, and a target is what a question would be about.
     pub fn can_reason(&self) -> bool {
-        self.reasoner.uses_a_model() && self.selected_target().is_some()
+        self.reasoner.uses_a_model() && self.target().is_some()
     }
 
-    pub fn probes(&self) -> &[Probe] {
-        &self.probes
-    }
+    // -- events -----------------------------------------------------------
 
-    /// Probes grouped as the environment panel renders them, in the order they
-    /// were reported.
-    pub fn probes_by_group(&self) -> Vec<(&str, Vec<&Probe>)> {
-        let mut groups: Vec<(&str, Vec<&Probe>)> = Vec::new();
-        for probe in &self.probes {
-            match groups.iter_mut().find(|(name, _)| *name == probe.group) {
-                Some((_, entries)) => entries.push(probe),
-                None => groups.push((probe.group.as_str(), vec![probe])),
-            }
-        }
-        groups
-    }
-
-    /// How many probes need attention. The badge on the Environment entry.
-    pub fn unmet_probes(&self) -> usize {
-        self.probes.iter().filter(|probe| probe.status != ProbeStatus::Present).count()
-    }
-
-    // -- the event model --------------------------------------------------
-
-    /// Apply one engine event.
-    ///
-    /// This is the whole of how the interface learns anything. Findings appear
-    /// as they are discovered, and a cancelled run keeps everything it
-    /// measured — both of which are properties of this function rather than
-    /// promises made elsewhere.
+    /// Apply one engine event. This is how the interface learns anything
+    /// about a run.
     pub fn apply(&mut self, event: EngineEvent) {
         match event {
-            EngineEvent::Started { run, description, total } => {
-                self.runs.insert(
-                    run.clone(),
-                    RunProgress {
-                        run,
-                        description,
-                        completed: 0,
-                        total,
-                        message: String::new(),
-                        state: RunPhase::Running,
-                    },
-                );
+            EngineEvent::Started { description, total, .. } => {
+                let progress = self.progress.get_or_insert_with(|| Progress::new(String::new()));
+                progress.title = description;
+                progress.total = total;
             }
-            EngineEvent::Progress { run, completed, message } => {
-                if let Some(progress) = self.runs.get_mut(&run) {
-                    // Progress never goes backwards: events from concurrent
-                    // workers can arrive out of order, and a bar that jitters
-                    // reads as a bug in the measurement.
+            EngineEvent::Progress { completed, message, .. } => {
+                if let Some(progress) = &mut self.progress {
+                    // Workers report out of order, and a bar that goes
+                    // backwards reads as a bug in the measurement.
                     progress.completed = progress.completed.max(completed);
                     progress.message = message;
                 }
             }
             EngineEvent::Transcript { event, .. } => {
-                // A new session's first event replaces the last one's
-                // transcript. Appending would run two sessions together into
-                // one unreadable list, and the panel shows the current session.
+                // A new session replaces the last one's transcript.
                 if matches!(*event, TranscriptEvent::Started { .. }) {
                     self.transcript = Transcript::new();
                     self.cost = SessionCost::default();
                 }
-                // The step count and the elapsed time come from the transcript
-                // itself rather than being tracked here, so the meter cannot
-                // drift from the events it is describing.
                 match &*event {
                     TranscriptEvent::Hypothesis { step, .. } => {
                         self.cost.steps = self.cost.steps.max(*step);
@@ -486,336 +496,77 @@ impl AppState {
                 }
                 self.transcript.push(*event);
             }
-            EngineEvent::Finding { finding, .. } => {
-                let finding = *finding;
-                match self.findings.iter_mut().find(|existing| existing.id() == finding.id()) {
-                    Some(existing) => *existing = finding,
-                    None => {
-                        // The first finding of a run selects itself, so the
-                        // Inspector has something to show without a click.
-                        if self.selected_finding.is_none() {
-                            self.selected_finding = Some(finding.id().to_string());
-                        }
-                        self.findings.push(finding);
-                    }
-                }
+            // The list is built from the measurements themselves.
+            EngineEvent::Finding { .. } => {}
+            EngineEvent::Finished { .. } => self.progress = None,
+            EngineEvent::Cancelled { completed, .. } => {
+                let kept = self.progress.take().is_some_and(|progress| progress.keeps);
+                self.say(match kept && completed > 0 {
+                    true => "Stopped. What it had measured is kept.",
+                    false => "Stopped. It had not finished measuring anything, so nothing changed.",
+                });
             }
-            EngineEvent::Finished { run, summary } => {
-                if let Some(progress) = self.runs.get_mut(&run) {
-                    if let Some(total) = progress.total {
-                        progress.completed = total;
-                    }
-                    progress.state = RunPhase::Finished { summary };
-                }
+            EngineEvent::Failed { error, .. } => {
+                self.progress = None;
+                self.warn(error);
             }
-            EngineEvent::Cancelled { run, completed } => {
-                if let Some(progress) = self.runs.get_mut(&run) {
-                    progress.completed = progress.completed.max(completed);
-                    progress.state = RunPhase::Cancelled { completed };
-                }
-            }
-            EngineEvent::Failed { run, error } => {
-                if let Some(progress) = self.runs.get_mut(&run) {
-                    progress.state = RunPhase::Failed { error };
-                }
-            }
+        }
+    }
+
+    pub fn say(&mut self, text: impl Into<String>) {
+        self.notice = Some(Notice { text: text.into(), bad: false });
+    }
+
+    pub fn warn(&mut self, text: impl Into<String>) {
+        // Errors are written to follow something, and here nothing precedes.
+        let text: String = text.into();
+        let mut rest = text.chars();
+        let first = rest.next().into_iter().flat_map(char::to_uppercase);
+        self.notice = Some(Notice { text: first.chain(rest).collect(), bad: true });
+    }
+}
+
+impl Progress {
+    pub fn new(title: String) -> Self {
+        Self {
+            title,
+            completed: 0,
+            total: None,
+            message: String::new(),
+            stopping: false,
+            keeps: false,
         }
     }
 }
 
-/// Which view a finding belongs under.
-fn view_for_kind(kind: &FindingKind) -> Option<View> {
-    match kind {
-        FindingKind::Configuration
-        | FindingKind::FrontierPoint
-        | FindingKind::RejectedCandidate => Some(View::Tune),
-        FindingKind::SizeAttribution
-        | FindingKind::Monomorphization
-        | FindingKind::SizeDriver
-        | FindingKind::Diff => Some(View::Size),
-        FindingKind::EnvironmentProbe => Some(View::Environment),
-        // FindingKind is non-exhaustive on purpose: a later phase adds kinds
-        // without a schema break, and a kind this build does not recognise
-        // belongs to no view rather than to the wrong one.
-        FindingKind::Other(_) => None,
-        _ => None,
+/// The widest bar for a function.
+fn widest(profile: &ProfileReport, function: &str) -> Option<usize> {
+    let samples = |(_, frame): &(usize, &FlameFrame)| frame.samples;
+    profile
+        .logical
+        .iter()
+        .enumerate()
+        .filter(|(_, frame)| frame.function == function)
+        .max_by_key(samples)
+        .map(|(index, _)| index)
+}
+
+/// The tier as a reader is asked to choose it.
+pub fn permission(tier: TrustTier) -> (&'static str, &'static str) {
+    match tier {
+        TrustTier::Observe => ("Read only", "Measures and explains. Suggests no changes."),
+        TrustTier::Propose => {
+            ("Suggests only", "Shows the exact lines it would change, and never writes them.")
+        }
+        TrustTier::Tune => (
+            "Writes build settings",
+            "Edits Cargo.toml when you press Write, and only settings that passed your checks.",
+        ),
+        TrustTier::Autonomous => {
+            ("Writes code", "Not built yet. Nothing in Binmap edits your source.")
+        }
     }
 }
 
 #[cfg(test)]
 mod tests;
-
-// ---------------------------------------------------------------------------
-// Intent
-// ---------------------------------------------------------------------------
-
-/// Everything the interface can ask the application to do.
-///
-/// Views emit these; one place handles them. That indirection is not
-/// ceremony — it is what makes `U12` ("keyboard reaches every action")
-/// achievable rather than aspirational, because a key binding and a click
-/// produce the same value, and the command palette is a list of them. It also
-/// makes interaction testable without a window: an `Action` is plain data.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Action {
-    /// Show a view. Refused if the target cannot support it.
-    SelectView(View),
-    /// Select a target, and drop a view it cannot support.
-    SelectTarget(String),
-    /// Open one configuration in the Profile Lab's panel.
-    SelectConfiguration(String),
-    /// Show a finding in the Inspector.
-    SelectFinding(String),
-    /// Switch the Inspector's tab.
-    SelectTab(InspectorTab),
-    /// Sweep the selected target's configuration matrix.
-    StartSweep,
-    /// Attribute the selected target's bytes.
-    AttributeSize,
-    /// Stop the run in flight, keeping everything it measured.
-    Cancel,
-    /// `U11`: dark and light.
-    ToggleTheme,
-    /// Re-run every environment probe, so a missing tool is recoverable
-    /// without restarting.
-    RecheckEnvironment,
-    /// `U12`.
-    TogglePalette,
-    ClosePalette,
-    /// Type into the palette's query.
-    PaletteInput(String),
-    /// Remove the last character typed.
-    PaletteBackspace,
-    /// Move the highlight, wrapping at both ends.
-    PaletteMove(i32),
-    /// Run whatever is highlighted.
-    PaletteConfirm,
-    /// `U13`: write the session out for someone else to read, redacted.
-    ExportSession,
-    /// `U0.2`: offer to write a configuration into Cargo.toml. Opens the
-    /// dialog; it never writes on its own.
-    OpenApplyDialog(String),
-    /// Confirm the write the dialog is offering.
-    ApplyConfiguration(String),
-    /// Move the first-run flow on, back, or straight to the application.
-    FlowNext,
-    FlowBack,
-    FlowSkip,
-    /// `U9`: raising the tier is always a deliberate act, so this opens the
-    /// dialog rather than changing anything.
-    OpenTierDialog,
-    /// Confirm the tier the dialog is offering.
-    SetTier(binmap_core::config::TrustTier),
-    /// `U2.2`: follow a stack frame in the source pane.
-    SelectFrame(usize),
-    /// `U2.1`: analyse a core dump against the selected target.
-    AnalyseCrash(std::path::PathBuf),
-    /// `U1.3`: choose a reasoner. Refused, with the reason kept, when the row
-    /// cannot be used — the reason is already known, and finding out at the
-    /// first model call would report a setup problem as a session failure.
-    SelectReasoner(String),
-    /// Ask the selected reasoner a question about the current target.
-    StartReasoning,
-    CloseDialogs,
-}
-
-/// Where the first-run flow has got to.
-///
-/// The flow runs when a project is opened for the first time and is skipped
-/// when a previous session restores — you configured it once, and being walked
-/// through it again is a tool that does not remember you.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Stage {
-    /// Step 1: what is missing, and the exact fix.
-    Environment,
-    /// Step 2: which target, and how to measure its runtime.
-    Configure,
-    /// Step 3: who is going to think about this.
-    Reasoner,
-    /// The application proper.
-    #[default]
-    Ready,
-}
-
-impl Stage {
-    /// The three steps, in order. `Ready` is not a step.
-    pub const STEPS: [Stage; 3] = [Stage::Environment, Stage::Configure, Stage::Reasoner];
-
-    /// "Step 1 of 3", as the design labels it.
-    pub fn label(self) -> Option<String> {
-        let position = Stage::STEPS.iter().position(|step| *step == self)?;
-        Some(format!("Step {} of {}", position + 1, Stage::STEPS.len()))
-    }
-
-    pub fn heading(self) -> &'static str {
-        match self {
-            Stage::Environment => "What is missing, and the exact fix",
-            Stage::Configure => "What Binmap found, and the one thing it cannot",
-            Stage::Reasoner => "Who is going to think about this?",
-            Stage::Ready => "",
-        }
-    }
-
-    pub fn blurb(self) -> &'static str {
-        match self {
-            Stage::Environment => {
-                "Every check here maps to a feature that would otherwise fail later, at a worse \
-                 moment. None of it blocks a configuration sweep — the affected axes stay \
-                 unavailable until fixed."
-            }
-            Stage::Configure => {
-                "Targets are read from cargo metadata. The benchmark command is the only thing \
-                 Binmap cannot discover, and without one runtime is simply not an objective — \
-                 never a guessed one."
-            }
-            Stage::Reasoner => {
-                "Binmap measures either way. A reasoner adds explanation, ranking and proposals, \
-                 and may only cite evidence the engine produced."
-            }
-            Stage::Ready => "",
-        }
-    }
-
-    pub fn next(self) -> Stage {
-        match self {
-            Stage::Environment => Stage::Configure,
-            Stage::Configure => Stage::Reasoner,
-            Stage::Reasoner | Stage::Ready => Stage::Ready,
-        }
-    }
-
-    pub fn previous(self) -> Option<Stage> {
-        match self {
-            Stage::Environment | Stage::Ready => None,
-            Stage::Configure => Some(Stage::Environment),
-            Stage::Reasoner => Some(Stage::Configure),
-        }
-    }
-}
-
-/// Which tab of the Findings Inspector is showing.
-///
-/// Lives here rather than in the view so an [`Action`] can name one without
-/// the state layer depending on a view.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum InspectorTab {
-    #[default]
-    Hypothesis,
-    Evidence,
-    Proposal,
-}
-
-impl InspectorTab {
-    pub fn label(self) -> &'static str {
-        match self {
-            InspectorTab::Hypothesis => "Hypothesis",
-            InspectorTab::Evidence => "Evidence",
-            InspectorTab::Proposal => "Proposal",
-        }
-    }
-
-    pub const ALL: [InspectorTab; 3] =
-        [InspectorTab::Hypothesis, InspectorTab::Evidence, InspectorTab::Proposal];
-}
-
-/// One entry in the command palette.
-///
-/// Every action the interface offers is reachable from here, which is the
-/// whole of `U12`. An action that exists only as a click is a bug.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Command {
-    pub label: String,
-    pub group: &'static str,
-    /// The shortcut, where it has one, as the palette prints it.
-    pub shortcut: Option<&'static str>,
-    pub action: Action,
-}
-
-impl AppState {
-    /// Every command, filtered by `query`.
-    ///
-    /// Built from the live state rather than a fixed list, so a view the
-    /// target cannot support is not offered — the same rule the nav rail
-    /// follows, applied where a user is most likely to go looking.
-    pub fn commands(&self, query: &str) -> Vec<Command> {
-        let mut commands = Vec::new();
-
-        for entry in self.nav_entries() {
-            commands.push(Command {
-                label: format!("Go to {}", entry.view.label()),
-                group: "Views",
-                shortcut: None,
-                action: Action::SelectView(entry.view),
-            });
-        }
-
-        commands.push(Command {
-            label: "Sweep build configurations".into(),
-            group: "Analysis",
-            shortcut: Some("⌘⇧T"),
-            action: Action::StartSweep,
-        });
-        if self.is_busy() {
-            commands.push(Command {
-                label: "Cancel the run, keeping what it measured".into(),
-                group: "Analysis",
-                shortcut: Some("Esc"),
-                action: Action::Cancel,
-            });
-        }
-        if self
-            .selected_target()
-            .is_some_and(|target| target.capabilities.has(Capability::SizeAttribution))
-        {
-            commands.push(Command {
-                label: "Attribute size to crates, categories and generics".into(),
-                group: "Analysis",
-                shortcut: Some("⌘⇧S"),
-                action: Action::AttributeSize,
-            });
-        }
-        commands.push(Command {
-            label: "Re-check the environment".into(),
-            group: "Analysis",
-            shortcut: None,
-            action: Action::RecheckEnvironment,
-        });
-
-        for target in self.targets() {
-            commands.push(Command {
-                label: format!("Select target {}", target.id),
-                group: "Targets",
-                shortcut: None,
-                action: Action::SelectTarget(target.id.clone()),
-            });
-        }
-
-        commands.push(Command {
-            label: "Export session with a redaction pass".into(),
-            group: "Session",
-            shortcut: Some("⌘⇧E"),
-            action: Action::ExportSession,
-        });
-        commands.push(Command {
-            label: "Change the trust tier".into(),
-            group: "Session",
-            shortcut: None,
-            action: Action::OpenTierDialog,
-        });
-        commands.push(Command {
-            label: "Switch between the dark and light themes".into(),
-            group: "Session",
-            shortcut: None,
-            action: Action::ToggleTheme,
-        });
-
-        let needle = query.trim().to_lowercase();
-        if needle.is_empty() {
-            return commands;
-        }
-        commands
-            .into_iter()
-            .filter(|command| command.label.to_lowercase().contains(&needle))
-            .collect()
-    }
-}

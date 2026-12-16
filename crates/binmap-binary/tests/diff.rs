@@ -44,7 +44,7 @@ fn a_generic_whose_arguments_changed_is_one_change_not_a_removal_and_an_addition
     assert!(changed.added.is_empty(), "a rename was reported as an addition");
     assert!(changed.removed.is_empty(), "a rename was reported as a removal");
     assert_eq!(changed.grew.len(), 1);
-    assert_eq!(changed.grew[0].name, "app::Tally");
+    assert_eq!(changed.grew[0].name, "app::Tally::describe");
     assert_eq!(changed.grew[0].delta, 200);
 }
 

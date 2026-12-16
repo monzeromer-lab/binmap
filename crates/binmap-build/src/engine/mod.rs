@@ -8,7 +8,16 @@
 //! detach onto a background thread while the caller keeps using the engine.
 //! Nothing here blocks a caller, and nothing here paints.
 
+mod kept;
+mod load;
 pub mod manifest;
+mod profile;
+mod replay;
+mod tools;
+
+pub use tools::Measured;
+
+use kept::{Sizes, Written};
 
 use crate::cargo::CargoBuildSystem;
 use crate::sweep::{Sweep, SweepOptions, SweepState};
@@ -25,7 +34,7 @@ use binmap_measure::HyperfineBenchmark;
 use binmap_session::SessionStore;
 use binmap_session::artifact::{SessionArtifact, TargetMetadata};
 use binmap_verify::GatePlan;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -46,16 +55,26 @@ struct Inner {
     benchmark: Option<Arc<dyn MeasurementSource>>,
     gates: GatePlan,
     targets: RwLock<Vec<Target>>,
-    findings: Mutex<Vec<Finding>>,
-    proposals: Mutex<Vec<Proposal>>,
+    /// By target.
+    findings: Mutex<BTreeMap<String, Vec<Finding>>>,
+    proposals: Mutex<Vec<Offered>>,
     /// Sweep state per run, so a cancelled sweep can be resumed and a finished
     /// one can be written into the session artifact.
     runs: Mutex<BTreeMap<RunId, SweepState>>,
-    /// The most recent size attribution, for the Size Explorer to read.
-    attribution: Mutex<Option<binmap_core::attribution::Attribution>>,
-    /// The most recent crash, for the Stack Pane to read.
-    crash: Mutex<Option<binmap_core::crash::CrashReport>>,
+    /// Sizes by target, each with the one it is compared against.
+    sizes: Mutex<BTreeMap<String, Sizes>>,
+    /// The most recent crash, by target.
+    crashes: Mutex<BTreeMap<String, binmap_core::crash::CrashReport>>,
+    /// Crashes followed back in this session. Never saved.
+    loads: Mutex<BTreeMap<String, binmap_core::load::LoadReport>>,
+    replays: Mutex<BTreeMap<String, binmap_core::replay::ReplayReport>>,
+    /// Profiles by target, each with the one it is compared against.
+    profiles: Mutex<BTreeMap<String, profile::History>>,
+    /// The last change we made to the user's manifest.
+    written: Mutex<Option<Written>>,
     next_run: AtomicU64,
+    /// Targets whose saved session has been read back, or looked for.
+    restored: Mutex<BTreeSet<String>>,
     /// Where sessions live.
     ///
     /// Until an audit found it, nothing in production ever wrote one:
@@ -65,6 +84,24 @@ struct Inner {
     sessions: SessionStore,
 }
 
+/// A question for a model, and which one.
+struct Asked {
+    question: String,
+    reasoner: String,
+    measured: Measured,
+}
+
+/// A proposal, and what it was made from.
+#[derive(Clone)]
+struct Offered {
+    proposal: Proposal,
+    target: String,
+    configuration: BuildConfiguration,
+    /// The manifest the reader was shown a change to.
+    before: String,
+    after: String,
+}
+
 impl BinmapEngine {
     /// Open a project. Discovery runs here, so a caller holding an engine
     /// already knows what the project offers.
@@ -72,9 +109,22 @@ impl BinmapEngine {
     /// If the project declares a benchmark and hyperfine is installed, runtime
     /// becomes an objective; otherwise it does not, and the frontier ranks on
     /// what was actually measured. We never invent a workload.
-    pub fn open(mut config: ProjectConfig, gates: GatePlan) -> Result<Self> {
+    pub fn open(config: ProjectConfig, gates: GatePlan) -> Result<Self> {
+        Self::open_overriding(config, gates, |_| {})
+    }
+
+    /// Open a project with settings that win over its `binmap.toml`.
+    ///
+    /// The order is the point. Set on `config` beforehand they would be
+    /// replaced by whatever the file says.
+    pub fn open_overriding(
+        mut config: ProjectConfig,
+        gates: GatePlan,
+        overrides: impl FnOnce(&mut ProjectConfig),
+    ) -> Result<Self> {
         // The project's own settings, if it has any. F0.2's "configurable".
         crate::settings::apply(&mut config)?;
+        overrides(&mut config);
         let benchmark = config.benchmark.clone().and_then(|command| {
             let runner = ToolRunner::new(EvidenceStore::new(), config.root.clone());
             HyperfineBenchmark::new(runner, command)
@@ -95,7 +145,13 @@ impl BinmapEngine {
         let runner = ToolRunner::new(EvidenceStore::new(), config.root.clone());
         let builder = CargoBuildSystem::new(runner.clone(), config.target_directory.clone())
             .with_profile(config.profile.clone());
-        let targets = builder.targets(&config.root)?;
+        // A page may be beside a program, or be all there is.
+        let page = load::target(&config);
+        let mut targets = match page {
+            Some(_) if !config.root.join("Cargo.toml").is_file() => Vec::new(),
+            _ => builder.targets(&config.root)?,
+        };
+        targets.extend(page);
 
         Ok(Self {
             inner: Arc::new(Inner {
@@ -105,12 +161,17 @@ impl BinmapEngine {
                 benchmark,
                 gates,
                 targets: RwLock::new(targets),
-                findings: Mutex::new(Vec::new()),
+                findings: Mutex::default(),
                 proposals: Mutex::new(Vec::new()),
                 runs: Mutex::new(BTreeMap::new()),
-                attribution: Mutex::new(None),
-                crash: Mutex::new(None),
+                sizes: Mutex::new(BTreeMap::new()),
+                crashes: Mutex::new(BTreeMap::new()),
+                loads: Mutex::new(BTreeMap::new()),
+                replays: Mutex::new(BTreeMap::new()),
+                profiles: Mutex::new(BTreeMap::new()),
+                written: Mutex::new(None),
                 next_run: AtomicU64::new(0),
+                restored: Mutex::new(BTreeSet::new()),
                 sessions,
             }),
         })
@@ -146,27 +207,96 @@ impl BinmapEngine {
     /// Returns the number of runs adopted. Findings arrive already
     /// revalidated: import re-runs the grounding check, so a hand-edited
     /// artifact cannot inject a claim that cites evidence nobody issued.
+    ///
+    /// Once per target. What is on disk is older than what has been measured
+    /// since, so reading it a second time would put old figures back.
     pub fn restore(&self, target_id: &str) -> Result<usize> {
-        let Some(outcome) = self.inner.sessions.load(target_id)? else {
+        if !self.inner.restored.lock().expect("restored poisoned").insert(target_id.to_string()) {
             return Ok(0);
-        };
+        }
+        let loaded = self.inner.sessions.load(target_id).map_err(|error| {
+            // The next run saves over it. What is in there may still be worth
+            // something to a newer version, or to whoever can mend it.
+            match self.inner.sessions.set_aside(target_id) {
+                Ok(aside) => Error::Other(format!(
+                    "what was measured before cannot be read, so it was kept as {}: {error}",
+                    aside.display()
+                )),
+                Err(_) => error,
+            }
+        });
+        let Some(outcome) = loaded? else { return Ok(0) };
 
         self.inner.runner.store().adopt(outcome.artifact.evidence.clone());
-        self.inner.findings.lock().expect("findings poisoned").extend(outcome.findings);
-        if outcome.artifact.attribution.is_some() {
-            *self.inner.attribution.lock().expect("attribution poisoned") =
-                outcome.artifact.attribution.clone();
+        self.inner.keep_findings(target_id, outcome.findings);
+        // One without areas was written by a version that did not divide the
+        // file into them. It cannot be drawn, so it counts as not checked.
+        let attribution = outcome.artifact.attribution.clone().filter(|a| !a.regions.is_empty());
+        let mut adopted = usize::from(attribution.is_some());
+        if let Some(current) = attribution {
+            let baseline = outcome.artifact.run_state(kept::SIZE_BASELINE).and_then(Result::ok);
+            self.inner
+                .sizes
+                .lock()
+                .expect("sizes poisoned")
+                .insert(target_id.to_string(), Sizes { current: Some(current), baseline });
+        }
+        if let Some(Ok(crash)) = outcome.artifact.run_state(kept::CRASH) {
+            self.inner
+                .crashes
+                .lock()
+                .expect("crashes poisoned")
+                .insert(target_id.to_string(), crash);
+        }
+        if let Some(Ok(load)) = outcome.artifact.run_state(kept::LOAD) {
+            self.inner.loads.lock().expect("loads poisoned").insert(target_id.to_string(), load);
+        }
+        // Each target's session has its own copy of this. Only the one that
+        // still matches the file is true.
+        if let Some(Ok(written)) = outcome.artifact.run_state::<Written>(kept::WRITTEN)
+            && written.is_untouched()
+        {
+            *self.inner.written.lock().expect("written poisoned") = Some(written);
         }
 
-        let mut adopted = usize::from(outcome.artifact.attribution.is_some());
+        let mut sweeps: Vec<SweepState> = Vec::new();
         for record in &outcome.artifact.runs {
+            if record.kind == profile::RECORD {
+                if let Some(Ok(history)) =
+                    outcome.artifact.run_state::<profile::History>(&record.id)
+                {
+                    adopted += usize::from(history.current.is_some());
+                    self.inner
+                        .profiles
+                        .lock()
+                        .expect("profiles poisoned")
+                        .insert(target_id.to_string(), history);
+                }
+                continue;
+            }
             if record.kind != "sweep" {
                 continue;
             }
-            if let Some(Ok(state)) = outcome.artifact.run_state::<SweepState>(&record.id) {
-                self.inner.runs.lock().expect("runs poisoned").insert(state.run.clone(), state);
-                adopted += 1;
+            // An older version wrote every target's sweeps into each session.
+            if let Some(Ok(state)) = outcome.artifact.run_state::<SweepState>(&record.id)
+                && state.target == target_id
+            {
+                sweeps.push(state);
             }
+        }
+        adopted += sweeps.len();
+        // Names are given in the order of the sweeps and are only unique in
+        // one session, so two targets have the same ones. All are renamed or
+        // none, to keep that order.
+        let taken = |state: &SweepState| {
+            self.inner.runs.lock().expect("runs poisoned").contains_key(&state.run)
+        };
+        let renamed = sweeps.iter().any(taken);
+        for mut state in sweeps {
+            if renamed {
+                state.run = self.inner.mint_run();
+            }
+            self.inner.runs.lock().expect("runs poisoned").insert(state.run.clone(), state);
         }
         Ok(adopted)
     }
@@ -190,13 +320,13 @@ impl BinmapEngine {
         let tier = self.inner.config.read().expect("config poisoned").trust_tier;
         tier.require(TrustTier::Tune, "write [profile.release] into Cargo.toml")?;
 
-        let proposal = self
+        let offered = self
             .inner
             .proposals
             .lock()
             .expect("proposals poisoned")
             .iter()
-            .find(|p| p.id == proposal_id)
+            .rfind(|offered| offered.proposal.id == proposal_id)
             .cloned()
             .ok_or_else(|| {
                 Error::Other(format!("`{proposal_id}` is not a proposal this session produced"))
@@ -204,33 +334,37 @@ impl BinmapEngine {
 
         // The configuration behind it must have passed. A proposal is only as
         // good as the measurement it came from.
-        let name = proposal_id.strip_prefix("apply-").unwrap_or(proposal_id);
-        let rejected = self
-            .inner
-            .runs
-            .lock()
-            .expect("runs poisoned")
-            .values()
-            .flat_map(|state| state.measured.iter())
-            .find(|m| m.name == name)
-            .and_then(|m| m.report.rejected_by());
-        if let Some(gate) = rejected {
+        let Offered { proposal, target, configuration, before, after } = offered;
+        let name = configuration.name();
+        let measured = self.inner.measured(&target, &name).ok_or_else(|| {
+            Error::Other(format!("`{name}` was not measured, so nothing says it works"))
+        })?;
+        if let Some(gate) = measured.report.rejected_by() {
             return Err(Error::Other(format!(
                 "`{name}` was rejected by {gate} and will not be written"
             )));
+        }
+        if !measured.built {
+            return Err(Error::Other(format!("`{name}` did not build and will not be written")));
         }
 
         let manifest = proposal
             .writes
             .first()
             .ok_or_else(|| Error::Other(format!("`{proposal_id}` writes nothing")))?;
-
-        let before =
+        // Written over, an undo would put back the settings we just replaced
+        // and call them the ones from before.
+        if before == after {
+            return Err(Error::Other(format!("{} already has these settings", manifest.display())));
+        }
+        let now =
             std::fs::read_to_string(manifest).map_err(|source| Error::io(manifest, source))?;
-        let configuration = self.configuration_named(name).ok_or_else(|| {
-            Error::Other(format!("the configuration behind `{proposal_id}` is no longer known"))
-        })?;
-        let after = manifest::with_release_profile(&before, &configuration);
+        if now != before {
+            return Err(Error::Other(format!(
+                "{} has changed since these lines were shown. Look at them again",
+                manifest.display()
+            )));
+        }
 
         // Recorded before the write, like every other tool invocation.
         let pending = self.inner.runner.store().begin(binmap_core::evidence::ToolInvocation::new(
@@ -255,19 +389,85 @@ impl BinmapEngine {
             }
         }
 
+        *self.inner.written.lock().expect("written poisoned") = Some(Written {
+            manifest: manifest.clone(),
+            configuration: name.clone(),
+            before,
+            after,
+        });
+        self.keep_written(&target);
+
         Ok(format!("Wrote {} into {}", configuration.describe(), manifest.display()))
     }
 
-    /// The configuration one of this session's measurements was built under.
-    fn configuration_named(&self, name: &str) -> Option<BuildConfiguration> {
-        self.inner
+    /// Put the manifest back the way it was before the last [`apply`].
+    ///
+    /// Refused once the file has been edited since: putting the old text back
+    /// would take the user's own edits with it.
+    ///
+    /// [`apply`]: BinmapEngine::apply
+    pub fn undo(&self) -> Result<String> {
+        let tier = self.inner.config.read().expect("config poisoned").trust_tier;
+        tier.require(TrustTier::Tune, "put Cargo.toml back")?;
+
+        let written = self
+            .inner
+            .written
+            .lock()
+            .expect("written poisoned")
+            .clone()
+            .ok_or_else(|| Error::Other("there is no change of ours to undo".into()))?;
+        if !written.is_untouched() {
+            return Err(Error::Other(format!(
+                "{} has been edited since Binmap wrote to it, so putting the old version back \
+                 would lose those edits. Remove the settings by hand instead.",
+                written.manifest.display()
+            )));
+        }
+
+        let pending = self.inner.runner.store().begin(binmap_core::evidence::ToolInvocation::new(
+            "binmap:undo",
+            [written.configuration.clone(), written.manifest.display().to_string()],
+        ));
+        if let Err(source) = std::fs::write(&written.manifest, &written.before) {
+            self.inner.runner.store().complete(pending, format!("failed to write: {source}"), -1);
+            return Err(Error::io(&written.manifest, source));
+        }
+        self.inner.runner.store().complete(
+            pending,
+            manifest::unified_diff(&written.manifest, &written.after, &written.before),
+            0,
+        );
+        *self.inner.written.lock().expect("written poisoned") = None;
+        let targets: BTreeSet<String> = self
+            .inner
             .runs
             .lock()
             .expect("runs poisoned")
             .values()
-            .flat_map(|state| state.measured.iter())
-            .find(|m| m.name == name)
-            .map(|m| m.configuration.clone())
+            .filter(|state| state.measured.iter().any(|m| m.name == written.configuration))
+            .map(|state| state.target.clone())
+            .collect();
+        for target in targets {
+            self.keep_written(&target);
+        }
+        Ok(format!("{} is back the way it was", written.manifest.display()))
+    }
+
+    /// Save the session of a target a change was made for.
+    ///
+    /// The manifest is already written by now, so failing to note it is not a
+    /// failure of the write.
+    fn keep_written(&self, target: &str) {
+        // Saving writes the whole session, so what is there is read first.
+        if let Err(error) = self.restore(target) {
+            tracing::warn!("{error}");
+        }
+        if let Ok(target) = self.target_by_id(target)
+            && let Err(error) = self.inner.persist(&target)
+        {
+            tracing::warn!("the change could not be noted in the session: {error}");
+        }
     }
 
     /// Write the session now. Exposed for tests; production persists at the
@@ -281,12 +481,19 @@ impl BinmapEngine {
     /// applied (`U13`).
     pub fn export(&self, target: &Target, path: &std::path::Path) -> Result<String> {
         let mut artifact = SessionArtifact::new(self.inner.metadata_for(target))
-            .with_findings(self.findings())
+            .with_findings(self.inner.findings_about(&target.id))
             .with_evidence(self.inner.runner.store().records())
-            .with_gates(self.inner.gate_reports());
-        for (id, state) in self.inner.runs.lock().expect("runs poisoned").iter() {
-            artifact = artifact.with_run(id.to_string(), "sweep", state)?;
+            .with_gates(self.inner.gate_reports(&target.id));
+        for state in self.inner.runs_of(&target.id) {
+            artifact = artifact.with_run(state.run.to_string(), "sweep", &state)?;
         }
+        if let Some(history) = self.inner.profile_history(&target.id) {
+            artifact =
+                artifact.with_run(profile::RECORD, profile::RECORD, &history.without_source())?;
+        }
+        // What was written into Cargo.toml stays out: it is the user's whole
+        // file, and nobody reading the export needs it.
+        artifact = self.inner.with_readings(artifact, &target.id)?;
         Ok(self.inner.sessions.export(&artifact, path)?.describe())
     }
 
@@ -301,7 +508,17 @@ impl BinmapEngine {
         events: &dyn EventSink,
         cancellation: &Cancellation,
     ) {
+        // Saving writes the whole session, so what is there is read first.
+        if let Err(error) = self.restore(&target.id) {
+            tracing::warn!("{error}");
+        }
         self.inner.run_sweep(run, target, events, cancellation);
+    }
+
+    /// A name for a sweep that no other has. Read the session back first: a
+    /// name that is already in it goes on with that sweep.
+    pub fn mint_run(&self) -> RunId {
+        self.inner.mint_run()
     }
 
     pub fn target_by_id(&self, id: &str) -> Result<Target> {
@@ -310,9 +527,51 @@ impl BinmapEngine {
 }
 
 impl Inner {
+    /// One configuration's result, from the sweep whose results are shown.
+    ///
+    /// The same settings can have been tried before, when a test was broken,
+    /// or on another program. Those are not what the reader is looking at.
+    fn measured(&self, target: &str, name: &str) -> Option<crate::sweep::MeasuredConfiguration> {
+        let runs = self.runs.lock().expect("runs poisoned");
+        let state = binmap_core::facade::in_view(runs.values(), |state| {
+            (state.target == target && !state.measured.is_empty()).then_some(state.complete)
+        })?;
+        state.measured.iter().find(|m| m.name == name).cloned()
+    }
+
     /// Whether this project permits a cloud model (`DESIGN-AI §6.3`).
     fn allow_cloud_models(&self) -> bool {
         self.config.read().expect("config poisoned").allow_cloud_models
+    }
+
+    /// The very program that crashed, if it is still on this machine.
+    ///
+    /// Our own build is a poor first guess: it goes to a directory of its own,
+    /// so its build id differs from the one cargo made for the user, and a
+    /// core from `cargo run` was refused every time. Only a matching build id
+    /// is taken here. Anything weaker is left to the build, which says so.
+    fn binary_that_crashed(
+        &self,
+        target: &Target,
+        dump: &binmap_crash::CoreDump,
+        core: &[u8],
+    ) -> Option<std::path::PathBuf> {
+        use binmap_crash::correspondence::{self, Correspondence};
+
+        // The path the kernel wrote down, then every profile cargo has built.
+        let recorded = dump.executable_mapping().map(|mapping| mapping.path.clone().into());
+        let built = self.config.read().expect("config poisoned").root.join("target");
+        let profiles = std::fs::read_dir(built)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| Some(entry.ok()?.path().join(&target.name)));
+        recorded.into_iter().chain(profiles).find(|path: &std::path::PathBuf| {
+            std::fs::read(path).is_ok_and(|binary| {
+                let verdict =
+                    correspondence::verify(dump, core, &binary, &path.display().to_string());
+                matches!(verdict, Ok(Correspondence::Certain { .. }))
+            })
+        })
     }
 
     /// Analyse a core dump against a target's binary (`F2.1`–`F2.8`).
@@ -328,19 +587,29 @@ impl Inner {
     ) -> Result<binmap_core::crash::CrashReport> {
         use binmap_crash::{CoreDump, bias, classify, correspondence, modules, symbolize, unwind};
 
-        let artifact = self
-            .builder
-            .build(target, &BuildConfiguration::default_release())?
-            .artifact
-            .ok_or_else(|| {
-                Error::Other(format!("{} did not produce a binary to compare against", target.name))
-            })?;
-
         let core_data = std::fs::read(core).map_err(|source| Error::io(core, source))?;
-        let binary = std::fs::read(&artifact).map_err(|source| Error::io(&artifact, source))?;
-
         let dump = CoreDump::parse(&core_data)?;
         let thread = dump.crashing_thread();
+
+        let artifact = match self.binary_that_crashed(target, &dump, &core_data) {
+            Some(found) => found,
+            None => {
+                // The build goes where a sweep's baseline does.
+                let directory =
+                    self.config.read().expect("config poisoned").target_directory.clone();
+                let _lock = crate::lock::ProjectLock::acquire(&directory)?;
+                self.builder
+                    .build(target, &BuildConfiguration::default_release())?
+                    .artifact
+                    .ok_or_else(|| {
+                        Error::Other(format!(
+                            "{} did not produce a binary to compare against",
+                            target.name
+                        ))
+                    })?
+            }
+        };
+        let binary = std::fs::read(&artifact).map_err(|source| Error::io(&artifact, source))?;
         let path = artifact.display().to_string();
 
         let verdict = correspondence::verify(&dump, &core_data, &binary, &path)?;
@@ -390,7 +659,9 @@ impl Inner {
             .collect();
 
         let crash = classify::classify(&dump, thread, &resolved);
-        Ok(binmap_crash::report::assemble(thread, &stack, &resolved, &crash, &verdict, &derived))
+        let report =
+            binmap_crash::report::assemble(thread, &stack, &resolved, &crash, &verdict, &derived);
+        Ok(binmap_core::crash::CrashReport { ran: dump.arguments.clone(), ..report })
     }
 
     /// Drive one reasoning session, relaying its transcript as it goes
@@ -404,9 +675,9 @@ impl Inner {
         &self,
         run: RunId,
         target: &Target,
-        question: &str,
-        reasoner: &str,
+        Asked { question, reasoner, measured }: &Asked,
         events: &dyn EventSink,
+        cancellation: &Cancellation,
     ) {
         use binmap_agent::backend::ModelBackend;
 
@@ -416,7 +687,7 @@ impl Inner {
             total: None,
         });
 
-        let registry = binmap_agent::Registry::phase_one();
+        let registry = binmap_agent::Registry::built_in();
         let mut gate = binmap_agent::Gate::new();
         let config = binmap_agent::AgentConfig::default();
 
@@ -430,34 +701,34 @@ impl Inner {
             }
         };
 
+        let tier = self.config.read().expect("config poisoned").trust_tier;
         let mut session = binmap_agent::Session {
             backend: backend.as_ref(),
             registry: &registry,
             gate: &mut gate,
             store: self.runner.store(),
+            tools: measured,
             config,
-            tier: self.config.read().expect("config poisoned").trust_tier,
+            tier,
+            // As it happens, on the same stream as everything else.
+            on_event: Some(&|event| {
+                let event = Box::new(event.clone());
+                events.emit(EngineEvent::Transcript { run: run.clone(), event });
+            }),
+            cancellation: cancellation.clone(),
         };
         let outcome = session.run(question);
-
-        // Relay the transcript on the same stream as everything else, so the
-        // panel is updated by the mechanism that already updates every view.
-        for event in outcome.transcript.events() {
-            events
-                .emit(EngineEvent::Transcript { run: run.clone(), event: Box::new(event.clone()) });
-        }
 
         // Findings are persisted before the terminal event, as everywhere else:
         // a harness that exits on the terminal event would otherwise lose them.
         if !outcome.findings.is_empty() {
-            let mut findings = self.findings.lock().expect("findings poisoned");
             for finding in &outcome.findings {
                 events.emit(EngineEvent::Finding {
                     run: run.clone(),
                     finding: Box::new(finding.clone()),
                 });
-                findings.push(finding.clone());
             }
+            self.keep_findings(&target.id, outcome.findings.clone());
         }
 
         // A session that failed is a failed run, and must not leave on
@@ -469,6 +740,9 @@ impl Inner {
         match &outcome.stop_reason {
             binmap_core::transcript::StopReason::Failed { error } => {
                 events.emit(EngineEvent::Failed { run, error: error.clone() })
+            }
+            binmap_core::transcript::StopReason::Cancelled => {
+                events.emit(EngineEvent::Cancelled { run, completed: 0 })
             }
             _ => events.emit(EngineEvent::Finished { run, summary: outcome.summary() }),
         }
@@ -499,6 +773,12 @@ impl Inner {
         )
     }
 
+    /// The manifest we may write to, and the profile in it that is swept.
+    fn manifest(&self) -> (std::path::PathBuf, String) {
+        let config = self.config.read().expect("config poisoned");
+        (config.root.join("Cargo.toml"), config.profile.clone())
+    }
+
     fn target_by_id(&self, id: &str) -> Result<Target> {
         self.targets
             .read()
@@ -514,16 +794,17 @@ impl Inner {
     /// The counter restarts at zero each process, so after a restored session
     /// adopted `run-0001` the next sweep minted `run-0001` too — and, finding
     /// state under that key, resumed the old run instead of starting a new
-    /// one. Skipping past what is already there is the fix, and it is cheap
-    /// because runs are few.
+    /// one. Past the highest that is there, and not into a gap: the names are
+    /// also how the sweeps are ordered.
     fn mint_run(&self) -> RunId {
-        loop {
-            let candidate =
-                RunId(format!("run-{:04}", self.next_run.fetch_add(1, Ordering::SeqCst) + 1));
-            if !self.runs.lock().expect("runs poisoned").contains_key(&candidate) {
-                return candidate;
-            }
-        }
+        let runs = self.runs.lock().expect("runs poisoned");
+        let highest = runs
+            .keys()
+            .filter_map(|run| run.0.strip_prefix("run-")?.parse::<u64>().ok())
+            .max()
+            .unwrap_or(0);
+        self.next_run.fetch_max(highest, Ordering::SeqCst);
+        RunId(format!("run-{:04}", self.next_run.fetch_add(1, Ordering::SeqCst) + 1))
     }
 
     fn run_sweep(
@@ -547,6 +828,13 @@ impl Inner {
         // MiriClean reported "no sanitizer is available" on machines that had
         // just been probed and found one.
         let mut gates = self.gates.clone();
+        let declared = self.config.read().expect("config poisoned").test_command.clone();
+        if let Some(test) = &declared {
+            gates = gates.testing_with(binmap_core::evidence::ToolInvocation::new(
+                test.program.clone(),
+                test.arguments.clone(),
+            ));
+        }
         if gates.miri.is_none() && self.runner.is_available("cargo-miri") {
             gates = gates.sanitizing_with(binmap_core::evidence::ToolInvocation::new(
                 "cargo",
@@ -567,7 +855,8 @@ impl Inner {
         // Reporting that as a failing suite condemned every configuration of a
         // perfectly healthy crate — corpus/wasm swept ninety-six and passed
         // none of them.
-        if let Some(target) = crate::project::default_target(&root)
+        if declared.is_none()
+            && let Some(target) = crate::project::default_target(&root)
             && !self.builder.host().is_some_and(|host| host == target)
         {
             gates = gates.without_tests(format!(
@@ -589,13 +878,12 @@ impl Inner {
 
         // Findings are kept as they stream, so a view opened mid-run has
         // something to show without waiting for the end.
-        let collector = FindingCollector { inner: events, findings: Mutex::new(Vec::new()) };
+        let collector = FindingCollector::holding(events);
         let outcome = sweep.run(target, &mut state, &collector, cancellation);
+        let ended = collector.held.into_inner().expect("collector poisoned");
 
-        self.findings
-            .lock()
-            .expect("findings poisoned")
-            .extend(collector.findings.into_inner().expect("collector poisoned"));
+        let found = collector.findings.into_inner().expect("collector poisoned");
+        self.keep_findings(&target.id, found);
         self.runs.lock().expect("runs poisoned").insert(run.clone(), state);
 
         // Persist before reporting, so a session that is interrupted a moment
@@ -612,7 +900,11 @@ impl Inner {
                 run,
                 error: format!("the run finished but the session could not be saved: {error}"),
             }),
-            (Ok(()), Ok(())) => {}
+            (Ok(()), Ok(())) => {
+                // The sweep says how it ended; it is passed on only now that
+                // there is something behind it to read.
+                events.emit(ended.unwrap_or(EngineEvent::Finished { run, summary: String::new() }));
+            }
         }
     }
 
@@ -621,13 +913,10 @@ impl Inner {
     /// The git probe already establishes both; the artifact was hardcoding
     /// `dirty: false` and discarding it.
     fn provenance_of_the_tree(&self) -> (Option<String>, bool) {
-        let probes = crate::environment::probe_all(&self.runner);
-        let Some(git) = probes.iter().find(|probe| probe.name == "git") else {
-            return (None, false);
-        };
-        let dirty = git.detail.contains("uncommitted");
-        let commit = git.detail.split(',').next().map(str::trim).filter(|c| !c.is_empty());
-        (commit.map(str::to_string), dirty)
+        match crate::environment::commit(&self.runner) {
+            Some((commit, dirty)) => (Some(commit), dirty),
+            None => (None, false),
+        }
     }
 
     fn metadata_for(&self, target: &Target) -> TargetMetadata {
@@ -637,12 +926,10 @@ impl Inner {
             .at_root(self.config.read().expect("config poisoned").root.clone())
     }
 
-    /// Every gate report this session produced.
-    fn gate_reports(&self) -> Vec<binmap_core::gate::VerificationReport> {
-        self.runs
-            .lock()
-            .expect("runs poisoned")
-            .values()
+    /// Every gate report this session produced for one target.
+    fn gate_reports(&self, target: &str) -> Vec<binmap_core::gate::VerificationReport> {
+        self.runs_of(target)
+            .iter()
             .flat_map(|state| state.measured.iter().map(|m| m.report.clone()))
             .collect()
     }
@@ -661,15 +948,19 @@ impl Inner {
             own_crates: self.own_crates(),
         };
 
-        let collector = FindingCollector { inner: events, findings: Mutex::new(Vec::new()) };
+        let collector = FindingCollector::new(events);
         match analysis.run(run.clone(), target, &collector, cancellation) {
             Ok(attribution) => {
-                self.findings
-                    .lock()
-                    .expect("findings poisoned")
-                    .extend(collector.findings.into_inner().expect("collector poisoned"));
+                let found = collector.findings.into_inner().expect("collector poisoned");
+                self.drop_findings(&target.id, &["driver-", "mono-"]);
+                self.keep_findings(&target.id, found);
                 let summary = analysis.summary(&attribution);
-                *self.attribution.lock().expect("attribution poisoned") = Some(attribution);
+                self.sizes
+                    .lock()
+                    .expect("sizes poisoned")
+                    .entry(target.id.clone())
+                    .or_default()
+                    .record(attribution);
 
                 // Persist before reporting, so a harness that exits on the
                 // terminal event does not exit during the write.
@@ -700,24 +991,177 @@ impl Inner {
             .read()
             .expect("targets poisoned")
             .iter()
-            .map(|target| target.package.replace('-', "_"))
+            // The package and the target: `wf`'s code is in a crate called `wf`,
+            // whatever the package around it is called.
+            .flat_map(|target| [&target.package, &target.name])
+            .map(|name| name.replace('-', "_"))
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect()
     }
 
+    fn profile_history(&self, target: &str) -> Option<profile::History> {
+        self.profiles.lock().expect("profiles poisoned").get(target).cloned()
+    }
+
+    /// Put a run's findings in place of the ones the same analysis left last
+    /// time.
+    ///
+    /// Not appended. A function that is no longer hot would otherwise keep its
+    /// finding for the rest of the session, beside the ones that contradict it.
+    fn replace_findings(
+        &self,
+        analysis: &str,
+        target: &Target,
+        found: Vec<Finding>,
+        run: &RunId,
+        events: &dyn EventSink,
+    ) {
+        self.drop_findings(&target.id, &[&format!("{analysis}-{}-", target.id)]);
+        for finding in &found {
+            events.emit(EngineEvent::Finding {
+                run: run.clone(),
+                finding: Box::new(finding.clone()),
+            });
+        }
+        self.keep_findings(&target.id, found);
+    }
+
+    /// Add what was found about a target. One found before under the same name
+    /// is the older answer to the same question.
+    fn keep_findings(&self, target: &str, found: Vec<Finding>) {
+        let mut findings = self.findings.lock().expect("findings poisoned");
+        let kept = findings.entry(target.to_string()).or_default();
+        for finding in found {
+            match kept.iter_mut().find(|old| old.id() == finding.id()) {
+                Some(old) => *old = finding,
+                None => kept.push(finding),
+            }
+        }
+    }
+
+    /// Forget what an analysis found that is about to be found again.
+    fn drop_findings(&self, target: &str, prefixes: &[&str]) {
+        let mut findings = self.findings.lock().expect("findings poisoned");
+        if let Some(kept) = findings.get_mut(target) {
+            kept.retain(|finding| !prefixes.iter().any(|prefix| finding.id().starts_with(prefix)));
+        }
+    }
+
+    fn findings_about(&self, target: &str) -> Vec<Finding> {
+        self.findings.lock().expect("findings poisoned").get(target).cloned().unwrap_or_default()
+    }
+
+    /// The sweeps of one target. A session is one target's, and another's
+    /// written into it would come back over whatever that one had since.
+    fn runs_of(&self, target: &str) -> Vec<SweepState> {
+        let runs = self.runs.lock().expect("runs poisoned");
+        runs.values().filter(|state| state.target == target).cloned().collect()
+    }
+
+    /// Run one analysis on a thread of its own.
+    ///
+    /// A profile's sampler is tied to its thread: only the thread that started
+    /// the traced process may trace it.
+    fn detach(
+        self: &Arc<Self>,
+        run: RunId,
+        events: Arc<dyn EventSink>,
+        cancellation: &Cancellation,
+        work: impl FnOnce(&Inner, RunId, &dyn EventSink, &Cancellation) + Send + 'static,
+    ) -> Result<(RunId, Cancellation)> {
+        let inner = Arc::clone(self);
+        let detached = run.clone();
+        let cancel = cancellation.clone();
+        std::thread::Builder::new()
+            .name(format!("binmap-{run}"))
+            .spawn(move || {
+                let run = detached.clone();
+                let work = || work(&inner, detached, events.as_ref(), &cancel);
+                // Whoever is waiting for the end would wait for ever, and a
+                // window that thinks something is running refuses everything.
+                if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+                    let said = panic
+                        .downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| panic.downcast_ref::<&str>().map(|said| said.to_string()))
+                        .unwrap_or_else(|| "no reason was given".into());
+                    let error = format!("Binmap itself failed, which is a bug in it: {said}");
+                    events.emit(EngineEvent::Failed { run, error });
+                }
+            })
+            .map_err(|source| Error::Other(format!("could not start the run: {source}")))?;
+        Ok((run, cancellation.clone()))
+    }
+
+    /// Analyse a crash, keep it, and say how it went.
+    ///
+    /// The target is built first, which can take minutes, so this is never
+    /// done on the thread that asked.
+    fn run_crash(
+        &self,
+        run: RunId,
+        target: &Target,
+        core: &std::path::Path,
+        events: &dyn EventSink,
+        cancellation: &Cancellation,
+    ) {
+        events.emit(EngineEvent::Started {
+            run: run.clone(),
+            description: format!("Reading the crash in {}", target.name),
+            total: None,
+        });
+        let kept = self.analyse_crash(target, core).and_then(|report| {
+            cancellation.check()?;
+            let summary = format!("{} · {}", report.title, report.describe());
+            self.crashes.lock().expect("crashes poisoned").insert(target.id.clone(), report);
+            // Whatever was followed back belonged to the crash before this.
+            self.replays.lock().expect("replays poisoned").remove(&target.id);
+            self.persist(target)?;
+            Ok(summary)
+        });
+        events.emit(match kept {
+            Ok(summary) => EngineEvent::Finished { run, summary },
+            Err(Error::Cancelled) => EngineEvent::Cancelled { run, completed: 0 },
+            Err(error) => EngineEvent::Failed { run, error: error.to_string() },
+        });
+    }
+
+    /// Add one target's size and crash to what is being written.
+    fn with_readings(&self, artifact: SessionArtifact, target: &str) -> Result<SessionArtifact> {
+        let sizes =
+            self.sizes.lock().expect("sizes poisoned").get(target).cloned().unwrap_or_default();
+        let mut artifact = artifact.with_attribution(sizes.current);
+        if let Some(baseline) = &sizes.baseline {
+            artifact = artifact.with_run(kept::SIZE_BASELINE, kept::SIZE_BASELINE, baseline)?;
+        }
+        if let Some(crash) = self.crashes.lock().expect("crashes poisoned").get(target) {
+            artifact = artifact.with_run(kept::CRASH, kept::CRASH, crash)?;
+        }
+        if let Some(load) = self.loads.lock().expect("loads poisoned").get(target) {
+            artifact = artifact.with_run(kept::LOAD, kept::LOAD, load)?;
+        }
+        Ok(artifact)
+    }
+
     /// Write everything this session knows to disk.
     fn persist(&self, target: &Target) -> Result<()> {
         let mut artifact = SessionArtifact::new(self.metadata_for(target))
-            .with_findings(self.findings.lock().expect("findings poisoned").clone())
+            .with_findings(self.findings_about(&target.id))
             .with_evidence(self.runner.store().records())
-            .with_gates(self.gate_reports())
-            .with_attribution(self.attribution.lock().expect("attribution poisoned").clone());
+            .with_gates(self.gate_reports(&target.id));
+        artifact = self.with_readings(artifact, &target.id)?;
+        if let Some(written) = self.written.lock().expect("written poisoned").as_ref() {
+            artifact = artifact.with_run(kept::WRITTEN, kept::WRITTEN, written)?;
+        }
 
         // Run state travels as opaque JSON: its shape is this crate's
         // business, and the interface must not learn it.
-        for (id, state) in self.runs.lock().expect("runs poisoned").iter() {
-            artifact = artifact.with_run(id.to_string(), "sweep", state)?;
+        for state in self.runs_of(&target.id) {
+            artifact = artifact.with_run(state.run.to_string(), "sweep", &state)?;
+        }
+        if let Some(history) = self.profile_history(&target.id) {
+            artifact = artifact.with_run(profile::RECORD, profile::RECORD, &history)?;
         }
 
         self.sessions.save(&artifact)?;
@@ -780,12 +1224,30 @@ fn summarise(state: &SweepState) -> SweepSummary {
 struct FindingCollector<'a> {
     inner: &'a dyn EventSink,
     findings: Mutex<Vec<Finding>>,
+    /// Keep the last event back rather than pass it on: whoever hears a run
+    /// has ended reads its result at once, so the result has to be there.
+    holds: bool,
+    held: Mutex<Option<EngineEvent>>,
+}
+
+impl<'a> FindingCollector<'a> {
+    fn new(inner: &'a dyn EventSink) -> Self {
+        Self { inner, findings: Mutex::default(), holds: false, held: Mutex::default() }
+    }
+
+    fn holding(inner: &'a dyn EventSink) -> Self {
+        Self { holds: true, ..Self::new(inner) }
+    }
 }
 
 impl EventSink for FindingCollector<'_> {
     fn emit(&self, event: EngineEvent) {
         if let EngineEvent::Finding { finding, .. } = &event {
             self.findings.lock().expect("collector poisoned").push((**finding).clone());
+        }
+        if self.holds && event.is_terminal() {
+            *self.held.lock().expect("collector poisoned") = Some(event);
+            return;
         }
         self.inner.emit(event);
     }
@@ -803,9 +1265,31 @@ impl Engine for BinmapEngine {
     fn start(&self, request: Request, events: Arc<dyn EventSink>) -> Result<(RunId, Cancellation)> {
         let cancellation = Cancellation::new();
 
+        // Every run ends by writing the whole session. One that started
+        // without reading it first would write over everything measured
+        // before: measuring the size from a script erased the timings.
+        if let Request::Sweep { target }
+        | Request::AttributeSize { target }
+        | Request::NoiseFloor { target }
+        | Request::AnalyseCrash { target, .. }
+        | Request::Profile { target }
+        | Request::Load { target }
+        | Request::Replay { target } = &request
+        {
+            // One that cannot be read has been set aside, so nothing is lost
+            // by measuring; whoever opened the target was told.
+            if let Err(error) = self.restore(target) {
+                tracing::warn!("{error}");
+            }
+        }
+
         let (run, target) = match request {
             Request::Sweep { target } => (self.inner.mint_run(), self.inner.target_by_id(&target)?),
             Request::ResumeSweep { run } => {
+                let about = self.inner.runs.lock().expect("runs poisoned").get(&run).cloned();
+                if let Some(Err(error)) = about.map(|state| self.restore(&state.target)) {
+                    tracing::warn!("{error}");
+                }
                 let state = self
                     .inner
                     .runs
@@ -836,21 +1320,14 @@ impl Engine for BinmapEngine {
                 target.capabilities.require(binmap_core::Capability::SizeAttribution)?;
 
                 let run = RunId(format!("size-{}", target.id.replace("::", "-")));
-                let inner = Arc::clone(&self.inner);
-                let detached = run.clone();
-                let detached_cancellation = cancellation.clone();
-                std::thread::Builder::new()
-                    .name(format!("binmap-{run}"))
-                    .spawn(move || {
-                        inner.run_attribution(
-                            detached,
-                            &target,
-                            events.as_ref(),
-                            &detached_cancellation,
-                        );
-                    })
-                    .map_err(|source| Error::Other(format!("could not start the run: {source}")))?;
-                return Ok((run, cancellation));
+                return self.inner.detach(
+                    run,
+                    events,
+                    &cancellation,
+                    move |inner, run, events, cancellation| {
+                        inner.run_attribution(run, &target, events, cancellation);
+                    },
+                );
             }
             // Applying is not a sweep: it is one write, it finishes in
             // milliseconds, and the user is waiting for the answer. It runs
@@ -863,6 +1340,16 @@ impl Engine for BinmapEngine {
                     Err(error) => events
                         .emit(EngineEvent::Failed { run: run.clone(), error: error.to_string() }),
                 }
+                return Ok((run, cancellation));
+            }
+            Request::Undo => {
+                let run = RunId("undo".into());
+                events.emit(match self.undo() {
+                    Ok(summary) => EngineEvent::Finished { run: run.clone(), summary },
+                    Err(error) => {
+                        EngineEvent::Failed { run: run.clone(), error: error.to_string() }
+                    }
+                });
                 return Ok((run, cancellation));
             }
             Request::Verify { proposal } => {
@@ -879,69 +1366,95 @@ impl Engine for BinmapEngine {
             // on: orchestration reaches the model layer, and the model layer
             // never reaches back. The interface asked a question; what answers
             // it is decided here.
-            // A crash is analysed rather than swept: it is one read of a file
-            // the user already has, and it finishes in well under a second on
-            // anything but an enormous core.
             Request::AnalyseCrash { target, core } => {
                 let target = self.inner.target_by_id(&target)?;
                 let run = RunId(format!("crash-{}", target.id.replace("::", "-")));
-                match self.inner.analyse_crash(&target, &core) {
-                    Ok(report) => {
-                        let summary = format!("{} · {}", report.title, report.describe());
-                        *self.inner.crash.lock().expect("crash poisoned") = Some(report);
-                        events.emit(EngineEvent::Finished { run: run.clone(), summary });
-                    }
-                    Err(error) => events
-                        .emit(EngineEvent::Failed { run: run.clone(), error: error.to_string() }),
-                }
-                return Ok((run, cancellation));
+                return self.inner.detach(
+                    run,
+                    events,
+                    &cancellation,
+                    move |inner, run, events, cancellation| {
+                        inner.run_crash(run, &target, &core, events, cancellation);
+                    },
+                );
+            }
+            Request::Profile { target } => {
+                let target = self.inner.target_by_id(&target)?;
+                target.capabilities.require(binmap_core::Capability::PerformanceAttribution)?;
+                let run = RunId(format!("profile-{}", target.id.replace("::", "-")));
+                return self.inner.detach(
+                    run,
+                    events,
+                    &cancellation,
+                    move |inner, run, events, cancellation| {
+                        inner.run_profile(run, &target, events, cancellation);
+                    },
+                );
+            }
+            Request::Load { target } => {
+                let target = self.inner.target_by_id(&target)?;
+                target.capabilities.require(binmap_core::Capability::LoadTime)?;
+                let run = RunId(format!("load-{}", target.id.replace("::", "-")));
+                return self.inner.detach(
+                    run,
+                    events,
+                    &cancellation,
+                    move |inner, run, events, cancellation| {
+                        inner.run_load(run, &target, events, cancellation);
+                    },
+                );
+            }
+            Request::Replay { target } => {
+                let target = self.inner.target_by_id(&target)?;
+                target.capabilities.require(binmap_core::Capability::ReplayDebugging)?;
+                let run = RunId(format!("replay-{}", target.id.replace("::", "-")));
+                return self.inner.detach(
+                    run,
+                    events,
+                    &cancellation,
+                    move |inner, run, events, cancellation| {
+                        inner.run_replay(run, &target, events, cancellation);
+                    },
+                );
             }
             Request::Reason { target, question, reasoner } => {
                 let target = self.inner.target_by_id(&target)?;
+                let measured = Measured::of(self, &target);
                 let run = RunId(format!("reason-{}", target.id.replace("::", "-")));
-                let inner = Arc::clone(&self.inner);
-                let detached = run.clone();
-                std::thread::Builder::new()
-                    .name(format!("binmap-{run}"))
-                    .spawn(move || {
-                        inner.run_reasoning(
-                            detached,
-                            &target,
-                            &question,
-                            &reasoner,
-                            events.as_ref(),
-                        );
-                    })
-                    .map_err(|source| Error::Other(format!("could not start the run: {source}")))?;
-                return Ok((run, cancellation));
+                return self.inner.detach(
+                    run,
+                    events,
+                    &cancellation,
+                    move |inner, run, events, cancellation| {
+                        let asked = Asked { question, reasoner, measured };
+                        inner.run_reasoning(run, &target, &asked, events, cancellation);
+                    },
+                );
             }
         };
 
         // Detached, so `start` returns as soon as the run is registered. The
         // shared inner outlives this call by construction.
-        let inner = Arc::clone(&self.inner);
-        let detached_run = run.clone();
-        let detached_cancellation = cancellation.clone();
-        std::thread::Builder::new()
-            .name(format!("binmap-{run}"))
-            .spawn(move || {
-                inner.run_sweep(detached_run, &target, events.as_ref(), &detached_cancellation);
-            })
-            .map_err(|source| Error::Other(format!("could not start the run: {source}")))?;
-
-        Ok((run, cancellation))
+        self.inner.detach(run, events, &cancellation, move |inner, run, events, cancellation| {
+            inner.run_sweep(run, &target, events, cancellation);
+        })
     }
 
     fn findings(&self) -> Vec<Finding> {
-        self.inner.findings.lock().expect("findings poisoned").clone()
+        let findings = self.inner.findings.lock().expect("findings poisoned");
+        findings.values().flatten().cloned().collect()
     }
 
     fn evidence(&self, finding: &str) -> Vec<Evidence> {
         let findings = self.inner.findings.lock().expect("findings poisoned");
-        let Some(finding) = findings.iter().find(|f| f.id() == finding) else {
+        let Some(finding) = findings.values().flatten().find(|f| f.id() == finding) else {
             return Vec::new();
         };
         finding.evidence().iter().filter_map(|id| self.inner.runner.store().get(id)).collect()
+    }
+
+    fn log(&self) -> Vec<Evidence> {
+        self.inner.runner.store().records()
     }
 
     fn export_session(&self, target: &str) -> Result<(std::path::PathBuf, String)> {
@@ -966,20 +1479,46 @@ impl Engine for BinmapEngine {
         })
     }
 
-    fn restore_session(&self, target: &str) -> usize {
-        // A session that cannot be read is worth saying so about, but it is
-        // not worth refusing to open the project over.
-        match self.restore(target) {
-            Ok(runs) => runs,
-            Err(error) => {
-                tracing::warn!("could not restore the session for {target}: {error}");
-                0
-            }
-        }
+    fn restore_session(&self, target: &str) -> Result<usize> {
+        self.restore(target)
     }
 
-    fn attribution(&self) -> Option<binmap_core::attribution::Attribution> {
-        self.inner.attribution.lock().expect("attribution poisoned").clone()
+    fn own_crates(&self) -> Vec<String> {
+        self.inner.own_crates()
+    }
+
+    fn applied_configuration(&self, target: &str) -> Option<String> {
+        let (manifest, profile) = self.inner.manifest();
+        let text = std::fs::read_to_string(manifest).ok()?;
+        self.inner
+            .runs
+            .lock()
+            .expect("runs poisoned")
+            .values()
+            .filter(|state| state.target == target)
+            .flat_map(|state| state.measured.iter())
+            .filter(|m| m.built && !m.configuration.settings().is_empty())
+            // Writing it would change nothing, so it is already there.
+            .filter(|m| {
+                manifest::with_profile(&text, &profile, &m.configuration).is_ok_and(|t| t == text)
+            })
+            // `opt-level = 3` is also "there" in a manifest that sets five
+            // other things. The one that accounts for the most is the one.
+            .max_by_key(|m| m.configuration.settings().len())
+            .map(|m| m.name.clone())
+    }
+
+    fn undoable(&self) -> Option<String> {
+        let written = self.inner.written.lock().expect("written poisoned").clone()?;
+        written.is_untouched().then_some(written.configuration)
+    }
+
+    fn attribution(&self, target: &str) -> Option<binmap_core::attribution::Attribution> {
+        self.inner.sizes.lock().expect("sizes poisoned").get(target)?.current.clone()
+    }
+
+    fn earlier_attribution(&self, target: &str) -> Option<binmap_core::attribution::Attribution> {
+        self.inner.sizes.lock().expect("sizes poisoned").get(target)?.baseline.clone()
     }
 
     fn sweeps(&self) -> Vec<SweepSummary> {
@@ -1028,8 +1567,57 @@ impl Engine for BinmapEngine {
         found
     }
 
-    fn crash(&self) -> Option<binmap_core::crash::CrashReport> {
-        self.inner.crash.lock().expect("crash poisoned").clone()
+    fn crash(&self, target: &str) -> Option<binmap_core::crash::CrashReport> {
+        self.inner.crashes.lock().expect("crashes poisoned").get(target).cloned()
+    }
+
+    fn load(&self, target: &str) -> Option<binmap_core::load::LoadReport> {
+        self.inner.loads.lock().expect("loads poisoned").get(target).cloned()
+    }
+
+    fn replay_arguments(&self, target: &str) -> Vec<String> {
+        let targets = self.inner.targets.read().expect("targets poisoned");
+        let target = targets.iter().find(|candidate| candidate.id == target);
+        target.map(|target| self.inner.replay_arguments(target)).unwrap_or_default()
+    }
+
+    fn replay(&self, target: &str) -> Option<binmap_core::replay::ReplayReport> {
+        self.inner.replays.lock().expect("replays poisoned").get(target).cloned()
+    }
+
+    fn source(&self, file: &str, line: u32) -> binmap_core::profile::Listing {
+        let root = self.inner.config.read().expect("config poisoned").root.clone();
+        binmap_perf::report::around(file, line, &root)
+    }
+
+    fn profile(&self, target: &str) -> Option<binmap_core::profile::ProfileReport> {
+        self.inner.profile_history(target)?.current
+    }
+
+    fn rebase(&self, target: &str) -> bool {
+        let profile = self
+            .inner
+            .profiles
+            .lock()
+            .expect("profiles poisoned")
+            .get_mut(target)
+            .is_some_and(profile::History::rebase);
+        let size = self
+            .inner
+            .sizes
+            .lock()
+            .expect("sizes poisoned")
+            .get_mut(target)
+            .is_some_and(Sizes::rebase);
+        let rebased = profile || size;
+        // Kept, so the choice survives the window closing.
+        if rebased
+            && let Ok(target) = self.inner.target_by_id(target)
+            && let Err(error) = self.inner.persist(&target)
+        {
+            tracing::warn!("the new baseline could not be saved: {error}");
+        }
+        rebased
     }
 
     fn reasoners(&self) -> Vec<binmap_core::reasoner::Reasoner> {
@@ -1037,24 +1625,34 @@ impl Engine for BinmapEngine {
     }
 
     fn proposals(&self) -> Vec<Proposal> {
-        self.inner.proposals.lock().expect("proposals poisoned").clone()
+        let offered = self.inner.proposals.lock().expect("proposals poisoned");
+        offered.iter().map(|offered| offered.proposal.clone()).collect()
     }
 
-    fn propose_configuration(&self, configuration: &BuildConfiguration) -> Result<Proposal> {
-        let manifest = self.inner.config.read().expect("config poisoned").root.join("Cargo.toml");
-
-        let current =
+    fn propose_configuration(
+        &self,
+        target: &str,
+        configuration: &BuildConfiguration,
+    ) -> Result<Proposal> {
+        let (manifest, profile) = self.inner.manifest();
+        let before =
             std::fs::read_to_string(&manifest).map_err(|source| Error::io(&manifest, source))?;
-        let updated = manifest::with_release_profile(&current, configuration);
+        let after = manifest::with_profile(&before, &profile, configuration)?;
 
         let proposal = Proposal {
             id: format!("apply-{}", configuration.name()),
             finding: format!("frontier-{}", configuration.name()),
-            summary: format!("Write {} into [profile.release]", configuration.describe()),
-            diff: manifest::unified_diff(&manifest, &current, &updated),
+            summary: format!("Write {} into [profile.{profile}]", configuration.describe()),
+            diff: manifest::unified_diff(&manifest, &before, &after),
             writes: vec![manifest],
         };
-        self.inner.proposals.lock().expect("proposals poisoned").push(proposal.clone());
+        self.inner.proposals.lock().expect("proposals poisoned").push(Offered {
+            proposal: proposal.clone(),
+            target: target.to_string(),
+            configuration: configuration.clone(),
+            before,
+            after,
+        });
         Ok(proposal)
     }
 }

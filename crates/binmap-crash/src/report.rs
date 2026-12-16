@@ -83,5 +83,6 @@ pub fn assemble(
         provenance,
         pid: thread.pid,
         signal: thread.signal,
+        ran: Vec::new(),
     }
 }

@@ -82,6 +82,10 @@ pub struct CoreDump {
     pub segments: Vec<Segment>,
     /// The executable's name, from `NT_PRPSINFO`.
     pub executable: Option<String>,
+    /// The program and everything it was given, read from its own stack. The
+    /// note has it too, but cut off after 79 bytes. Empty where the stack was
+    /// not kept.
+    pub arguments: Vec<String>,
     /// `AT_PHDR` from the auxiliary vector, for the bias cross-check.
     pub auxv_phdr: Option<u64>,
     /// `AT_ENTRY`, likewise.
@@ -109,10 +113,12 @@ impl CoreDump {
             mappings: Vec::new(),
             segments: Vec::new(),
             executable: None,
+            arguments: Vec::new(),
             auxv_phdr: None,
             auxv_entry: None,
         };
 
+        let mut auxv: &[u8] = &[];
         for header in file.elf_program_headers() {
             match header.p_type(endian) {
                 elf::PT_LOAD => dump.segments.push(Segment {
@@ -137,12 +143,13 @@ impl CoreDump {
                                 }
                             }
                             x if x == elf::NT_PRPSINFO.0 => {
-                                dump.executable = parse_prpsinfo(note.desc());
+                                dump.executable = text_at(note.desc(), 40, 16);
                             }
                             x if x == elf::NT_AUXV.0 => {
                                 let (phdr, entry) = parse_auxv(note.desc());
                                 dump.auxv_phdr = phdr;
                                 dump.auxv_entry = entry;
+                                auxv = note.desc();
                             }
                             NT_FILE => dump.mappings.extend(parse_nt_file(note.desc())),
                             _ => {}
@@ -160,7 +167,38 @@ impl CoreDump {
                     .into(),
             ));
         }
+        dump.arguments = dump.read_arguments(data, auxv).unwrap_or_default();
         Ok(dump)
+    }
+
+    /// What the kernel put on the stack before the program started: how many
+    /// arguments, where each is, zero, where each environment variable is,
+    /// zero, and then the auxiliary vector, which the core also has as a note
+    /// and which is therefore what to look for.
+    fn read_arguments(&self, data: &[u8], auxv: &[u8]) -> Option<Vec<String>> {
+        // Enough of it to be found nowhere else.
+        let mark = auxv.get(..64)?;
+        let words: Vec<u64> = self.segments.iter().find_map(|segment| {
+            let length = usize::try_from(segment.file_size).ok()?;
+            let memory = self.read(data, segment.virtual_address, length)?;
+            let (chunks, _) = memory.as_chunks::<8>();
+            let at = (0..chunks.len()).find(|at| memory[at * 8..].starts_with(mark))?;
+            Some(chunks[..at].iter().map(|word| u64::from_le_bytes(*word)).collect())
+        })?;
+        let (_, words) = words.split_last()?;
+        let end = words.iter().rposition(|word| *word == 0)?;
+        // The count is the one number that says how far back it is.
+        let count = (0..end).find(|count| words[end - 1 - count] == *count as u64)?;
+        words[end - count..end].iter().map(|at| self.text(data, *at)).collect()
+    }
+
+    /// Text in the process's memory, up to the zero that ends it.
+    fn text(&self, data: &[u8], address: u64) -> Option<String> {
+        let segment = self.segments.iter().find(|segment| segment.contains(address))?;
+        let length = segment.virtual_address + segment.file_size - address;
+        let memory = self.read(data, address, usize::try_from(length).ok()?)?;
+        let end = memory.iter().position(|byte| *byte == 0)?;
+        Some(String::from_utf8_lossy(&memory[..end]).into_owned())
     }
 
     /// The thread that crashed.
@@ -224,16 +262,12 @@ fn parse_prstatus(descriptor: &[u8]) -> Option<Thread> {
     Some(Thread { pid, signal, registers })
 }
 
-/// `NT_PRPSINFO`, for the executable's name.
+/// One NUL-padded field of an `NT_PRPSINFO` note.
 ///
-/// `pr_fname` is a 16-byte NUL-padded field at offset 40 on x86-64. It is the
-/// *short* name — the kernel truncates it — which is why the mapping match
-/// accepts a suffix.
-fn parse_prpsinfo(descriptor: &[u8]) -> Option<String> {
-    const PR_FNAME_OFFSET: usize = 40;
-    const PR_FNAME_LEN: usize = 16;
-
-    let field = descriptor.get(PR_FNAME_OFFSET..PR_FNAME_OFFSET + PR_FNAME_LEN)?;
+/// The executable's is the *short* name — the kernel truncates it — which is
+/// why the mapping match accepts a suffix.
+fn text_at(descriptor: &[u8], offset: usize, length: usize) -> Option<String> {
+    let field = descriptor.get(offset..offset + length)?;
     let end = field.iter().position(|byte| *byte == 0).unwrap_or(field.len());
     let name = String::from_utf8_lossy(&field[..end]).trim().to_string();
     (!name.is_empty()).then_some(name)

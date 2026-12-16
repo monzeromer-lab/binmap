@@ -1,5 +1,6 @@
 //! Trust tiers, the sweep matrix, and the settings a session runs under.
 
+use crate::load::Network;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -107,6 +108,77 @@ pub struct BenchmarkCommand {
     /// with the same count so the two are comparable.
     #[serde(default = "default_samples")]
     pub samples: u32,
+}
+
+/// What to run when profiling (`[perf]` in `binmap.toml`).
+///
+/// Separate from the benchmark because the two want different things. A
+/// benchmark should be short, so it can be repeated; a profile needs a program
+/// that keeps working for several seconds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PerfWorkload {
+    /// Passed to the program. Empty means none were given.
+    #[serde(default)]
+    pub arguments: Vec<String>,
+    /// How long to sample for, at most.
+    pub seconds: u32,
+}
+
+impl Default for PerfWorkload {
+    fn default() -> Self {
+        Self { arguments: Vec::new(), seconds: 8 }
+    }
+}
+
+/// What to run when recording a crash (`[replay]` in `binmap.toml`).
+///
+/// Separate again, because recording is thousands of times slower than
+/// running: it wants the shortest run that still crashes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayWorkload {
+    /// `None` is to use what the core dump says was run.
+    #[serde(default)]
+    pub arguments: Option<Vec<String>>,
+    /// When to give up.
+    pub seconds: u32,
+}
+
+impl Default for ReplayWorkload {
+    fn default() -> Self {
+        Self { arguments: None, seconds: 300 }
+    }
+}
+
+/// What to load, and as if on what. The same for everybody who measures the
+/// page, or their figures do not compare.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LoadWorkload {
+    /// The built site. `None` is where the bundler puts it.
+    #[serde(default)]
+    pub folder: Option<PathBuf>,
+    pub page: String,
+    pub network: Network,
+    /// How many times slower to make the processor.
+    pub cpu: u32,
+    pub loads: usize,
+    /// Longer than this is a failure. Not set unless the project sets it: no
+    /// two loads take the same time, and a check that fails by chance is a
+    /// check people learn to ignore.
+    #[serde(default)]
+    pub limit_ms: Option<u32>,
+}
+
+impl Default for LoadWorkload {
+    fn default() -> Self {
+        Self {
+            folder: None,
+            page: "/".into(),
+            network: Network::default(),
+            cpu: 4,
+            loads: 9,
+            limit_ms: None,
+        }
+    }
 }
 
 fn default_samples() -> u32 {
@@ -272,6 +344,12 @@ pub struct ProjectConfig {
     pub target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub benchmark: Option<BenchmarkCommand>,
+    #[serde(default)]
+    pub perf: PerfWorkload,
+    #[serde(default)]
+    pub replay: ReplayWorkload,
+    #[serde(default)]
+    pub load: LoadWorkload,
     /// The test command, where the user's is not `cargo test`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_command: Option<BenchmarkCommand>,
@@ -326,12 +404,20 @@ impl ProjectConfig {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         let root = root.into();
         let root = root.canonicalize().unwrap_or(root);
-        let target_directory = root.join("target").join("binmap");
+        // Where each kind of project already keeps what can be thrown away.
+        let is_web = root.join("package.json").is_file() && !root.join("Cargo.toml").is_file();
+        let target_directory = match is_web {
+            true => root.join("node_modules").join(".binmap"),
+            false => root.join("target").join("binmap"),
+        };
         Self {
             root,
             package: None,
             target: None,
             benchmark: None,
+            perf: PerfWorkload::default(),
+            replay: ReplayWorkload::default(),
+            load: LoadWorkload::default(),
             test_command: None,
             matrix: SweepMatrix::default(),
             keep_build_directories: false,

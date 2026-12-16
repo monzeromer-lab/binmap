@@ -124,6 +124,11 @@ pub struct Frame {
     /// Each module has its own bias, so this is only meaningful together with
     /// `module` — a link-time address means nothing without knowing which
     /// file's link it refers to.
+    ///
+    /// For every frame but the innermost this is the *call*, one byte before
+    /// the return address. The instruction after a call can belong to the next
+    /// line, so naming the return address shows a caller one line too late —
+    /// or in the next function, when the call was the last thing in this one.
     pub link_time_address: Option<u64>,
     /// Which mapped file this frame is in.
     pub module: Option<String>,
@@ -187,7 +192,9 @@ pub fn walk(memory: &dyn Memory, modules: &Modules, registers: &Registers) -> Re
         let module = modules.containing(pc);
         frames.push(Frame {
             runtime_address: pc,
-            link_time_address: module.and_then(|module| module.to_link_time(pc)),
+            link_time_address: module
+                .and_then(|module| module.to_link_time(pc))
+                .map(|address| address.wrapping_sub(u64::from(!frames.is_empty()))),
             module: module.map(|module| module.path.clone()),
             method,
             canonical_frame_address: None,
@@ -214,9 +221,12 @@ pub fn walk(memory: &dyn Memory, modules: &Modules, registers: &Registers) -> Re
         };
         let lookup = if frames.len() == 1 { link_time } else { link_time.wrapping_sub(1) };
 
-        let row = eh_frame
-            .unwind_info_for_address(&bases, &mut context, lookup, EhFrame::cie_from_offset)
-            .ok();
+        let entry = module.unwind_entry(lookup).and_then(|offset| {
+            eh_frame.fde_from_offset(&bases, offset.into(), EhFrame::cie_from_offset).ok()
+        });
+        let row = entry.as_ref().and_then(|entry| {
+            entry.unwind_info_for_address(&eh_frame, &bases, &mut context, lookup).ok()
+        });
 
         let Some(row) = row else {
             break StoppedBecause::NoUnwindInformation { at: pc };

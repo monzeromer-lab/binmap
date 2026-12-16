@@ -1,0 +1,132 @@
+//! The pages, drawn without a window, and read for what they offer.
+
+use super::*;
+use crate::control::Control;
+use crate::state::{Action, Overlay};
+use crate::testing::{ScriptedEngine, crash, load, replay};
+use binmap_core::Capability;
+use binmap_core::attribution::Owner;
+use binmap_core::config::TrustTier;
+use binmap_core::crash::{FrameConfidence, StackEntry};
+use binmap_core::worklist::Question;
+use gpui_kit::size;
+use std::rc::Rc;
+use std::sync::Arc;
+
+const EVERYTHING: &[Capability] = &[
+    Capability::ConfigurationSweep,
+    Capability::SizeAttribution,
+    Capability::PerformanceAttribution,
+    Capability::CrashAnalysis,
+    Capability::ReplayDebugging,
+    Capability::LoadTime,
+];
+
+fn control() -> Control {
+    let entry = StackEntry {
+        frame: 0,
+        address: 0x1000,
+        function: Some("app::run".into()),
+        file: Some("src/main.rs".into()),
+        line: Some(12),
+        module: None,
+        inlined: false,
+        confidence: FrameConfidence::Certain,
+    };
+    let engine = ScriptedEngine::new()
+        .with_target("app::app", "bin", EVERYTHING)
+        .with_target("app::core", "lib", &[Capability::SizeAttribution])
+        .with_sizes(&[("app", Owner::Yours, 500), ("core", Owner::Std, 400)])
+        .with_earlier_sizes(&[("app", Owner::Yours, 300), ("core", Owner::Std, 400)])
+        .with_sweep("app::app", 3, 1)
+        .with_core("/app/core.7")
+        .finding_crash(crash(vec![entry; 20]))
+        .finding_load(load())
+        .finding_cause(replay())
+        .finishing();
+    let mut control = Control::new(Arc::new(engine), "app");
+    control.act(Action::CheckCrash("/app/core.7".into()));
+    control.act(Action::Record);
+    control.act(Action::Check(Question::Load));
+    control
+}
+
+/// Everything that can be clicked on the page in view.
+fn offered(state: &AppState) -> Vec<Action> {
+    let ui = Ui::new(Rc::new(|_, _, _| {}));
+    let _ = frame::title_bar(&ui, state);
+    let _ = frame::strips(&ui, state);
+    let _ = body(&ui, state, size(px(1440.), px(900.)));
+    ui.offered.take()
+}
+
+/// Whether doing this would leave the page as it is.
+fn changes_nothing(state: &AppState, action: &Action) -> bool {
+    match action {
+        Action::Go(place) => *place == state.place,
+        Action::Lens(lens) => *lens == state.lens,
+        Action::Region(region) => *region == state.region,
+        Action::Compare(compare) => *compare != state.on_its_own,
+        Action::Since(since) => *since != state.by_owner,
+        Action::Moment(index) => state.moment == Some(*index),
+        Action::SelectReasoner(id) => *id == state.reasoner.selected,
+        // The way into Find is not something to find in it.
+        Action::Open(Overlay::Find { .. }) => true,
+        _ => false,
+    }
+}
+
+fn places(control: &Control) -> Vec<Place> {
+    let cases = control.state.list.cases.iter().map(|case| Place::Case(case.id.clone()));
+    [Place::Summary, Place::Map, Place::Settings, Place::Speed, Place::Machine, Place::Log]
+        .into_iter()
+        .chain(cases)
+        .collect()
+}
+
+fn missing(state: &AppState) -> Vec<Action> {
+    let found: Vec<Action> = state.commands("").into_iter().map(|c| c.action).collect();
+    let mut missing = offered(state);
+    missing.retain(|action| !found.contains(action) && !changes_nothing(state, action));
+    missing
+}
+
+#[test]
+fn everything_a_page_offers_is_in_find_too() {
+    let mut control = control();
+    let places = places(&control);
+    assert!(places.len() >= 9, "a crash, a load and a setting are on the list: {places:?}");
+    for place in places {
+        for ask in [false, true] {
+            control.act(Action::Go(place.clone()));
+            control.state.ask = ask;
+            assert!(offered(&control.state).len() > 5, "{place:?} was not drawn");
+            assert_eq!(missing(&control.state), [], "on {place:?}, with Ask open: {ask}");
+        }
+    }
+}
+
+#[test]
+fn every_step_of_writing_a_change_is_in_find_too() {
+    let mut control = control();
+    control.act(Action::Go(Place::Settings));
+    let build = control.state.can_apply().expect("the best build passed").to_string();
+    for tier in [TrustTier::Observe, TrustTier::Tune] {
+        control.act(Action::SetTier(tier));
+        control.act(Action::Propose(build.clone()));
+        assert!(control.state.proposal.is_some());
+        assert!(offered(&control.state).contains(&Action::PutAway));
+        assert_eq!(missing(&control.state), [], "at {tier:?}");
+    }
+}
+
+#[test]
+fn a_build_that_failed_its_checks_is_offered_nowhere() {
+    let mut control = control();
+    control.act(Action::Go(Place::Settings));
+    control.act(Action::Configuration("build-3".into()));
+    let failed = Action::Propose("build-3".into());
+    assert_eq!(control.state.can_apply(), None);
+    assert!(!offered(&control.state).contains(&failed));
+    assert!(control.state.commands("").iter().all(|command| command.action != failed));
+}

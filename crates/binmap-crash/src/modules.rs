@@ -37,6 +37,11 @@ pub struct Module {
     /// Where the mapping ends, so a lookup can tell which module owns an
     /// address.
     pub end: u64,
+    /// Where each function's unwind entry is, by link-time address. Built on
+    /// first use. Without it every frame of every sample reads the table from
+    /// the start, and a profile of a program with fifty thousand functions
+    /// managed two samples a second.
+    index: std::sync::OnceLock<Vec<(u64, u64, usize)>>,
 }
 
 impl Module {
@@ -47,6 +52,34 @@ impl Module {
     /// A runtime address as this module's DWARF numbers it.
     pub fn to_link_time(&self, runtime: u64) -> Option<u64> {
         runtime.checked_sub(self.bias)
+    }
+
+    /// The offset in `.eh_frame` of the entry covering a link-time address.
+    pub fn unwind_entry(&self, address: u64) -> Option<usize> {
+        let index = self.index.get_or_init(|| self.build_index());
+        let after = index.partition_point(|(start, ..)| *start <= address);
+        let (_, end, offset) = index[..after].last()?;
+        (address < *end).then_some(*offset)
+    }
+
+    fn build_index(&self) -> Vec<(u64, u64, usize)> {
+        use gimli::{BaseAddresses, CieOrFde, EhFrame, LittleEndian, UnwindSection};
+        let table = EhFrame::new(&self.eh_frame, LittleEndian);
+        let bases = BaseAddresses::default().set_eh_frame(self.eh_frame_address);
+        let mut entries = table.entries(&bases);
+        let mut index = Vec::new();
+        // A table damaged part-way still describes everything before that.
+        while let Ok(Some(entry)) = entries.next() {
+            let CieOrFde::Fde(partial) = entry else { continue };
+            if let Ok(entry) = partial.parse(EhFrame::cie_from_offset)
+                && entry.len() > 0
+            {
+                let start = entry.initial_address();
+                index.push((start, start + entry.len(), entry.offset()));
+            }
+        }
+        index.sort_unstable();
+        index
     }
 }
 
@@ -168,7 +201,16 @@ impl Modules {
             return Err("carries no .eh_frame, so frames in it cannot be unwound".into());
         }
 
-        Ok(Module { path: path.to_string(), base, bias, data, eh_frame, eh_frame_address, end })
+        Ok(Module {
+            path: path.to_string(),
+            base,
+            bias,
+            data,
+            eh_frame,
+            eh_frame_address,
+            end,
+            index: std::sync::OnceLock::new(),
+        })
     }
 
     /// Which module a runtime address belongs to.

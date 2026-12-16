@@ -13,8 +13,11 @@ binmap-agent = { workspace = true }
 binmap-binary = { workspace = true }
 binmap-crash = { workspace = true }
 binmap-measure = { workspace = true }
+binmap-perf = { workspace = true }
+binmap-replay = { workspace = true }
 binmap-session = { workspace = true }
 binmap-verify = { workspace = true }
+binmap-web = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 cargo_metadata = { workspace = true }

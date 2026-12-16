@@ -119,6 +119,10 @@ pub enum FindingKind {
     SizeDriver,
     /// A difference between two artifacts.
     Diff,
+    /// A function that uses a notable share of CPU time.
+    Hotspot,
+    /// A function that uses more time than it did in an earlier profile.
+    Regression,
     /// Anything a later phase adds without a schema break.
     Other(String),
 }
@@ -134,6 +138,8 @@ impl FindingKind {
             FindingKind::Monomorphization => "Monomorphization",
             FindingKind::SizeDriver => "Size driver",
             FindingKind::Diff => "Diff",
+            FindingKind::Hotspot => "Hot function",
+            FindingKind::Regression => "Regression",
             FindingKind::Other(name) => name,
         }
     }

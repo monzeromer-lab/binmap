@@ -13,6 +13,7 @@
 
 use crate::attribute::Attributed;
 use crate::sample::Profile;
+pub use binmap_core::profile::Change;
 use binmap_crash::symbolize::Resolved;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -178,43 +179,6 @@ where
     Flamegraph { total_samples: profile.total(), root: finish("all".to_string(), root), logical }
 }
 
-/// How a function's share changed between two profiles (`F3.4`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Change {
-    pub function: String,
-    pub before: u64,
-    pub after: u64,
-    /// `None` when the difference is inside sampling error — which is not the
-    /// same as zero, and reporting it as zero would make noise look like
-    /// stability.
-    pub significant_delta: Option<i64>,
-}
-
-impl Change {
-    pub fn delta(&self) -> i64 {
-        self.after as i64 - self.before as i64
-    }
-
-    pub fn is_significant(&self) -> bool {
-        self.significant_delta.is_some()
-    }
-
-    pub fn describe(&self) -> String {
-        match self.significant_delta {
-            Some(delta) if delta > 0 => {
-                format!("{} got slower: {} → {} samples", self.function, self.before, self.after)
-            }
-            Some(_) => {
-                format!("{} got faster: {} → {} samples", self.function, self.before, self.after)
-            }
-            None => format!(
-                "{}: {} → {} samples, which is inside sampling error — not a change",
-                self.function, self.before, self.after
-            ),
-        }
-    }
-}
-
 /// Differential profiling (`F3.4`).
 ///
 /// The discipline is the sweep's: a difference smaller than the measurement's
@@ -233,38 +197,12 @@ pub fn compare(
     // it. Comparing by innermost location made a real injected regression in
     // `hotloop::transform` invisible, because every sample of it was
     // attributed to `<u64>::rotate_left`.
-    let before_owners: std::collections::BTreeMap<String, u64> =
-        left.by_owner().into_iter().collect();
-    let after_owners: std::collections::BTreeMap<String, u64> =
-        right.by_owner().into_iter().collect();
-
-    let mut names: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
-    names.extend(before_owners.keys().map(String::as_str));
-    names.extend(after_owners.keys().map(String::as_str));
-
-    let find = |owners: &std::collections::BTreeMap<String, u64>, name: &str| {
-        owners.get(name).copied().unwrap_or(0)
-    };
-
-    let mut changes: Vec<Change> = names
-        .into_iter()
-        .map(|name| {
-            let first = find(&before_owners, name);
-            let second = find(&after_owners, name);
-            // Either profile's error could be the larger, and the comparison
-            // is only as good as the worse of the two.
-            let distinguishable =
-                before.distinguishable(first, second) && after.distinguishable(first, second);
-            Change {
-                function: name.to_string(),
-                before: first,
-                after: second,
-                significant_delta: distinguishable.then(|| second as i64 - first as i64),
-            }
-        })
-        .collect();
-
-    // Biggest regression first: that is what a regression hunt is for.
-    changes.sort_by_key(|change| std::cmp::Reverse(change.significant_delta.unwrap_or(0)));
-    changes
+    // Samples taken for a fixed time, so only shares of them compare.
+    binmap_core::profile::compare(
+        binmap_core::profile::Basis::Share,
+        &left.by_owner(),
+        before.total(),
+        &right.by_owner(),
+        after.total(),
+    )
 }

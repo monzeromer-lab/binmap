@@ -13,47 +13,93 @@
 //! opinions about layout.
 
 use binmap_core::configuration::BuildConfiguration;
+use binmap_core::error::{Error, Result};
 use similar::TextDiff;
 use std::path::Path;
 use toml_edit::{DocumentMut, Item, Value};
 
-/// Rewrite a manifest so `[profile.release]` carries this configuration.
+/// Rewrite a manifest so `[profile.<name>]` carries this configuration.
 ///
 /// Keys the configuration sets are replaced; keys it does not set are left
-/// exactly alone. Returns the manifest unchanged when the configuration sets
-/// nothing, and when the manifest cannot be parsed — refusing to guess is
-/// better than writing a broken file.
-pub fn with_release_profile(manifest: &str, configuration: &BuildConfiguration) -> String {
+/// exactly alone.
+///
+/// Refuses what it cannot write in full. Returning the text unchanged instead
+/// made every configuration look already applied, and a write that changed
+/// nothing report success.
+pub fn with_profile(
+    manifest: &str,
+    name: &str,
+    configuration: &BuildConfiguration,
+) -> Result<String> {
+    if configuration.target_cpu.is_some() {
+        return Err(Error::Other(
+            "this build sets target-cpu, which cargo does not read from Cargo.toml. Set it as \
+             rustflags in .cargo/config.toml instead"
+                .into(),
+        ));
+    }
+    if configuration.needs_nightly() {
+        return Err(Error::Other(
+            "this build recompiles the standard library, which cargo does not read from \
+             Cargo.toml. Set build-std in .cargo/config.toml instead, with a nightly toolchain"
+                .into(),
+        ));
+    }
     let settings = release_values(configuration);
     if settings.is_empty() {
-        return manifest.to_string();
+        return Ok(manifest.to_string());
     }
 
-    let Ok(mut document) = manifest.parse::<DocumentMut>() else {
-        return manifest.to_string();
+    let mut document = manifest
+        .parse::<DocumentMut>()
+        .map_err(|error| Error::Other(format!("Cargo.toml cannot be read: {error}")))?;
+    // Neither shape is wrong. Editing one is a guess at how its author would
+    // have, and they can do it better.
+    let inline = |what: &str| {
+        Error::Other(format!(
+            "`{what}` in Cargo.toml is not written as a [section], so Binmap will not edit it. \
+             Copy the settings in by hand"
+        ))
     };
 
     let Some(profiles) =
         document.entry("profile").or_insert(Item::Table(Default::default())).as_table_mut()
     else {
-        // `profile` exists and is not a table: the manifest is not shaped the
-        // way cargo reads it, and guessing would write something worse.
-        return manifest.to_string();
+        return Err(inline("profile"));
     };
     // `[profile.release]`, not `profile = { release = { … } }`.
     profiles.set_implicit(true);
 
     let Some(profile) =
-        profiles.entry("release").or_insert(Item::Table(Default::default())).as_table_mut()
+        profiles.entry(name).or_insert(Item::Table(Default::default())).as_table_mut()
     else {
-        return manifest.to_string();
+        return Err(inline(&format!("profile.{name}")));
     };
 
     for (key, value) in settings {
-        profile[key] = Item::Value(value);
+        match profile.get_mut(key).and_then(Item::as_value_mut) {
+            Some(existing) if same(existing, &value) => {}
+            Some(existing) => {
+                // The spacing and the comment after it are the author's.
+                let decor = existing.decor().clone();
+                *existing = value;
+                *existing.decor_mut() = decor;
+            }
+            None => profile[key] = Item::Value(value),
+        }
     }
 
-    document.to_string()
+    Ok(document.to_string())
+}
+
+/// Whether two values mean the same, however they are spelled.
+fn same(one: &Value, other: &Value) -> bool {
+    match (one, other) {
+        (Value::String(one), Value::String(other)) => one.value() == other.value(),
+        (Value::Integer(one), Value::Integer(other)) => one.value() == other.value(),
+        (Value::Boolean(one), Value::Boolean(other)) => one.value() == other.value(),
+        _ => false,
+    }
 }
 
 /// Each axis as the TOML value cargo reads, paired with its key.
@@ -129,6 +175,10 @@ pub fn unified_diff(path: &Path, before: &str, after: &str) -> String {
 mod tests {
     use super::*;
     use binmap_core::config::{Lto, OptLevel, Strip};
+
+    fn with_release_profile(manifest: &str, configuration: &BuildConfiguration) -> String {
+        super::with_profile(manifest, "release", configuration).unwrap()
+    }
 
     fn configuration() -> BuildConfiguration {
         BuildConfiguration {
@@ -216,9 +266,33 @@ opt-level = 2
     }
 
     #[test]
-    fn a_manifest_we_cannot_parse_is_returned_unchanged_rather_than_guessed_at() {
-        let broken = "[profile.release\nopt-level = ";
-        assert_eq!(with_release_profile(broken, &configuration()), broken);
+    fn what_cannot_be_written_in_full_is_refused_and_says_why() {
+        let refusal = |manifest: &str, configuration: &BuildConfiguration| {
+            super::with_profile(manifest, "release", configuration).unwrap_err().to_string()
+        };
+        assert!(
+            refusal("[profile.release\nopt-level = ", &configuration()).contains("cannot be read")
+        );
+        let inline = "profile = { release = { opt-level = 3 } }\n";
+        assert!(refusal(inline, &configuration()).contains("not written as a [section]"));
+
+        // It would be written without the flag that made it what it was.
+        let native = BuildConfiguration {
+            target_cpu: Some("native".into()),
+            ..BuildConfiguration::default()
+        };
+        assert!(refusal("[profile.release]\n", &native).contains("target-cpu"));
+    }
+
+    #[test]
+    fn a_setting_already_there_is_not_rewritten_and_a_comment_after_one_stays() {
+        let there =
+            "[profile.release]\nopt-level  = 's' # small\nlto = \"fat\"\nstrip = \"symbols\"\n";
+        assert_eq!(with_release_profile(there, &configuration()), there);
+        let other = there.replace("'s'", "3");
+        assert!(
+            with_release_profile(&other, &configuration()).contains("opt-level  = \"s\" # small")
+        );
     }
 
     #[test]

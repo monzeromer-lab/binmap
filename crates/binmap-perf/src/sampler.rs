@@ -24,7 +24,8 @@ use binmap_core::error::{Error, Result};
 use binmap_crash::memory::Memory;
 use binmap_crash::modules::Modules;
 use binmap_crash::registers::{PtraceSlot, Registers};
-use std::path::Path;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// A live process's memory, read through `/proc/PID/mem`.
@@ -93,7 +94,7 @@ pub struct Plan {
 impl Default for Plan {
     /// A hundred samples a second for two seconds.
     ///
-    /// Conservative on purpose. Each sample stops the process, so the
+    /// Conservative on purpose. Each sample stops a thread, so the
     /// sampling rate is a tax on the thing being measured — a hardware
     /// profiler can afford 999Hz because it does not stop anything, and this
     /// cannot.
@@ -107,6 +108,39 @@ impl Plan {
     pub fn expected_samples(&self) -> u64 {
         (self.duration.as_secs_f64() / self.interval.as_secs_f64()) as u64
     }
+}
+
+/// What to run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Workload {
+    pub program: PathBuf,
+    pub arguments: Vec<String>,
+    pub environment: Vec<(String, String)>,
+    /// Where to run it. `None` is wherever we are.
+    pub directory: Option<PathBuf>,
+}
+
+/// Everything one capture saw.
+#[derive(Debug)]
+pub struct Capture {
+    /// Stacks of threads that were on a CPU.
+    pub profile: Profile,
+    pub modules: Modules,
+    /// Looks that found a thread waiting.
+    ///
+    /// Counted and kept out of the profile. A program whose main thread joins
+    /// its workers spends every sample of that thread in `futex_wait`, and a
+    /// profile that counted those would report the join as the hot function.
+    pub waiting: u64,
+    /// How many threads were seen over the whole capture.
+    pub threads: usize,
+    pub elapsed: Duration,
+    /// Whether the program finished before the plan did.
+    pub exited: bool,
+    /// How it failed, if it finished and did not succeed. A profile of a
+    /// program refusing its arguments is a profile of the refusal, and nothing
+    /// in the samples would say so.
+    pub failure: Option<String>,
 }
 
 /// Profile a program by running it.
@@ -130,19 +164,51 @@ pub fn profile_with(
     environment: &[(String, String)],
     plan: Plan,
 ) -> Result<(Profile, Modules)> {
-    use std::os::unix::process::CommandExt;
+    let workload = Workload {
+        program: program.to_path_buf(),
+        arguments: arguments.to_vec(),
+        environment: environment.to_vec(),
+        directory: None,
+    };
+    let capture = capture(&workload, plan, &mut |_, _| true)?;
+    Ok((capture.profile, capture.modules))
+}
 
-    let mut command = std::process::Command::new(program);
-    command.args(arguments);
-    for (name, value) in environment {
-        command.env(name, value);
+/// Profile a workload, reporting as it goes.
+///
+/// `observe` is told how long it has been and how many samples there are, a
+/// few times a second, and returns whether to go on. Returning `false` stops
+/// the capture and keeps what it has.
+pub fn capture(
+    workload: &Workload,
+    plan: Plan,
+    observe: &mut dyn FnMut(Duration, u64) -> bool,
+) -> Result<Capture> {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+    let mut command = std::process::Command::new(&workload.program);
+    command.args(&workload.arguments);
+    command.envs(workload.environment.iter().map(|(name, value)| (name, value)));
+    if let Some(directory) = &workload.directory {
+        command.current_dir(directory);
     }
+    // A group of its own, so that whatever it starts can be ended with it.
+    command.process_group(0);
+    // A program that reads its terminal would wait on ours forever.
+    command.stdin(std::process::Stdio::null());
     command.stdout(std::process::Stdio::null());
-    command.stderr(std::process::Stdio::null());
+    // Kept, so a program that refuses to run can say why. A file rather than a
+    // pipe: nobody reads while it runs, and a full pipe would stop it.
+    let complaints = Scratch::new();
+    command.stderr(complaints.as_ref().map_or_else(std::process::Stdio::null, Scratch::writer));
 
     // `PTRACE_TRACEME` in the child, before exec. This is what makes us the
     // tracer under yama's descendant rule, rather than attaching afterwards —
     // which `ptrace_scope = 1` forbids.
+    //
+    // SAFETY: the closure runs between fork and exec, where only
+    // async-signal-safe calls are allowed. It makes one raw syscall, and reads
+    // `errno` without allocating.
     unsafe {
         command.pre_exec(|| {
             if ptrace(PTRACE_TRACEME, 0, 0, 0) < 0 {
@@ -152,74 +218,344 @@ pub fn profile_with(
         });
     }
 
-    let mut child = command
-        .spawn()
-        .map_err(|error| Error::Other(format!("could not start {}: {error}", program.display())))?;
+    let mut child = command.spawn().map_err(|error| {
+        Error::Other(format!("could not start {}: {error}", workload.program.display()))
+    })?;
     let pid = child.id() as i32;
 
-    let result = sample_loop(pid, plan);
+    let mut traced = Traced {
+        pid,
+        threads: BTreeSet::new(),
+        seen: 0,
+        exited: false,
+        reaped: false,
+        status: None,
+    };
+    let mut result = sample_loop(&mut traced, plan, observe);
 
-    // Whatever happened, do not leave a stopped process behind.
-    let _ = kill(pid);
-    let _ = child.wait();
+    // Whatever happened, do not leave a stopped process behind. Every traced
+    // thread is reaped before the process: the kernel holds the leader's exit
+    // back until the others have been waited for, so `child.wait` alone would
+    // never return for a program with threads.
+    if !traced.reaped {
+        let _ = kill(pid);
+    }
+    for thread in traced.threads.iter().copied().filter(|thread| *thread != pid) {
+        reap(thread);
+    }
+    let waited = child.wait().ok();
+    // What it started itself, which would go on running after it.
+    let _ = kill(-pid);
 
+    if let Ok(capture) = &mut result
+        && capture.exited
+    {
+        let status = traced.status.map(std::process::ExitStatus::from_raw).or(waited);
+        // `SIGKILL` is how this function ends things, so one that was not seen
+        // while sampling says nothing about the program. One that was is the
+        // kernel's, out of memory, or somebody else's.
+        let ours = traced.status.is_none();
+        capture.failure = status
+            .filter(|status| !status.success() && !(ours && status.signal() == Some(SIGKILL)))
+            .map(|status| describe_failure(status, complaints.map(Scratch::read)));
+    }
     result
 }
 
+fn describe_failure(status: std::process::ExitStatus, said: Option<String>) -> String {
+    // The last line is the error; what comes before it is usually progress.
+    let last = said.as_deref().unwrap_or_default().lines().rfind(|line| !line.trim().is_empty());
+    match last {
+        Some(line) => format!("{status}: {}", line.trim()),
+        None => format!("{status}, and it printed no error"),
+    }
+}
+
+/// An unnamed temporary file.
+struct Scratch(std::fs::File);
+
+impl Scratch {
+    fn new() -> Option<Self> {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = format!("binmap-{}-{serial}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let file =
+            std::fs::File::options().read(true).write(true).create_new(true).open(&path).ok()?;
+        // Open and nameless: it goes when the last handle does.
+        std::fs::remove_file(&path).ok()?;
+        Some(Self(file))
+    }
+
+    fn writer(&self) -> std::process::Stdio {
+        self.0.try_clone().map_or_else(|_| std::process::Stdio::null(), Into::into)
+    }
+
+    /// The end of what was written.
+    fn read(mut self) -> String {
+        use std::io::{Read, Seek, SeekFrom};
+        const END: u64 = 8 * 1024;
+        let length = self.0.metadata().map(|metadata| metadata.len()).unwrap_or(0);
+        let mut text = Vec::new();
+        let _ = self.0.seek(SeekFrom::Start(length.saturating_sub(END)));
+        let _ = self.0.read_to_end(&mut text);
+        String::from_utf8_lossy(&text).into_owned()
+    }
+}
+
+/// The threads of the process being sampled.
+struct Traced {
+    pid: i32,
+    /// Every thread still alive.
+    threads: BTreeSet<i32>,
+    seen: usize,
+    exited: bool,
+    /// Whether the process itself has been waited for. Its number is free for
+    /// anybody from then on, so it must not be signalled again.
+    reaped: bool,
+    /// What it was waited for with.
+    status: Option<i32>,
+}
+
+/// What became of a thread that was asked to stop.
+enum Stopped {
+    /// It is stopped and can be read.
+    Ready,
+    Gone,
+}
+
+impl Traced {
+    fn adopt(&mut self, thread: i32) {
+        if self.threads.insert(thread) {
+            self.seen += 1;
+        }
+    }
+
+    fn lose(&mut self, thread: i32) {
+        self.threads.remove(&thread);
+        if thread == self.pid || self.threads.is_empty() {
+            self.exited = true;
+        }
+    }
+
+    /// Let a stopped thread go, delivering `signal` if it was stopped by one.
+    ///
+    /// The signal has to be passed on. Continuing with zero swallows it, and a
+    /// program that relies on `SIGCHLD` or a timer then behaves differently
+    /// under the profiler than without it.
+    fn resume(&mut self, thread: i32, signal: i32) {
+        if ptrace(PTRACE_CONT, thread, 0, signal as u64) < 0 {
+            self.lose(thread);
+        }
+    }
+
+    /// Deal with one stop that was not asked for. Returns whether it was our
+    /// own `SIGSTOP` after all.
+    fn handle(&mut self, thread: i32, status: i32) -> bool {
+        if (status & 0xff) != 0x7f {
+            if thread == self.pid {
+                self.reaped = true;
+                self.status = Some(status);
+            }
+            self.lose(thread);
+            return false;
+        }
+        let signal = (status >> 8) & 0xff;
+        if status >> 16 == PTRACE_EVENT_CLONE {
+            let mut created = 0u64;
+            let asked =
+                ptrace(PTRACE_GETEVENTMSG, thread, 0, std::ptr::from_mut(&mut created) as u64);
+            if asked >= 0 && created != 0 {
+                // A traced thread is born stopped, and stays that way until
+                // somebody says otherwise.
+                let created = created as i32;
+                if wait(created, 0).is_some_and(|status| (status & 0xff) == 0x7f) {
+                    self.adopt(created);
+                    self.resume(created, 0);
+                }
+            }
+            self.resume(thread, 0);
+            return false;
+        }
+        if signal == SIGSTOP {
+            return true;
+        }
+        // A bare SIGTRAP is ptrace talking to us rather than a signal the
+        // program should see.
+        self.resume(thread, if signal == SIGTRAP { 0 } else { signal });
+        false
+    }
+
+    /// Attend to whatever has stopped since the last look, without waiting.
+    ///
+    /// Between samples a thread can stop for a signal of its own or to report
+    /// a new thread, and it stays stopped until it is attended to. Left until
+    /// the next sample, a program that starts many threads would run at the
+    /// sampling rate.
+    fn service(&mut self) {
+        let threads: Vec<i32> = self.threads.iter().copied().collect();
+        for thread in threads {
+            while let Some(status) = wait(thread, WNOHANG) {
+                if self.handle(thread, status) {
+                    // Somebody else's SIGSTOP. Nothing here asked for one.
+                    self.resume(thread, 0);
+                }
+                if !self.threads.contains(&thread) {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn stop(&mut self, thread: i32) -> Stopped {
+        if signal_thread(self.pid, thread, SIGSTOP) < 0 {
+            self.lose(thread);
+            return Stopped::Gone;
+        }
+        loop {
+            let Some(status) = wait(thread, 0) else {
+                self.lose(thread);
+                return Stopped::Gone;
+            };
+            if self.handle(thread, status) {
+                return Stopped::Ready;
+            }
+            if !self.threads.contains(&thread) {
+                return Stopped::Gone;
+            }
+        }
+    }
+}
+
+/// Whether a thread is on a CPU, or queued for one, right now.
+///
+/// Read before stopping it, because a stopped thread reports `t` whatever it
+/// was doing. The state follows the command name in `stat`, and the name is in
+/// parentheses and may contain anything, including more parentheses.
+fn is_running(pid: i32, thread: i32) -> Option<bool> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/task/{thread}/stat")).ok()?;
+    let state = stat.rsplit_once(')')?.1.trim_start().chars().next()?;
+    Some(state == 'R')
+}
+
 /// The sampling loop.
-fn sample_loop(pid: i32, plan: Plan) -> Result<(Profile, Modules)> {
+fn sample_loop(
+    traced: &mut Traced,
+    plan: Plan,
+    observe: &mut dyn FnMut(Duration, u64) -> bool,
+) -> Result<Capture> {
+    let pid = traced.pid;
+
     // The child stops at exec, which is where its mappings first exist.
-    wait_for_stop(pid);
+    if wait(pid, 0).is_none_or(|status| (status & 0xff) != 0x7f) {
+        traced.reaped = true;
+        return Err(Error::Other("the program exited before it could be sampled".into()));
+    }
+    traced.adopt(pid);
+
+    // Follow new threads, and never outlive us: a tracee whose tracer died
+    // stopped would stay stopped.
+    ptrace(PTRACE_SETOPTIONS, pid, 0, PTRACE_O_TRACECLONE | PTRACE_O_EXITKILL);
 
     let mut memory = LiveMemory::attach(pid)?;
-    let modules = modules_of(pid);
+    let mut mapped = read_named_maps(pid).len();
+    let mut modules = modules_of(pid);
     let mut profile = Profile::new(Source::Internal, format!("binmap sample pid {pid}"));
+    let mut waiting = 0u64;
 
-    let started = Instant::now();
-    let mut since_refresh = 0u32;
-
-    // Let it run.
     if ptrace(PTRACE_CONT, pid, 0, 0) < 0 {
         return Err(Error::Other("could not resume the process to be profiled".into()));
     }
 
-    while started.elapsed() < plan.duration {
-        std::thread::sleep(plan.interval);
+    let started = Instant::now();
+    let mut looks = 0u32;
+    let mut next = jittered(plan.interval, 0);
+    let mut last_observed = Duration::ZERO;
 
-        // Stop it, look, let it go. A process that has already exited stops
-        // being interruptible, which ends the profile rather than failing it.
-        if kill_stop(pid) < 0 {
+    while started.elapsed() < plan.duration && !traced.exited {
+        // Attend to the process between samples, a millisecond at a time.
+        let due = started.elapsed() + next;
+        while started.elapsed() < due && !traced.exited {
+            std::thread::sleep(due.saturating_sub(started.elapsed()).min(Duration::from_millis(1)));
+            traced.service();
+        }
+        if traced.exited {
             break;
         }
-        if !wait_for_stop(pid) {
-            break;
-        }
+        looks += 1;
+        next = jittered(plan.interval, looks);
 
-        // Mappings change when a library loads, and a stale table rejects
-        // real return addresses — but re-reading `/proc/PID/maps` every
-        // sample costs more than it is worth.
-        since_refresh += 1;
-        if since_refresh >= 50 {
+        // The first stop is at exec, before the loader has mapped a single
+        // library, so the table read there names only the program itself. It is
+        // re-read while the program is starting and occasionally after, and the
+        // files are only parsed again when the count says something changed.
+        if looks <= 20 || looks.is_multiple_of(50) {
             memory.refresh(pid);
-            since_refresh = 0;
-        }
-
-        if let Some(stack) = read_registers(pid)
-            .and_then(|registers| binmap_crash::unwind::walk(&memory, &modules, &registers).ok())
-        {
-            let addresses: Vec<u64> =
-                stack.frames.iter().map(|frame| frame.runtime_address).collect();
-            if !addresses.is_empty() {
-                profile.record(Stack { addresses }, 1);
+            let now = read_named_maps(pid).len();
+            if now != mapped && now > 0 {
+                mapped = now;
+                modules = modules_of(pid);
             }
         }
 
-        if ptrace(PTRACE_CONT, pid, 0, 0) < 0 {
-            break;
+        let threads: Vec<i32> = traced.threads.iter().copied().collect();
+        for thread in threads {
+            match is_running(pid, thread) {
+                Some(true) => {}
+                Some(false) => {
+                    waiting += 1;
+                    continue;
+                }
+                None => continue,
+            }
+            if matches!(traced.stop(thread), Stopped::Gone) {
+                continue;
+            }
+            if let Some(stack) = read_registers(thread).and_then(|registers| {
+                binmap_crash::unwind::walk(&memory, &modules, &registers).ok()
+            }) {
+                // Every frame but the innermost is a return address, and the
+                // line that matters is the call before it.
+                let addresses: Vec<u64> = stack
+                    .frames
+                    .iter()
+                    .enumerate()
+                    .map(|(index, frame)| frame.runtime_address - u64::from(index > 0))
+                    .collect();
+                if !addresses.is_empty() {
+                    profile.record(Stack { addresses }, 1);
+                }
+            }
+            traced.resume(thread, 0);
+        }
+
+        if started.elapsed() - last_observed >= Duration::from_millis(250) {
+            last_observed = started.elapsed();
+            if !observe(last_observed, profile.total()) {
+                break;
+            }
         }
     }
 
-    Ok((profile, modules))
+    Ok(Capture {
+        profile,
+        modules,
+        waiting,
+        threads: traced.seen,
+        elapsed: started.elapsed(),
+        exited: traced.exited,
+        failure: None,
+    })
+}
+
+/// The interval, moved by up to a quarter either way.
+///
+/// A program with its own rhythm — a frame, a tick — sampled at a fixed one
+/// can be caught in the same place every time. The sequence is fixed rather
+/// than random because all it has to be is out of step.
+fn jittered(interval: Duration, look: u32) -> Duration {
+    let step = look.wrapping_mul(2_654_435_761) >> 24;
+    interval.mul_f64(0.75 + 0.5 * f64::from(step) / 255.0)
 }
 
 /// The modules a live process has mapped.
@@ -232,6 +568,7 @@ fn modules_of(pid: i32) -> Modules {
         mappings: read_named_maps(pid),
         segments: Vec::new(),
         executable: None,
+        arguments: Vec::new(),
         auxv_phdr: None,
         auxv_entry: None,
     };
@@ -249,12 +586,9 @@ fn read_named_maps(pid: i32) -> Vec<binmap_crash::dump::Mapping> {
             let range = fields.next()?;
             let _permissions = fields.next()?;
             let offset = fields.next()?;
-            let _device = fields.next()?;
-            let _inode = fields.next()?;
-            let path = fields.next()?;
-            if !path.starts_with('/') {
-                return None;
-            }
+            // The rest of the line, for a path may have spaces in it. Nothing
+            // before it has a slash.
+            let path = &line[line.find('/')?..];
             let (start, end) = range.split_once('-')?;
             Some(binmap_crash::dump::Mapping {
                 path: path.to_string(),
@@ -271,8 +605,19 @@ fn read_named_maps(pid: i32) -> Vec<binmap_crash::dump::Mapping> {
 const PTRACE_TRACEME: i32 = 0;
 const PTRACE_CONT: i32 = 7;
 const PTRACE_GETREGS: i32 = 12;
+const PTRACE_SETOPTIONS: i32 = 0x4200;
+const PTRACE_GETEVENTMSG: i32 = 0x4201;
+const PTRACE_O_TRACECLONE: u64 = 1 << 3;
+const PTRACE_O_EXITKILL: u64 = 1 << 20;
+const PTRACE_EVENT_CLONE: i32 = 3;
 const SIGSTOP: i32 = 19;
+const SIGTRAP: i32 = 5;
 const SIGKILL: i32 = 9;
+const WNOHANG: i32 = 1;
+/// Wait for a thread as well as a process. Without it `waitpid` on a thread
+/// id fails with `ECHILD`.
+const WALL: i32 = 0x4000_0000;
+const SYS_TGKILL: i64 = 234;
 
 unsafe extern "C" {
     #[link_name = "ptrace"]
@@ -280,29 +625,38 @@ unsafe extern "C" {
     fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
     #[link_name = "kill"]
     fn kill_raw(pid: i32, signal: i32) -> i32;
+    fn syscall(number: i64, ...) -> i64;
 }
 
 fn ptrace(request: i32, pid: i32, address: u64, data: u64) -> i64 {
     unsafe { ptrace_raw(request, pid, address, data) }
 }
 
-fn kill_stop(pid: i32) -> i32 {
-    unsafe { kill_raw(pid, SIGSTOP) }
+/// Signal one thread, rather than whichever the kernel picks.
+fn signal_thread(pid: i32, thread: i32, signal: i32) -> i64 {
+    // SAFETY: `tgkill` takes three integers and touches no memory of ours.
+    unsafe { syscall(SYS_TGKILL, i64::from(pid), i64::from(thread), i64::from(signal)) }
 }
 
 fn kill(pid: i32) -> i32 {
     unsafe { kill_raw(pid, SIGKILL) }
 }
 
-/// Wait for the process to stop. `false` when it exited instead.
-fn wait_for_stop(pid: i32) -> bool {
+/// Wait for one thread. `None` when there is nothing to report, or nobody.
+///
+/// Always a specific thread and never `-1`: this runs inside an application
+/// with child processes of its own, and waiting for any of them would reap
+/// somebody else's.
+fn wait(thread: i32, options: i32) -> Option<i32> {
     let mut status = 0i32;
-    let result = unsafe { waitpid(pid, &mut status, 0) };
-    if result < 0 {
-        return false;
-    }
-    // WIFSTOPPED: the low byte is 0x7f when stopped.
-    (status & 0xff) == 0x7f
+    // SAFETY: `status` is a live local for the whole call.
+    let result = unsafe { waitpid(thread, &mut status, options | WALL) };
+    (result > 0).then_some(status)
+}
+
+/// Wait until a killed thread is gone.
+fn reap(thread: i32) {
+    while wait(thread, 0).is_some_and(|status| (status & 0xff) == 0x7f) {}
 }
 
 /// `PTRACE_GETREGS` into a `user_regs_struct`.

@@ -23,11 +23,16 @@ pub mod evidence;
 pub mod facade;
 pub mod finding;
 pub mod gate;
+pub mod load;
 pub mod location;
+pub mod map;
+pub mod profile;
 pub mod reasoner;
+pub mod replay;
 pub mod tool;
 pub mod traits;
 pub mod transcript;
+pub mod worklist;
 
 pub use error::{Error, Result};
 pub use evidence::{Evidence, EvidenceId, EvidenceStore, ToolInvocation};

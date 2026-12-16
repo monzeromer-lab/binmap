@@ -199,6 +199,25 @@ impl SweepSummary {
     }
 }
 
+/// Which sweep a target's results are read from, oldest first in `sweeps`:
+/// the last that ran to its end, or failing that the last there is.
+///
+/// Stopping a second sweep after two builds must not hide the ninety-six of
+/// the first. `complete` returns `None` for one that does not count.
+pub fn in_view<S>(
+    sweeps: impl IntoIterator<Item = S>,
+    complete: impl Fn(&S) -> Option<bool>,
+) -> Option<S> {
+    let mut chosen: Option<(S, bool)> = None;
+    for sweep in sweeps {
+        let Some(whole) = complete(&sweep) else { continue };
+        if whole || !chosen.as_ref().is_some_and(|(_, whole)| *whole) {
+            chosen = Some((sweep, whole));
+        }
+    }
+    chosen.map(|(sweep, _)| sweep)
+}
+
 /// A change the user may apply, and everything they need to decide.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Proposal {
@@ -234,12 +253,22 @@ pub enum Request {
     /// Write a verified proposal into the working tree. Requires
     /// [`TrustTier::Tune`](crate::config::TrustTier::Tune).
     Apply { proposal: String },
+    /// Put the manifest back as it was before the last applied proposal.
+    /// Requires the same tier as applying did.
+    Undo,
     /// Analyse a core dump against a target's binary (`F2.1`–`F2.8`).
     ///
     /// The binary is the target's own build rather than a path the user
     /// supplies: a core is only meaningful beside the binary that produced it,
     /// and the correspondence check refuses the pair when they disagree.
     AnalyseCrash { target: String, core: std::path::PathBuf },
+    /// Run the target and sample where its CPU time goes (`F3.1`–`F3.4`).
+    Profile { target: String },
+    /// Load the page several times in a browser, and time it.
+    Load { target: String },
+    /// Run the target until it crashes, recording it, and follow the value
+    /// that did it back to where it was set (`F4.1`–`F4.5`, `A4.1`).
+    Replay { target: String },
     /// Ask the selected reasoner a question about a target (`A1.1`, `U1.3`).
     ///
     /// The engine decides whether a model is called at all: `§2.4` is that the
@@ -277,6 +306,11 @@ pub trait Engine: Send + Sync {
     /// The evidence behind a finding, for the Inspector's Evidence tab.
     fn evidence(&self, finding: &str) -> Vec<Evidence>;
 
+    /// Everything that was run, oldest first, with what it said.
+    fn log(&self) -> Vec<Evidence> {
+        Vec::new()
+    }
+
     /// The proposals currently on offer.
     fn proposals(&self) -> Vec<Proposal>;
 
@@ -301,23 +335,126 @@ pub trait Engine: Send + Sync {
         Vec::new()
     }
 
-    /// The crash most recently analysed, for the Stack Pane to render.
+    /// The crates the user wrote, as symbols spell them.
+    fn own_crates(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Which measured configuration the manifest already asks for, if any.
+    ///
+    /// Read from the file every time: the user may have edited it since.
+    fn applied_configuration(&self, _target: &str) -> Option<String> {
+        None
+    }
+
+    /// The applied configuration that [`Request::Undo`] would take back out.
+    ///
+    /// `None` once the manifest has been edited since we wrote to it.
+    fn undoable(&self) -> Option<String> {
+        None
+    }
+
+    /// What is worth doing about a target, in order.
+    ///
+    /// Assembled from the rest of this trait, so no engine can give a list
+    /// that disagrees with the analyses behind it.
+    fn worklist(&self, target: &str) -> crate::worklist::Worklist {
+        let can = self
+            .targets()
+            .ok()
+            .and_then(|targets| targets.into_iter().find(|t| t.id == target))
+            .map(|found| found.capabilities)
+            .unwrap_or_default();
+        crate::worklist::Worklist::read(&self.holdings(target).readings(), &can)
+    }
+
+    /// Everything measured about a target, in one piece.
+    fn holdings(&self, target: &str) -> crate::worklist::Holdings {
+        crate::worklist::Holdings {
+            attribution: self.attribution(target),
+            earlier: self.earlier_attribution(target),
+            sweep: in_view(self.sweeps(), |sweep| {
+                (sweep.target == target && !sweep.measured.is_empty()).then_some(sweep.complete)
+            }),
+            unfinished: self
+                .sweeps()
+                .into_iter()
+                .rfind(|sweep| sweep.target == target && !sweep.measured.is_empty())
+                .filter(|sweep| !sweep.complete)
+                .map(|sweep| sweep.run),
+            profile: self.profile(target),
+            crash: self.crash(target),
+            replay: self.replay(target),
+            load: self.load(target),
+            replay_arguments: self.replay_arguments(target),
+            own: self.own_crates(),
+            applied: self.applied_configuration(target),
+        }
+    }
+
+    /// A target's most recently analysed crash.
     ///
     /// `None` until one has been. Returned rather than pushed through an event
     /// because a pane that opens after the analysis finished still needs it —
     /// the same reason `findings` and `attribution` are here.
-    fn crash(&self) -> Option<crate::crash::CrashReport> {
+    fn crash(&self, _target: &str) -> Option<crate::crash::CrashReport> {
         None
+    }
+
+    /// How long a page took to load, the last time it was measured.
+    fn load(&self, _target: &str) -> Option<crate::load::LoadReport> {
+        None
+    }
+
+    /// What the program would be given, were its crash recorded now.
+    fn replay_arguments(&self, _target: &str) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Where the value behind a target's crash came from, if it was recorded
+    /// in this session.
+    ///
+    /// Never from an earlier one: a value is read out of a recording, and the
+    /// recording is gone (`F4.5`).
+    fn replay(&self, _target: &str) -> Option<crate::replay::ReplayReport> {
+        None
+    }
+
+    /// The source around one line of a file the debug information names.
+    ///
+    /// Read by the engine because the interface may not go looking for files:
+    /// a path in debug information is relative to wherever it was compiled.
+    fn source(&self, file: &str, line: u32) -> crate::profile::Listing {
+        crate::profile::Listing {
+            function: String::new(),
+            file: file.to_string(),
+            lines: Vec::new(),
+            unavailable: Some(format!("{file}:{line} cannot be read here")),
+        }
+    }
+
+    /// A target's most recent profile, compared with its baseline if it has
+    /// one.
+    fn profile(&self, _target: &str) -> Option<crate::profile::ProfileReport> {
+        None
+    }
+
+    /// Compare later measurements with the current ones instead of the first.
+    ///
+    /// Returns whether there was anything to make the baseline.
+    fn rebase(&self, _target: &str) -> bool {
+        false
     }
 
     /// Read back what a previous session on this target measured.
     ///
-    /// Returns how many runs were adopted. This is `U13`'s import half, which
+    /// Returns how many runs were adopted, or why what is there cannot be
+    /// read. This is `U13`'s import half, which
     /// had no entry point at all: an hour-long sweep died with the window.
     /// Findings arrive already revalidated — import re-runs the grounding
     /// check and re-applies the provenance ceiling — so a hand-edited
     /// artifact cannot inject a claim.
-    fn restore_session(&self, target: &str) -> usize;
+    fn restore_session(&self, target: &str) -> crate::Result<usize>;
 
     /// Write this session out for someone else to read (`U13`).
     ///
@@ -335,13 +472,18 @@ pub trait Engine: Send + Sync {
     /// showing a blank number.
     fn benchmark_command(&self) -> Option<String>;
 
-    /// The most recent size attribution.
+    /// The size attribution later ones are compared with, if there is one.
+    fn earlier_attribution(&self, _target: &str) -> Option<crate::attribution::Attribution> {
+        None
+    }
+
+    /// A target's most recent size attribution.
     ///
     /// The shape lives in this crate rather than in `binmap-binary`, so the
     /// interface can render it without gaining a dependency on the crate that
     /// reads ELF files — the same split as the gate vocabulary, and for the
     /// same reason (§2.4).
-    fn attribution(&self) -> Option<crate::attribution::Attribution>;
+    fn attribution(&self, target: &str) -> Option<crate::attribution::Attribution>;
 
     /// Every sweep this session has run or restored.
     ///
@@ -364,5 +506,12 @@ pub trait Engine: Send + Sync {
 
     /// Turn a frontier point into a `Cargo.toml` edit, without writing
     /// anything. Writing it is a separate, tier-gated [`Request::Apply`].
-    fn propose_configuration(&self, configuration: &BuildConfiguration) -> crate::Result<Proposal>;
+    ///
+    /// `target` names whose sweep measured it: two of them can have tried the
+    /// same settings with different results.
+    fn propose_configuration(
+        &self,
+        target: &str,
+        configuration: &BuildConfiguration,
+    ) -> crate::Result<Proposal>;
 }

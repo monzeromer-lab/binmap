@@ -14,6 +14,8 @@
 pub mod attribute;
 pub mod capture;
 pub mod flame;
+pub mod report;
+pub mod resolve;
 pub mod sample;
 pub mod sampler;
 

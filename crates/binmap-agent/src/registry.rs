@@ -70,13 +70,25 @@ pub struct ToolCall {
     pub arguments: serde_json::Value,
 }
 
-/// What came back, and the evidence it minted.
+/// What a tool call returned.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ToolOutcome {
-    pub output: String,
-    /// The identifier a finding may cite for this. Minted by the evidence
-    /// store before the output was returned, like everything else.
-    pub evidence: EvidenceId,
+pub struct ToolOutput {
+    pub text: String,
+    /// The identifier a claim may cite for this.
+    ///
+    /// Minted by the evidence store before the output was returned, like
+    /// everything else. An agent cannot invent one that survives the airlock.
+    pub evidence: Option<EvidenceId>,
+    pub failed: bool,
+}
+
+/// What answers a call, whoever made it: our own loop or an outside agent.
+///
+/// Injected rather than reached for, so neither can widen its own reach and both can be
+/// tested without an engine.
+pub trait Tools {
+    /// Run a tool that has already been authorised.
+    fn call(&self, call: &ToolCall) -> ToolOutput;
 }
 
 /// Every tool, described once.
@@ -90,32 +102,27 @@ impl Registry {
         Self::default()
     }
 
-    /// The tools Phase 1 exposes.
+    /// The tools Binmap has.
     ///
     /// Read-only, every one. Nothing a model can ask for changes anything,
-    /// which makes the trust question in Phase 1 entirely about what it is
-    /// allowed to *conclude* rather than what it is allowed to *do* — one
-    /// problem at a time.
-    pub fn phase_one() -> Self {
+    /// which makes the trust question entirely about what it is allowed to
+    /// *conclude* rather than what it is allowed to *do*.
+    pub fn built_in() -> Self {
         let mut registry = Self::new();
         for tool in [
             Tool::reading(
-                "list_symbols",
-                "List the symbols in the built artifact with their sizes, the section each \
-                 lives in, and whether the size was declared by the symbol table or derived \
-                 from the next symbol's address. Returns the largest first. Use this to find \
-                 out what is actually taking up space before forming any hypothesis about why.",
+                "largest_items",
+                "The largest functions and pieces of data in the program, with their sizes and \
+                 the area each belongs to: a crate, the standard library, or what the compiler \
+                 added. Largest first. Use this to see what actually takes the space before \
+                 forming a view on why.",
                 serde_json::json!({
                     "type": "object",
                     "properties": {
-                        "limit": {
-                            "type": "integer",
-                            "description": "How many symbols to return, largest first.",
-                            "default": 50
-                        },
-                        "matching": {
+                        "limit": { "type": "integer", "default": 30 },
+                        "area": {
                             "type": "string",
-                            "description": "Only symbols whose demangled name contains this."
+                            "description": "Only this area, by the name attribute_size gives it."
                         }
                     }
                 }),
@@ -142,20 +149,35 @@ impl Registry {
                 }),
             ),
             Tool::reading(
-                "source_for_symbol",
-                "Give the source file and line a symbol's code came from, together with any \
-                 frames the compiler inlined into it. Requires the artifact to carry debug \
-                 info; returns nothing when it does not, which is normal for a release build.",
+                "hot_functions",
+                "The functions the program spent its time in, with the share of samples in each \
+                 itself and including what it called, and the file and line. Where an earlier \
+                 profile exists, also what got slower or faster by more than chance.",
                 serde_json::json!({
                     "type": "object",
                     "properties": {
-                        "symbol": {
-                            "type": "string",
-                            "description": "The demangled symbol name."
-                        }
-                    },
-                    "required": ["symbol"]
+                        "limit": { "type": "integer", "default": 20 }
+                    }
                 }),
+            ),
+            Tool::reading(
+                "crash_report",
+                "The crash that was read from a core dump: what kind it was, and the calls that \
+                 led to it with file and line, the crashing one first.",
+                serde_json::json!({ "type": "object", "properties": {} }),
+            ),
+            Tool::reading(
+                "value_history",
+                "Where the bad value behind the crash came from, read from a recording of the \
+                 crash happening again: each line that set it or passed it on, the one that set \
+                 it first, with the variables in view at each.",
+                serde_json::json!({ "type": "object", "properties": {} }),
+            ),
+            Tool::reading(
+                "load_time",
+                "How long the built page took to show its content in Chrome on a throttled \
+                 connection, what that time went on, and every file it asked for.",
+                serde_json::json!({ "type": "object", "properties": {} }),
             ),
             Tool::reading(
                 "sweep_results",

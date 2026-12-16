@@ -8,7 +8,11 @@
 //! So the preflight is not a formality. `F4.1` asks for the constraints to be
 //! "stated before a user's first failed attempt rather than after", and the
 //! reason is that the failure arrives at the end of a slow recording.
+pub mod asm;
 pub mod gdbmi;
 pub mod preflight;
+pub mod session;
+pub mod trace;
 
 pub use preflight::{Obstacle, Readiness, readiness};
+pub use trace::{Run, explain};

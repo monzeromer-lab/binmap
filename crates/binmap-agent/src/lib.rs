@@ -33,4 +33,4 @@ pub use gate::{Claim, Gate, Rejection};
 pub use native::{AgentConfig, Session, SessionOutcome, Spend};
 pub use openai::{HttpTransport, OpenAiCompatibleBackend, UnavailableTransport, UreqTransport};
 pub use provider::{ApiShape, Capabilities, PROVIDERS, ProviderSpec, Quirks};
-pub use registry::{Registry, Tool, ToolCall, ToolOutcome};
+pub use registry::{Registry, Tool, ToolCall, ToolOutput, Tools};

@@ -22,7 +22,7 @@ impl Tools for Recording {
         self.calls.lock().unwrap().push(call.clone());
         ToolOutput {
             text: format!("ran {}", call.tool),
-            evidence: Some("ev-0001".into()),
+            evidence: serde_json::from_value(json!("ev-0001")).ok(),
             failed: false,
         }
     }
@@ -56,7 +56,7 @@ fn a_real_tool(registry: &Registry) -> String {
 fn initialize_announces_a_pinned_protocol_version() {
     // Echoing back whatever the client proposed is how a server ends up
     // claiming to support a version it has never seen.
-    let registry = Registry::phase_one();
+    let registry = Registry::built_in();
     let tools = Recording::default();
     let mut server = Server::new(&registry, &tools, TrustTier::Observe);
 
@@ -73,7 +73,7 @@ fn initialize_announces_a_pinned_protocol_version() {
 fn initialize_declares_only_the_capabilities_it_serves() {
     // Declaring resources or prompts we do not serve makes a client offer them
     // to its user and then fail.
-    let registry = Registry::phase_one();
+    let registry = Registry::built_in();
     let tools = Recording::default();
     let mut server = Server::new(&registry, &tools, TrustTier::Observe);
 
@@ -89,7 +89,7 @@ fn the_instructions_tell_an_external_agent_how_grounding_works() {
     // The description is the whole briefing for an agent we did not write.
     // §5 makes the rejection rate a measurement of us, and an agent never told
     // that claims must cite evidence will fail every one of them.
-    let registry = Registry::phase_one();
+    let registry = Registry::built_in();
     let tools = Recording::default();
     let mut server = Server::new(&registry, &tools, TrustTier::Propose);
 
@@ -105,7 +105,7 @@ fn the_instructions_tell_an_external_agent_how_grounding_works() {
 fn a_notification_gets_no_response() {
     // JSON-RPC forbids answering one, and some clients treat a response to a
     // notification as fatal.
-    let registry = Registry::phase_one();
+    let registry = Registry::built_in();
     let tools = Recording::default();
     let mut server = Server::new(&registry, &tools, TrustTier::Observe);
 
@@ -116,7 +116,7 @@ fn a_notification_gets_no_response() {
 fn nothing_can_be_called_before_the_handshake_completes() {
     // A client that skips the handshake has not agreed a protocol version, so
     // anything it is told may be in a shape it cannot read.
-    let registry = Registry::phase_one();
+    let registry = Registry::built_in();
     let tools = Recording::default();
     let mut server = Server::new(&registry, &tools, TrustTier::Observe);
 
@@ -137,7 +137,7 @@ fn nothing_can_be_called_before_the_handshake_completes() {
 fn the_tools_listed_are_the_registrys_own() {
     // §4.1: a tool is described once, and both callers get the same
     // description. Two descriptions of one tool is how they drift.
-    let registry = Registry::phase_one();
+    let registry = Registry::built_in();
     let tools = Recording::default();
     let mut server = ready(&registry, &tools, TrustTier::Observe);
 
@@ -159,7 +159,7 @@ fn the_tools_listed_are_the_registrys_own() {
 
 #[test]
 fn a_permitted_tool_runs_and_returns_its_evidence_identifier() {
-    let registry = Registry::phase_one();
+    let registry = Registry::built_in();
     let tools = Recording::default();
     let name = a_real_tool(&registry);
     let mut server = ready(&registry, &tools, TrustTier::Observe);
@@ -183,7 +183,7 @@ fn a_permitted_tool_runs_and_returns_its_evidence_identifier() {
 
 #[test]
 fn a_tool_that_does_not_exist_is_refused_rather_than_invented() {
-    let registry = Registry::phase_one();
+    let registry = Registry::built_in();
     let tools = Recording::default();
     let mut server = ready(&registry, &tools, TrustTier::Observe);
 
@@ -199,7 +199,7 @@ fn a_tool_that_does_not_exist_is_refused_rather_than_invented() {
 fn a_call_with_no_name_is_a_parameter_error_not_a_permission_one() {
     // A client that cannot tell "I asked wrongly" from "I am not allowed"
     // retries the request that will never succeed.
-    let registry = Registry::phase_one();
+    let registry = Registry::built_in();
     let tools = Recording::default();
     let mut server = ready(&registry, &tools, TrustTier::Observe);
 
@@ -212,7 +212,7 @@ fn a_tool_needing_a_higher_tier_is_refused_with_the_tier_named() {
     // A2.4. The server never raises its own tier: the prompt belongs in the
     // interface, where a person is, and an agent that could grant itself
     // permission is not operating under one.
-    let mut registry = Registry::phase_one();
+    let mut registry = Registry::built_in();
     registry
         .register(binmap_agent::registry::Tool::writing(
             "apply_configuration",
@@ -239,7 +239,7 @@ fn a_tool_needing_a_higher_tier_is_refused_with_the_tier_named() {
 fn the_same_tool_runs_once_the_tier_permits_it() {
     // The complement: a server that refused everything would pass the test
     // above and be useless.
-    let mut registry = Registry::phase_one();
+    let mut registry = Registry::built_in();
     registry
         .register(binmap_agent::registry::Tool::writing(
             "apply_configuration",
@@ -263,7 +263,7 @@ fn the_same_tool_runs_once_the_tier_permits_it() {
 
 #[test]
 fn an_unknown_method_says_what_this_server_does_implement() {
-    let registry = Registry::phase_one();
+    let registry = Registry::built_in();
     let tools = Recording::default();
     let mut server = ready(&registry, &tools, TrustTier::Observe);
 
@@ -283,7 +283,7 @@ fn a_malformed_frame_is_answered_rather_than_fatal() {
 
 #[test]
 fn ping_works_without_touching_anything() {
-    let registry = Registry::phase_one();
+    let registry = Registry::built_in();
     let tools = Recording::default();
     let mut server = ready(&registry, &tools, TrustTier::Observe);
 
@@ -297,7 +297,7 @@ fn ping_works_without_touching_anything() {
 #[test]
 fn a_whole_session_runs_over_line_delimited_json() {
     // MCP's stdio transport, end to end: handshake, list, call.
-    let registry = Registry::phase_one();
+    let registry = Registry::built_in();
     let tools = Recording::default();
     let name = a_real_tool(&registry);
     let mut server = Server::new(&registry, &tools, TrustTier::Observe);
@@ -332,7 +332,7 @@ fn a_whole_session_runs_over_line_delimited_json() {
 
 #[test]
 fn a_blank_line_is_skipped_rather_than_answered() {
-    let registry = Registry::phase_one();
+    let registry = Registry::built_in();
     let tools = Recording::default();
     let mut server = Server::new(&registry, &tools, TrustTier::Observe);
 
@@ -344,7 +344,7 @@ fn a_blank_line_is_skipped_rather_than_answered() {
 
 #[test]
 fn a_bad_frame_does_not_end_the_session() {
-    let registry = Registry::phase_one();
+    let registry = Registry::built_in();
     let tools = Recording::default();
     let mut server = Server::new(&registry, &tools, TrustTier::Observe);
 

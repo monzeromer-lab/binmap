@@ -60,9 +60,12 @@ wrappers = ["binmap-build", "binmap-eval", "binmap-perf"]
 # samples go "through the same symbolization layer the crash analyzer uses" —
 # two implementations of that lookup would drift, and the inline handling,
 # which matters most to a profiler, would drift first.
+#
+# binmap-build reaches it to answer a `Request::Profile`. The Perf view renders
+# a `ProfileReport`, whose shape is in binmap-core.
 [[bans.deny]]
 name = "binmap-perf"
-wrappers = ["binmap-eval"]
+wrappers = ["binmap-build", "binmap-eval"]
 
 # binmap-dotnet reads the ILC dependency graph and the toolchain's trim
 # warnings. An analysis like the others, so the interface may not reach it.
@@ -71,10 +74,10 @@ name = "binmap-dotnet"
 wrappers = ["binmap-eval"]
 
 # binmap-replay drives a debugger. The interface renders a timeline whose
-# shape it knows; controlling an rr replay is not something a view may do.
+# shape it knows; controlling a replay is not something a view may do.
 [[bans.deny]]
 name = "binmap-replay"
-wrappers = ["binmap-eval"]
+wrappers = ["binmap-build", "binmap-eval"]
 
 # And now binmap-agent, which was waiting for a dependent. A `deny` entry with
 # no wrappers forbids a crate from the graph entirely, so this could not be
@@ -148,7 +151,7 @@ yanked = "deny"
 # that there is something to fix. None is reachable from the engine crates,
 # which are what actually compute the numbers this product reports: they come
 # in with the *interface's* font shaping, SVG rendering and syntax
-# highlighting. TOOLING §6 predicted exactly this coupling, that a GPUI
+# highlighting, its dates and its D-Bus. TOOLING §6 predicted exactly this coupling, that a GPUI
 # upgrade would block a release without blocking development, and the answer
 # there was to let it degrade rather than block.
 #
@@ -156,7 +159,7 @@ yanked = "deny"
 # `unmaintained = "allow"`. The point of running the check at all is to hear
 # about the *next* advisory — above all a vulnerability, which is what
 # RUSTSEC-2026-0285 in rustls was until `cargo update -p rustls` moved it to
-# 0.23.45. Each entry here was traced before it was added, and an entry that
+# 0.23.45, and four more until 0.23.46. Each entry here was traced before it was added, and an entry that
 # stops matching is a warning cargo-deny will raise on its own.
 ignore = [
     "RUSTSEC-2025-0141", # bincode
@@ -165,4 +168,10 @@ ignore = [
     "RUSTSEC-2025-0134", # rustls-pemfile
     "RUSTSEC-2026-0206", # rustybuzz
     "RUSTSEC-2026-0192", # ttf-parser
+    "RUSTSEC-2026-0543", # chrono, gpui's
+    # D-Bus, through accesskit, ashpd and oo7. Merged into zbus 6, which they
+    # have yet to move to.
+    "RUSTSEC-2026-0370", # zvariant
+    "RUSTSEC-2026-0371", # zbus_names
+    "RUSTSEC-2026-0372", # zvariant_derive
 ]

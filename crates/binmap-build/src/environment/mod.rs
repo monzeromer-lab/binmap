@@ -19,7 +19,7 @@ use binmap_core::tool::ToolRunner;
 
 const RUST: &str = "Rust target";
 const MEASUREMENT: &str = "Measurement";
-const REPLAY: &str = "Replay · Phase 4";
+const REPLAY: &str = "Replay";
 const PROJECT: &str = "Project";
 const VERIFICATION: &str = "Verification";
 
@@ -36,34 +36,32 @@ pub fn probe_all(runner: &ToolRunner) -> Vec<Probe> {
     probes.push(cross_check_tool(
         runner,
         "bloaty",
-        "cross-check only — size attribution is ours, this is the oracle that contradicts it",
-        "our size attribution goes uncross-checked",
+        "a second opinion on sizes",
+        "only used as a second opinion on sizes, so nothing is lost without it",
         "apt install bloaty",
     ));
     probes.push(cross_check_tool(
         runner,
         "hyperfine",
-        "JSON parsed, never the table",
-        "runtime is not an objective without it; size and build time still are",
+        "times the benchmark in binmap.toml",
+        "without it builds are compared by size and build time, and not by speed",
         "cargo install hyperfine",
     ));
-    probes.push(cross_check_tool(
-        runner,
-        "samply",
-        "preferred sample source from Phase 3",
-        "not needed until Phase 3",
-        "cargo install samply",
-    ));
-    probes.push(cross_check_tool(
-        runner,
-        "perf",
-        "PMU counters readable",
-        "not needed until Phase 3",
-        "apt install linux-tools-$(uname -r)",
-    ));
 
-    probes.push(replay_recorder(runner));
-    probes.push(perf_event_paranoid());
+    probes.push(match binmap_web::load::chrome::installed() {
+        Some((_, version)) => Probe::present(MEASUREMENT, "Chrome", version),
+        None => Probe::needs(
+            MEASUREMENT,
+            "Chrome",
+            ProbeStatus::Missing,
+            "load time is measured in it, or in Chromium, and cannot be without",
+            "apt install chromium",
+        ),
+    });
+
+    // Not `rr`, and not the kernel setting it and `perf` need: the recorder is
+    // gdb's and the sampler is ours, and neither asks for either.
+    probes.push(version(runner, REPLAY, "gdb", "gdb", "apt install gdb"));
     probes.push(sanitizer(runner));
     probes.push(git(runner));
     probes.push(symbol_mangling(runner));
@@ -196,63 +194,6 @@ fn nightly(runner: &ToolRunner) -> Probe {
     }
 }
 
-fn replay_recorder(runner: &ToolRunner) -> Probe {
-    match runner.run(ToolInvocation::new("rr", ["--version"])) {
-        Ok(output) if output.succeeded() => {
-            Probe::present(REPLAY, "rr", output.stdout.lines().next().unwrap_or("present").trim())
-        }
-        _ => Probe::needs(
-            REPLAY,
-            "rr",
-            ProbeStatus::Missing,
-            "replay debugging unavailable",
-            "apt install rr",
-        )
-        .with_action("Re-check"),
-    }
-}
-
-/// `perf` and `rr` both need `kernel.perf_event_paranoid` ≤ 1.
-///
-/// Read from `/proc` rather than shelled out: it is a file, and the exact
-/// `sysctl` line is what the user needs back.
-fn perf_event_paranoid() -> Probe {
-    const PATH: &str = "/proc/sys/kernel/perf_event_paranoid";
-    let name = "kernel.perf_event_paranoid";
-
-    let Ok(text) = std::fs::read_to_string(PATH) else {
-        return Probe::needs(
-            REPLAY,
-            name,
-            ProbeStatus::Unusable,
-            "could not be read, so performance-counter access is unknown",
-            "sudo sysctl kernel.perf_event_paranoid=1",
-        );
-    };
-    let Ok(value) = text.trim().parse::<i32>() else {
-        return Probe::needs(
-            REPLAY,
-            name,
-            ProbeStatus::Unusable,
-            format!("reads `{}`, which is not a number", text.trim()),
-            "sudo sysctl kernel.perf_event_paranoid=1",
-        );
-    };
-
-    if value <= 1 {
-        Probe::present(REPLAY, name, format!("= {value} · perf and rr can read counters"))
-    } else {
-        Probe::needs(
-            REPLAY,
-            name,
-            ProbeStatus::Unusable,
-            format!("= {value} · perf and rr need ≤ 1"),
-            "sudo sysctl kernel.perf_event_paranoid=1",
-        )
-        .with_action("Apply")
-    }
-}
-
 /// Miri, for the `MiriClean` gate. Its absence does not stop a sweep; it means
 /// unsafe code goes unchecked, and the gate reports that rather than passing.
 fn sanitizer(runner: &ToolRunner) -> Probe {
@@ -271,29 +212,34 @@ fn sanitizer(runner: &ToolRunner) -> Probe {
     }
 }
 
+/// The commit checked out, and whether anything differs from it.
+pub fn commit(runner: &ToolRunner) -> Option<(String, bool)> {
+    let output = runner.run(ToolInvocation::new("git", ["rev-parse", "--short", "HEAD"])).ok()?;
+    let commit = output.succeeded().then(|| output.stdout.trim().to_string())?;
+    let dirty = runner
+        .run(ToolInvocation::new("git", ["status", "--porcelain"]))
+        .is_ok_and(|status| !status.stdout.trim().is_empty());
+    Some((commit, dirty))
+}
+
 /// Knowing the commit is what lets a measurement be reproduced. A dirty tree
 /// is reported as a fact, not a fault — plenty of useful work happens on one.
 fn git(runner: &ToolRunner) -> Probe {
-    match runner.run(ToolInvocation::new("git", ["rev-parse", "--short", "HEAD"])) {
-        Ok(output) if output.succeeded() => {
-            let commit = output.stdout.trim().to_string();
-            let dirty = runner
-                .run(ToolInvocation::new("git", ["status", "--porcelain"]))
-                .map(|status| !status.stdout.trim().is_empty())
-                .unwrap_or(false);
+    match commit(runner) {
+        Some((commit, dirty)) => {
             if dirty {
                 Probe::needs(
                     PROJECT,
                     "git",
                     ProbeStatus::Unusable,
                     format!("{commit}, with uncommitted changes — results will not reproduce"),
-                    "git stash",
+                    "git commit",
                 )
             } else {
                 Probe::present(PROJECT, "git", format!("{commit}, clean"))
             }
         }
-        _ => Probe::needs(
+        None => Probe::needs(
             PROJECT,
             "git",
             ProbeStatus::Unusable,
@@ -441,19 +387,6 @@ mod tests {
         let cargo = probes.iter().find(|probe| probe.name == "cargo").unwrap();
         assert_eq!(cargo.status, ProbeStatus::Present);
         assert!(cargo.detail.contains("cargo"), "{}", cargo.detail);
-    }
-
-    #[test]
-    fn the_paranoia_level_is_read_and_judged_against_what_perf_needs() {
-        let probes = probes();
-        let paranoid =
-            probes.iter().find(|p| p.name == "kernel.perf_event_paranoid").expect("always probed");
-        // Whatever this machine is set to, the probe states the number.
-        assert!(
-            paranoid.detail.contains('=') || paranoid.detail.contains("could not be read"),
-            "{}",
-            paranoid.detail
-        );
     }
 
     #[test]
