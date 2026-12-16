@@ -7,19 +7,39 @@
 
 use binmap_core::Capability;
 use binmap_core::attribution::Owner;
-use binmap_core::crash::{FrameConfidence, StackEntry};
+use binmap_core::crash::{FrameConfidence, Held, Instruction, StackEntry, Variable};
 use binmap_core::facade::ProbeStatus;
 use binmap_core::gate::GateResult;
 use binmap_core::worklist::Question;
 use binmap_gui::control::Control;
-use binmap_gui::state::{Action, AtKeys, Change, Overlay, Place};
+use binmap_gui::state::{Action, AtKeys, Change, Overlay, Place, Progress};
 use binmap_gui::testing::{ScriptedEngine, crash, load, replay, tried};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-const PAGES: [&str; 13] = [
-    "summary", "map", "settings", "bundle", "crash", "replay", "load", "machine", "log", "ask",
-    "keys", "find", "change",
+const PAGES: [&str; 22] = [
+    "summary",
+    "map",
+    "settings",
+    "bundle",
+    "crash",
+    "replay",
+    "load",
+    "machine",
+    "log",
+    "ask",
+    "keys",
+    "find",
+    "change",
+    "empty",
+    "running",
+    "refused",
+    "change-fails",
+    "small-summary",
+    "small-map",
+    "small-settings",
+    "small-crash",
+    "small-change-fails",
 ];
 
 const EVERYTHING: &[Capability] = &[
@@ -46,6 +66,35 @@ fn call(function: &str, file: &str, line: u32, confidence: FrameConfidence) -> S
     }
 }
 
+/// What a call held: one value that was saved, one that was worked out, and
+/// one that is gone.
+fn holding() -> Vec<Variable> {
+    let one = |name: &str, kind: &str, held| Variable {
+        name: name.into(),
+        kind: kind.into(),
+        argument: true,
+        held,
+    };
+    let step = |address, text: &str| Instruction { address, text: text.into(), here: false };
+    vec![
+        one("pointer", "*const u64", Held::Value("null".into())),
+        one(
+            "price",
+            "f64",
+            Held::WorkedOut {
+                value: "2.5".into(),
+                how: "app::run passed it in xmm0".into(),
+                from: vec![
+                    step(0x15274, "mov rax, 0x4004000000000000"),
+                    step(0x1527e, "mov qword [rsp + 0x40], rax"),
+                    step(0x152a9, "movsd xmm0, qword [rsp + 0x40]"),
+                ],
+            },
+        ),
+        one("flag", "bool", Held::OptimisedAway),
+    ]
+}
+
 fn measured() -> Control {
     let now = [
         ("app", Owner::Yours, 412_000),
@@ -64,7 +113,10 @@ fn measured() -> Control {
         .with_sweep("app::app", 4, 2)
         .with_core("/app/core.7")
         .finding_crash(crash(vec![
-            call("app::parse", "src/parse.rs", 4, FrameConfidence::Certain),
+            StackEntry {
+                variables: holding(),
+                ..call("app::parse", "src/parse.rs", 4, FrameConfidence::Certain)
+            },
             call("app::run", "src/main.rs", 12, FrameConfidence::Certain),
             call("std::rt::lang_start", "/rustc/std/src/rt.rs", 205, FrameConfidence::Certain),
         ]))
@@ -92,6 +144,12 @@ fn bundle() -> Control {
     control
 }
 
+/// A program nobody has measured yet.
+fn empty() -> Control {
+    let engine = ScriptedEngine::new().with_target("app::app", "bin", EVERYTHING);
+    Control::new(Arc::new(engine), "app")
+}
+
 /// Wait for what the window itself would wait for.
 fn settle(control: &mut Control) {
     for _ in 0..200 {
@@ -101,7 +159,11 @@ fn settle(control: &mut Control) {
 }
 
 fn page(name: &str) -> Control {
-    let mut control = if name == "bundle" { bundle() } else { measured() };
+    let mut control = match name {
+        "bundle" => bundle(),
+        "empty" => empty(),
+        _ => measured(),
+    };
     let go = |control: &mut Control, place| drop(control.act(Action::Go(place)));
     match name {
         "map" => go(&mut control, Place::Map),
@@ -111,6 +173,27 @@ fn page(name: &str) -> Control {
             control.state.change = Some(Change { path: "/app/smaller.diff".into(), text });
             control.state.change_did = Some(tried(Some(467_776), GateResult::Passed));
             go(&mut control, Place::Change);
+        }
+        "change-fails" => {
+            // Long lines, and a character that would hide what follows it.
+            let text = format!(
+                "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,2 +1,2 @@\n-    old();\n+    {}\n \
+                 // \u{202e}the end\n",
+                "a_call_with_a_long_name(and, several, arguments); ".repeat(6)
+            );
+            control.state.change = Some(Change { path: "/app/smaller.diff".into(), text });
+            control.state.change_did = Some(tried(Some(467_776), GateResult::Failed));
+            go(&mut control, Place::Change);
+        }
+        "running" => {
+            control.state.progress = Some(Progress {
+                title: "Trying other build settings".into(),
+                completed: 12,
+                total: Some(96),
+                message: "opt-level=z lto=fat codegen-units=1 panic=abort strip=symbols".into(),
+                stopping: false,
+                keeps: true,
+            });
         }
         "machine" => go(&mut control, Place::Machine),
         "log" => go(&mut control, Place::Log),
@@ -137,6 +220,12 @@ fn page(name: &str) -> Control {
     }
     settle(&mut control);
     control.state.notice = None;
+    if name == "refused" {
+        control.state.warn(
+            "a copy of this project does not build even without the change, so the change cannot \
+             be judged. error[E0432]: unresolved import `crate::generated`",
+        );
+    }
     control
 }
 
@@ -146,6 +235,10 @@ fn main() -> ExitCode {
         println!("{}", PAGES.join("\n"));
         return if name.is_empty() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
     }
-    binmap_gui::app::show(page(&name));
+    let (small, of) = match name.strip_prefix("small-") {
+        Some(of) => (true, of),
+        None => (false, name.as_str()),
+    };
+    binmap_gui::app::show(page(of), small);
     ExitCode::SUCCESS
 }

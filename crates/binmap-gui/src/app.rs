@@ -377,21 +377,30 @@ impl Render for Binmap {
 
 /// Open the window, on `project` if there is one.
 pub fn run(open: Opener, recent: Arc<dyn Recent>, project: Option<PathBuf>) {
-    start(move |window, cx| Binmap::new(open, recent, project, window, cx));
+    start(USUAL, move |window, cx| Binmap::new(open, recent, project, window, cx));
 }
 
 /// Open the window on a page as it stands, with nothing behind it to open
-/// another project with. For looking at one.
-pub fn show(control: Control) {
+/// another project with. For looking at one, in a window as small as it can be
+/// or as it opens.
+pub fn show(control: Control, small: bool) {
     let open: Opener = Arc::new(|_| Err("there are no projects here".into()));
-    start(move |window, cx| {
+    let window = if small { SMALLEST } else { USUAL };
+    start(window, move |window, cx| {
         let mut this = Binmap::new(open, Arc::new(NoRecent), None, window, cx);
         this.showing = Showing::Project(Box::new(control));
         this
     });
 }
 
-fn start(view: impl FnOnce(&mut Window, &mut Context<Binmap>) -> Binmap + 'static) {
+/// How wide and high a window is when it opens, and the least it can be.
+const USUAL: (f32, f32) = (1440., 900.);
+const SMALLEST: (f32, f32) = (1080., 640.);
+
+fn start(
+    opens: (f32, f32),
+    view: impl FnOnce(&mut Window, &mut Context<Binmap>) -> Binmap + 'static,
+) {
     gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx: &mut App| {
         gpui_kit::init(cx);
         if let Err(error) = cx.text_system().add_fonts(fonts()) {
@@ -409,10 +418,10 @@ fn start(view: impl FnOnce(&mut Window, &mut Context<Binmap>) -> Binmap + 'stati
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(1440.), px(900.)),
+                size(px(opens.0), px(opens.1)),
                 cx,
             ))),
-            window_min_size: Some(size(px(1080.), px(640.))),
+            window_min_size: Some(size(px(SMALLEST.0), px(SMALLEST.1))),
             titlebar: Some(gpui_kit::TitlebarOptions {
                 title: Some("Binmap".into()),
                 ..Default::default()
