@@ -102,8 +102,10 @@ The plan asks for these and they are not here.
   change.
 - **Agents over ACP.** The message shapes are there; nothing starts an agent.
   An agent can reach Binmap the other way, over MCP.
-- **Keys.** A model's key is read from the environment. There is no key store
-  and no screen for one.
+- **Keys anywhere but a Linux keyring.** A model's key is kept in the desktop's
+  keyring (`binmap-eval keys`, or Keys in the Ask panel), or read from the
+  environment. Tested with GNOME's keyring and not with KDE's. How a key ends,
+  four characters, is filed beside it and can be read without unlocking.
 - **In a crash:** a value the compiler dropped is reported as optimised away
   and not worked out from the instructions. A recording can be followed back from the bad value, or through
   every change to one variable you choose, and not stepped through freely. gdb

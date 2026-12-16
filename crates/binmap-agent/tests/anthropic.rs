@@ -291,6 +291,7 @@ fn the_backend_is_reachable_through_the_provider_table() {
         spec,
         "claude-sonnet-5-5",
         Arc::new(binmap_agent::UnavailableTransport),
+        Arc::new(binmap_agent::keys::NoStore),
     )
     .map(|backend| backend.id().to_string());
 

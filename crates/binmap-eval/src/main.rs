@@ -16,10 +16,12 @@ use binmap_core::config::ProjectConfig;
 use binmap_core::event::{Cancellation, EngineEvent, EventSink};
 use binmap_core::evidence::ToolInvocation;
 use binmap_core::facade::{Engine, ProbeStatus, Request};
+use binmap_core::reasoner::Secret;
 use binmap_session::SessionStore;
 use binmap_session::artifact::{SessionArtifact, TargetMetadata};
 use binmap_verify::GatePlan;
 use clap::{Args, Parser, Subcommand};
+use std::io::{IsTerminal as _, Read as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -75,6 +77,9 @@ enum Command {
     Reason(ReasonOptions),
     /// List the reasoners this project offers, and why any are unavailable.
     Reasoners(Options),
+    /// Say which models' keys are kept in this computer's keyring, and keep,
+    /// forget or try one.
+    Keys(KeysOptions),
     /// Attribute a web bundle: three sizes, per chunk, initial load first.
     ///
     /// Phase 1.5. Takes a project root holding a `package.json`.
@@ -352,6 +357,24 @@ struct DiffOptions {
 }
 
 #[derive(Args, Debug, Clone)]
+struct KeysOptions {
+    #[command(flatten)]
+    open: Options,
+
+    /// Keep the key on standard input as this provider's, replacing any other.
+    #[arg(long, value_name = "PROVIDER", conflicts_with_all = ["forget", "try_out"])]
+    keep: Option<String>,
+
+    /// Take this provider's key out of the keyring.
+    #[arg(long, value_name = "PROVIDER", conflicts_with = "try_out")]
+    forget: Option<String>,
+
+    /// Ask this provider whether its key works. Sends the key and nothing else.
+    #[arg(long = "try", value_name = "PROVIDER")]
+    try_out: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
 struct Options {
     /// The project to open.
     #[arg(default_value = ".")]
@@ -393,6 +416,7 @@ fn main() -> ExitCode {
         Command::Acceptance1(options) => acceptance_phase_one(options),
         Command::Reason(options) => reason(options),
         Command::Reasoners(options) => reasoners(options),
+        Command::Keys(options) => keys(options),
         Command::Web(options) => web(options),
         Command::WebSweep(options) => web_sweep(options),
         Command::Crash(options) => crash(options),
@@ -574,7 +598,9 @@ fn open_with(
     // an easier standard than the application.
     let gates = GatePlan::new(ToolInvocation::new("cargo", ["build", "--release", "--quiet"]))
         .testing_with(ToolInvocation::new("cargo", ["test", "--release", "--quiet"]));
-    BinmapEngine::open_overriding(config, gates, overrides).map_err(|error| error.to_string())
+    BinmapEngine::open_overriding(config, gates, overrides)
+        .map(BinmapEngine::with_keyring)
+        .map_err(|error| error.to_string())
 }
 
 /// The target an analysis should run on.
@@ -1423,6 +1449,40 @@ fn reasoners(options: &Options) -> Result<bool, String> {
     // Always true: listing what is available is not a pass/fail question, and
     // a project with no cloud keys is not a broken project.
     Ok(true)
+}
+
+/// What the page about keys does, without it.
+fn keys(options: &KeysOptions) -> Result<bool, String> {
+    let engine = open(&options.open)?;
+    if let Some(provider) = &options.keep {
+        // Not an argument, which every other program here can read and the
+        // shell writes down. Nor typed, since it would stay on the screen.
+        if std::io::stdin().is_terminal() {
+            return Err(format!(
+                "the key is read from standard input, so that it is neither on the screen nor in \
+                 the shell's history: `binmap-eval keys --keep {provider} < file`"
+            ));
+        }
+        let mut typed = String::new();
+        std::io::stdin().read_to_string(&mut typed).map_err(|error| error.to_string())?;
+        engine.keep_key(provider, Secret::new(typed)).map_err(|error| error.to_string())?;
+    }
+    if let Some(provider) = &options.forget {
+        engine.forget_key(provider).map_err(|error| error.to_string())?;
+    }
+    if let Some(provider) = &options.try_out {
+        println!("{}", engine.try_key(provider).map_err(|error| error.to_string())?);
+        return Ok(true);
+    }
+    let keys = engine.keys();
+    for key in &keys.providers {
+        let mark = if key.is_there() { "ok" } else { "--" };
+        println!("  {mark:<4} {:<10} {:<10} {}", key.provider, key.name, key.describe());
+    }
+    match keys.unreachable {
+        Some(reason) => Err(reason),
+        None => Ok(true),
+    }
 }
 
 /// Drive one reasoning session headlessly (`A1.3`).

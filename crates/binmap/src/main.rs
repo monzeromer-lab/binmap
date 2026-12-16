@@ -37,7 +37,7 @@ fn open(project: &Path) -> Result<Arc<dyn Engine>, String> {
     let gates = GatePlan::new(ToolInvocation::new("cargo", ["build", "--release", "--quiet"]))
         .testing_with(ToolInvocation::new("cargo", ["test", "--release", "--quiet"]));
     match BinmapEngine::open(ProjectConfig::new(project), gates) {
-        Ok(engine) => Ok(Arc::new(engine)),
+        Ok(engine) => Ok(Arc::new(engine.with_keyring())),
         Err(error) => Err(error.to_string()),
     }
 }

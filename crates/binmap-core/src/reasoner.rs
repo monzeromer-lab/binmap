@@ -66,20 +66,91 @@ impl Unavailable {
     pub fn describe(&self) -> String {
         match self {
             Unavailable::CloudForbidden => {
-                "this project does not allow cloud models, so nothing here leaves the machine"
+                "This project does not allow cloud models, so nothing here leaves the machine"
                     .into()
             }
             Unavailable::NoCredential { variable } => {
-                format!("no key configured — set {variable}, or use a local model")
+                format!("No key. Add one under Keys, or set {variable}")
             }
             Unavailable::NotInstalled { install_with } => {
-                format!("not installed — {install_with}")
+                format!("Not installed — {install_with}")
             }
             Unavailable::NotImplemented { arrives_in } => {
-                format!("not supported yet — arrives in {arrives_in}")
+                format!("Not supported yet — arrives in {arrives_in}")
             }
         }
     }
+}
+
+/// A key on its way to where it is kept.
+///
+/// It prints as what it is and not as what it says, so that no log, panic or
+/// test failure can have one in it.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Secret(String);
+
+impl Secret {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self(text.into())
+    }
+
+    /// The key itself. Only for what sends it or stores it.
+    pub fn reveal(&self) -> &str {
+        &self.0
+    }
+
+    /// For the field it is typed into.
+    pub fn edit(&mut self) -> &mut String {
+        &mut self.0
+    }
+
+    /// Its last four characters, which is how the providers' own pages tell
+    /// keys apart. Nothing of one short enough for that to give much away.
+    pub fn ends_in(&self) -> String {
+        let count = self.0.chars().count();
+        if count < 20 { String::new() } else { self.0.chars().skip(count - 4).collect() }
+    }
+}
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Secret")
+    }
+}
+
+/// One provider that needs a key, and where its key is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderKey {
+    pub provider: String,
+    pub name: String,
+    /// How the one in the keyring ends, if there is one. Empty when it is too
+    /// short to say.
+    pub kept: Option<String>,
+    /// Where else it is looked for, and whether it is there.
+    pub variable: String,
+    pub in_environment: bool,
+}
+
+impl ProviderKey {
+    pub fn is_there(&self) -> bool {
+        self.kept.is_some() || self.in_environment
+    }
+
+    pub fn describe(&self) -> String {
+        match &self.kept {
+            Some(ends) if ends.is_empty() => "In this computer's keyring".into(),
+            Some(ends) => format!("In this computer's keyring, ends in {ends}"),
+            None if self.in_environment => format!("Read from {}", self.variable),
+            None => "No key".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProviderKeys {
+    pub providers: Vec<ProviderKey>,
+    /// Why the keyring could not be asked.
+    pub unreachable: Option<String>,
 }
 
 /// One entry in the picker.

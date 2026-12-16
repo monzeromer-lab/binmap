@@ -347,6 +347,27 @@ pub trait Engine: Send + Sync {
         vec![crate::reasoner::Reasoner::none()]
     }
 
+    /// The providers that need a key, and where each one's is. Asks a
+    /// keyring, so never on the foreground; nor the three after it, which may
+    /// wait for the reader to unlock one.
+    fn keys(&self) -> crate::reasoner::ProviderKeys {
+        crate::reasoner::ProviderKeys::default()
+    }
+
+    /// Keep a key. There is no way to get one back through here.
+    fn keep_key(&self, _provider: &str, _key: crate::reasoner::Secret) -> crate::Result<()> {
+        Err(crate::Error::Other("there is nowhere to keep a key here".into()))
+    }
+
+    fn forget_key(&self, _provider: &str) -> crate::Result<()> {
+        Err(crate::Error::Other("no key is kept here".into()))
+    }
+
+    /// Ask the provider whether the key works, and say what it answered.
+    fn try_key(&self, _provider: &str) -> crate::Result<String> {
+        Err(crate::Error::Other("no key is kept here".into()))
+    }
+
     /// Core dumps found near the project.
     ///
     /// Discovered rather than asked for, which is how this product finds

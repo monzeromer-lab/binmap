@@ -728,7 +728,9 @@ dependencies = [
 name = "binmap-agent"
 version = "0.1.0"
 dependencies = [
+ "async-io",
  "binmap-core",
+ "oo7",
  "proptest",
  "serde",
  "serde_json",

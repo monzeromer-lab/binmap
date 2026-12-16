@@ -17,6 +17,7 @@ pub mod acp;
 pub mod anthropic;
 pub mod backend;
 pub mod gate;
+pub mod keys;
 pub mod mcp;
 pub mod native;
 pub mod openai;

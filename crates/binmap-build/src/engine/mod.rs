@@ -24,6 +24,7 @@ use kept::{Sizes, Written};
 
 use crate::cargo::CargoBuildSystem;
 use crate::sweep::{Sweep, SweepOptions, SweepState};
+use binmap_agent::keys::KeyStore;
 use binmap_core::config::{PanicStrategy, ProjectConfig, TrustTier};
 use binmap_core::configuration::BuildConfiguration;
 use binmap_core::error::{Error, Result};
@@ -88,8 +89,21 @@ struct Inner {
     /// persistence and `F0.8`'s resume-after-exit were both unreachable
     /// however complete the types looked.
     sessions: SessionStore,
+    /// Where models' keys are. Only the environment, until told otherwise.
+    keys: RwLock<Arc<dyn KeyStore>>,
     /// What to say about the file this came from, when there is no project.
     shared: Option<String>,
+}
+
+fn needing_a_key(provider: &str) -> Result<&'static binmap_agent::ProviderSpec> {
+    binmap_agent::provider::provider(provider).filter(|spec| spec.cloud).ok_or_else(|| {
+        let known: Vec<_> = binmap_agent::PROVIDERS.iter().filter(|spec| spec.cloud).collect();
+        let known: Vec<_> = known.iter().map(|spec| spec.id).collect();
+        Error::Other(format!(
+            "no provider `{provider}` needs a key. These do: {}",
+            known.join(", ")
+        ))
+    })
 }
 
 /// A question for a model, and which one.
@@ -196,9 +210,21 @@ impl BinmapEngine {
                 next_run: AtomicU64::new(0),
                 restored: Mutex::new(BTreeSet::new()),
                 sessions,
+                keys: RwLock::new(Arc::new(binmap_agent::keys::NoStore)),
                 shared: None,
             }),
         }
+    }
+
+    /// Keep models' keys in the desktop's keyring. Asked for by whoever opens
+    /// this, so that no test ever reaches the keyring of who runs it.
+    pub fn with_keyring(self) -> Self {
+        self.with_keys(Arc::new(binmap_agent::keys::Keyring))
+    }
+
+    pub fn with_keys(self, keys: Arc<dyn KeyStore>) -> Self {
+        *self.inner.keys.write().expect("keys poisoned") = keys;
+        self
     }
 
     pub fn evidence_store(&self) -> &EvidenceStore {
@@ -761,7 +787,12 @@ impl Inner {
             spec,
             model,
             std::sync::Arc::new(binmap_agent::UreqTransport::new()),
+            self.keys(),
         )
+    }
+
+    fn keys(&self) -> Arc<dyn KeyStore> {
+        Arc::clone(&self.keys.read().expect("keys poisoned"))
     }
 
     /// The manifest we may write to, and the profile in it that is swept.
@@ -1699,7 +1730,35 @@ impl Engine for BinmapEngine {
     }
 
     fn reasoners(&self) -> Vec<binmap_core::reasoner::Reasoner> {
-        binmap_agent::provider::reasoners(self.inner.allow_cloud_models())
+        let allowed = self.inner.allow_cloud_models();
+        binmap_agent::provider::reasoners_with(allowed, self.inner.keys().as_ref())
+    }
+
+    fn keys(&self) -> binmap_core::reasoner::ProviderKeys {
+        binmap_agent::keys::about(self.inner.keys().as_ref())
+    }
+
+    fn keep_key(&self, provider: &str, key: binmap_core::reasoner::Secret) -> Result<()> {
+        let key = binmap_agent::keys::checked(&key)?;
+        self.inner.keys().keep(needing_a_key(provider)?, &key)
+    }
+
+    fn forget_key(&self, provider: &str) -> Result<()> {
+        self.inner.keys().forget(needing_a_key(provider)?.id)
+    }
+
+    fn try_key(&self, provider: &str) -> Result<String> {
+        let spec = needing_a_key(provider)?;
+        // It sends the key and none of the project, but where the project has
+        // said nothing may be sent, nothing is.
+        if !self.inner.allow_cloud_models() {
+            return Err(Error::Other("this project does not allow cloud models".into()));
+        }
+        let transport =
+            binmap_agent::UreqTransport::new().with_timeout(std::time::Duration::from_secs(20));
+        let keys = self.inner.keys();
+        let count = binmap_agent::keys::try_out(spec, spec.default_base_url, keys, &transport)?;
+        Ok(format!("{} accepted it, and offers {count} models", spec.display))
     }
 
     fn proposals(&self) -> Vec<Proposal> {

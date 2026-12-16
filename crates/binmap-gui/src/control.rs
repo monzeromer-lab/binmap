@@ -4,11 +4,12 @@
 //! only a window can do come back as an [`Effect`]. So a test can press every
 //! button in the application against a scripted engine.
 
-use crate::state::{Action, AppState, Overlay, Place, Progress};
+use crate::state::{Action, AppState, AtKeys, Overlay, Place, Progress};
 use binmap_core::config::TrustTier;
 use binmap_core::configuration::BuildConfiguration;
 use binmap_core::event::{Cancellation, EngineEvent, EventSink, RunId};
 use binmap_core::facade::{Engine, Probe, Proposal, Request};
+use binmap_core::reasoner::{ProviderKeys, Reasoner, Secret};
 use binmap_core::traits::opens_on;
 use binmap_core::worklist::{Question, Subject};
 use std::collections::VecDeque;
@@ -64,6 +65,16 @@ pub struct Control {
     queue: VecDeque<Question>,
     /// What another look at this computer will find.
     probing: Option<Receiver<Vec<Probe>>>,
+    /// What the keyring will answer.
+    asking: Option<Receiver<Keyring>>,
+}
+
+/// What came of a question to the keyring, and how things stand after it.
+struct Keyring {
+    /// `None` when all that was asked is which keys there are.
+    outcome: Option<Result<String, String>>,
+    keys: ProviderKeys,
+    reasoners: Vec<Reasoner>,
 }
 
 impl Control {
@@ -92,6 +103,7 @@ impl Control {
             active: None,
             queue: VecDeque::new(),
             probing: None,
+            asking: None,
         };
         control.restore();
         control
@@ -136,6 +148,11 @@ impl Control {
             self.probing = None;
             changed = true;
         }
+        if let Some(answer) = self.asking.as_ref().and_then(|answer| answer.try_recv().ok()) {
+            self.asking = None;
+            self.hear_the_keyring(answer);
+            changed = true;
+        }
         // What Find offers changes when a run ends, and Enter must do what the
         // reader was looking at.
         let pointed = match &self.state.overlay {
@@ -172,6 +189,44 @@ impl Control {
             }
         }
         changed
+    }
+
+    /// Ask the keyring something, away from the foreground: it may put up a
+    /// window of its own and wait for a password.
+    fn ask_the_keyring(
+        &mut self,
+        ask: impl FnOnce(&dyn Engine) -> Option<Result<String, String>> + Send + 'static,
+    ) {
+        if self.asking.is_some() {
+            return;
+        }
+        let (answer, asking) = channel();
+        let engine = Arc::clone(&self.engine);
+        std::thread::spawn(move || {
+            let outcome = ask(engine.as_ref());
+            let (keys, reasoners) = (engine.keys(), engine.reasoners());
+            let _ = answer.send(Keyring { outcome, keys, reasoners });
+        });
+        self.asking = Some(asking);
+        self.state.keys_busy = true;
+        self.state.key_outcome = None;
+    }
+
+    fn hear_the_keyring(&mut self, answer: Keyring) {
+        self.state.keys_busy = false;
+        self.state.keys = Some(answer.keys);
+        self.state.set_reasoners(answer.reasoners);
+        self.state.key_outcome = answer.outcome;
+        match (&mut self.state.overlay, &self.state.key_outcome) {
+            // What was typed stays there to be mended.
+            (Some(Overlay::Keys(AtKeys::Typing { .. })), Some(Err(_))) => {}
+            (Some(Overlay::Keys(at)), Some(_)) => *at = AtKeys::List,
+            (Some(Overlay::Keys(_)), None) => {}
+            // It was put away while the keyring was thinking.
+            (_, Some(Ok(said))) => self.state.say(said.clone()),
+            (_, Some(Err(reason))) => self.state.warn(reason.clone()),
+            (_, None) => {}
+        }
     }
 
     /// A run ended; `summary` is what it said if it ended well.
@@ -452,6 +507,9 @@ impl Control {
             }
 
             Action::Open(overlay) => {
+                if matches!(overlay, Overlay::Keys(_)) {
+                    self.ask_the_keyring(|_| None);
+                }
                 self.state.overlay = match &self.state.overlay {
                     // Pressing what opened it closes it again.
                     Some(open)
@@ -462,6 +520,14 @@ impl Control {
                     _ => Some(overlay),
                 };
             }
+            // Back to the list first, where this was opened from.
+            Action::Close
+                if matches!(&self.state.overlay,
+                    Some(Overlay::Keys(at)) if *at != AtKeys::List) =>
+            {
+                self.state.overlay = Some(Overlay::Keys(AtKeys::List));
+                self.state.key_outcome = None;
+            }
             Action::Close => {
                 if self.state.overlay.take().is_none()
                     && self.state.proposal.take().is_none()
@@ -471,9 +537,9 @@ impl Control {
                     return self.act(Action::Cancel);
                 }
             }
-            Action::Type(text) => self.edit_query(|query| query.push_str(&text)),
-            Action::Backspace => self.edit_query(|query| {
-                query.pop();
+            Action::Type(text) => self.edit(|typed| typed.push_str(&text)),
+            Action::Backspace => self.edit(|typed| {
+                typed.pop();
             }),
             Action::Move(by) => {
                 let moved = |index: usize, count: usize| {
@@ -489,6 +555,21 @@ impl Control {
                     }
                     other => other,
                 };
+            }
+            Action::Confirm if matches!(self.state.overlay, Some(Overlay::Keys(_))) => {
+                match &self.state.overlay {
+                    Some(Overlay::Keys(AtKeys::Typing { provider, key })) => {
+                        let (provider, key) = (provider.clone(), key.clone());
+                        self.ask_the_keyring(move |engine| {
+                            let kept = engine.keep_key(&provider, key);
+                            Some(kept.map(|()| "Kept.".into()).map_err(|error| error.to_string()))
+                        });
+                    }
+                    Some(Overlay::Keys(AtKeys::Forgetting(provider))) => {
+                        return self.act(Action::ForgetKey(provider.clone()));
+                    }
+                    _ => {}
+                }
             }
             Action::Confirm => {
                 let action = match &self.state.overlay {
@@ -518,6 +599,27 @@ impl Control {
             Action::SelectReasoner(id) => {
                 self.state.select_reasoner(&id);
             }
+            Action::TypeKey(provider) => {
+                let at = AtKeys::Typing { provider, key: Secret::default() };
+                self.state.overlay = Some(Overlay::Keys(at));
+                self.state.key_outcome = None;
+            }
+            Action::ForgetKey(provider) => {
+                let asked = Overlay::Keys(AtKeys::Forgetting(provider.clone()));
+                if self.state.overlay.as_ref() == Some(&asked) {
+                    self.ask_the_keyring(move |engine| {
+                        let gone = engine.forget_key(&provider);
+                        Some(gone.map(|()| "Forgotten.".into()).map_err(|error| error.to_string()))
+                    });
+                } else {
+                    self.state.overlay = Some(asked);
+                    self.state.key_outcome = None;
+                }
+            }
+            Action::TryKey(provider) => self.ask_the_keyring(move |engine| {
+                let tried = engine.try_key(&provider);
+                Some(tried.map(|said| format!("{said}.")).map_err(|error| error.to_string()))
+            }),
             Action::StartReasoning => {
                 let target = self.state.selected_target.clone()?;
                 let question = question_for(&self.state);
@@ -555,12 +657,20 @@ impl Control {
         None
     }
 
-    fn edit_query(&mut self, edit: impl FnOnce(&mut String)) {
-        if let Some(Overlay::Find { query, index }) = &mut self.state.overlay {
-            edit(query);
-            // A shorter list makes the old position point at something the
-            // reader never looked at.
-            *index = 0;
+    /// Change whatever is being typed.
+    fn edit(&mut self, edit: impl FnOnce(&mut String)) {
+        match &mut self.state.overlay {
+            Some(Overlay::Find { query, index }) => {
+                edit(query);
+                // A shorter list makes the old position point at something the
+                // reader never looked at.
+                *index = 0;
+            }
+            // Not while it is being kept: what is shown would not be what is.
+            Some(Overlay::Keys(AtKeys::Typing { key, .. })) if self.asking.is_none() => {
+                edit(key.edit());
+            }
+            _ => {}
         }
     }
 

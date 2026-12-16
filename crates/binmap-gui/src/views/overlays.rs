@@ -2,12 +2,13 @@
 
 use super::frame::TITLE_BAR;
 use crate::dispatch::Ui;
-use crate::state::{Action, AppState, Overlay, permission};
+use crate::state::{Action, AppState, AtKeys, Overlay, permission};
 use crate::theme::MONO;
-use crate::widgets::{button, heading, mono, row};
+use crate::widgets::{button, heading, mono, primary, quiet_button, row};
 use binmap_core::config::TrustTier;
+use binmap_core::reasoner::{ProviderKey, Secret};
 use gpui_kit::prelude::*;
-use gpui_kit::{Div, Stateful, div, px};
+use gpui_kit::{Div, SharedString, Stateful, div, px};
 
 pub fn overlay(ui: &Ui, s: &AppState) -> Option<Stateful<Div>> {
     let c = ui.c;
@@ -24,6 +25,9 @@ pub fn overlay(ui: &Ui, s: &AppState) -> Option<Stateful<Div>> {
         }
         Overlay::Cores { index } => {
             behind(ui).bg(c.scrim).items_center().pt(px(90.)).child(cores(ui, s, *index))
+        }
+        Overlay::Keys(at) => {
+            behind(ui).bg(c.scrim).items_center().pt(px(90.)).child(keys(ui, s, at))
         }
     })
 }
@@ -276,4 +280,143 @@ fn cores(ui: &Ui, s: &AppState, chosen: usize) -> Stateful<Div> {
                     .when(chosen == s.cores.len(), |button| button.border_color(c.act)),
             ),
         )
+}
+
+fn keys(ui: &Ui, s: &AppState, at: &AtKeys) -> Stateful<Div> {
+    let c = ui.c;
+    let known = s.keys.as_ref();
+    let name = |provider: &str| {
+        let keys = known.map(|keys| keys.providers.as_slice()).unwrap_or_default();
+        let key = keys.iter().find(|key| key.provider == provider);
+        key.map_or_else(|| provider.to_string(), |key| key.name.clone())
+    };
+    let panel = floating(ui, "keys-panel", 560.).p(px(16.)).gap(px(6.));
+    let panel = match at {
+        AtKeys::List => panel
+            .child(heading(ui, "Keys"))
+            .child(div().mb(px(6.)).child(
+                "A model that is not on this computer needs a key from whoever runs it. Binmap \
+                 keeps it in this computer's keyring, and never shows it again.",
+            ))
+            .children(known.and_then(|keys| keys.unreachable.clone()).map(|reason| {
+                div().text_color(c.warn).child(format!(
+                    "{reason}. A key can still be given in the variable named below."
+                ))
+            }))
+            .children(
+                known
+                    .into_iter()
+                    .flat_map(|keys| keys.providers.iter().map(move |key| (key, keys)))
+                    .map(|(key, keys)| provider(ui, key, keys.unreachable.is_none(), s.keys_busy)),
+            ),
+        AtKeys::Typing { provider, key } => panel
+            .child(heading(ui, format!("The key for {}", name(provider))))
+            .child(typed(ui, key))
+            .when(!s.keys_busy, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .mt(px(8.))
+                        .when(!key.reveal().is_empty(), |d| {
+                            d.child(primary(ui, "keep-key", "Keep it", Action::Confirm))
+                        })
+                        .child(quiet_button(ui, "back", "Cancel", Action::Close)),
+                )
+            }),
+        AtKeys::Forgetting(provider) => panel
+            .child(heading(ui, format!("Forget the key for {}?", name(provider))))
+            .child(div().child(
+                "Binmap cannot bring it back, and some providers show a key only once. The key \
+                 goes on working until you cancel it with them.",
+            ))
+            .when(!s.keys_busy, |d| {
+                let forget = Action::ForgetKey(provider.clone());
+                d.child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .mt(px(8.))
+                        .child(button(ui, "forget", "Forget it", forget))
+                        .child(quiet_button(ui, "back", "Cancel", Action::Close)),
+                )
+            }),
+    };
+    panel
+        .when(s.keys_busy, |d| {
+            d.child(div().mt(px(6.)).text_color(c.quiet).child(
+                "Waiting for an answer. If your keyring is locked, it asks for your password.",
+            ))
+        })
+        .children(s.key_outcome.as_ref().map(|outcome| match outcome {
+            Ok(said) => div().mt(px(6.)).text_color(c.good).child(said.clone()),
+            Err(reason) => div().mt(px(6.)).text_color(c.bad).child(reason.clone()),
+        }))
+}
+
+fn provider(ui: &Ui, key: &ProviderKey, can_keep: bool, busy: bool) -> Div {
+    let c = ui.c;
+    let id = |what: &str| SharedString::from(format!("{what}-{}", key.provider));
+    let about = match key.is_there() || can_keep {
+        true => key.describe(),
+        false => format!("No key. Set {}", key.variable),
+    };
+    let act = |what, label, action| quiet_button(ui, id(what), label, action);
+    row()
+        .min_h(px(48.))
+        .border_t_1()
+        .border_color(c.line)
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .child(heading(ui, key.name.clone()))
+                .child(div().text_size(px(12.)).text_color(c.quiet).child(about)),
+        )
+        .when(!busy, |d| {
+            d.when(key.is_there(), |d| {
+                d.child(act("try", "Try it", Action::TryKey(key.provider.clone())))
+            })
+            .when(key.kept.is_some(), |d| {
+                d.child(act("forget", "Forget", Action::ForgetKey(key.provider.clone())))
+            })
+            .when(can_keep, |d| {
+                let label = if key.kept.is_some() { "Replace" } else { "Add a key" };
+                d.child(act("add", label, Action::TypeKey(key.provider.clone())))
+            })
+        })
+}
+
+/// What has been typed, without showing it: enough to see that a paste
+/// arrived, and that it is the right one.
+fn typed(ui: &Ui, key: &Secret) -> Div {
+    /// As many as the field has room for.
+    const MOST: usize = 40;
+    let c = ui.c;
+    let count = key.reveal().chars().count();
+    let field = row()
+        .h(px(36.))
+        .px(px(12.))
+        .rounded(px(8.))
+        .bg(c.ground)
+        .border_1()
+        .border_color(c.act)
+        .overflow_hidden();
+    if count == 0 {
+        let hint = div().text_color(c.quiet).child("Paste it here with Ctrl V, or type it");
+        return field.child(div().flex().items_center().child(caret(ui)).child(hint));
+    }
+    let ends = key.ends_in();
+    let hidden = "•".repeat((count - ends.len()).min(MOST));
+    field
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .child(div().text_color(c.ink).child(format!("{hidden}{ends}")))
+                .child(caret(ui)),
+        )
+        .child(div().flex_none().text_color(c.quiet).child(format!("{count} characters")))
 }

@@ -93,7 +93,7 @@ fn the_local_provider_is_not_cloud_and_needs_no_key() {
     let local = provider("local").expect("there is a local provider");
     assert!(!local.cloud);
     assert!(
-        key_present(local),
+        key_present(local, &Default::default()),
         "a local runner needs no key, so it must never be greyed out for lack of one"
     );
     assert!(local.default_base_url.contains("localhost"), "{}", local.default_base_url);
@@ -383,6 +383,7 @@ fn refusing_an_unknown_cloud_model_names_the_ones_it_has() {
         openai,
         "gpt-4-turbo-typo",
         std::sync::Arc::new(binmap_agent::UnavailableTransport),
+        std::sync::Arc::new(binmap_agent::keys::NoStore),
     ) {
         Ok(_) => panic!("an unknown cloud model must be refused"),
         Err(error) => error.to_string(),

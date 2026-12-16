@@ -52,6 +52,28 @@ jobs:
           rustup toolchain list
           if rustup toolchain list | grep -q nightly; then exit 1; fi
 
+      # A real keyring, on a bus and in a home of its own. The key is made up.
+      - name: A key is kept, replaced and forgotten
+        run: |
+          sudo apt-get install -y gnome-keyring dbus
+          cargo build -p binmap-eval
+          export HOME_OF_ITS_OWN=$(mktemp -d)
+          cat > "$HOME_OF_ITS_OWN/keys.sh" <<'EOF'
+          set -eu
+          printf test | gnome-keyring-daemon --unlock --components=secrets --daemonize > /dev/null
+          sleep 1
+          keys() { target/debug/binmap-eval keys corpus/tiny "$@"; }
+          printf 'not-a-real-key-0123456789-abcd\n' | keys --keep anthropic | grep 'ends in abcd'
+          printf 'not-a-real-key-0123456789-wxyz\n' | keys --keep anthropic | grep 'ends in wxyz'
+          if printf 'two words' | keys --keep openai; then exit 1; fi
+          target/debug/binmap-eval reasoners corpus/tiny | grep '^  ok   anthropic/'
+          test -s "$XDG_DATA_HOME/keyrings/login.keyring"
+          if grep -r 'not-a-real-key' "$XDG_DATA_HOME/keyrings"; then exit 1; fi
+          keys --forget anthropic | grep 'anthropic .*No key'
+          EOF
+          XDG_DATA_HOME="$HOME_OF_ITS_OWN" XDG_RUNTIME_DIR="$HOME_OF_ITS_OWN" \
+            dbus-run-session -- bash "$HOME_OF_ITS_OWN/keys.sh"
+
   boundary:
     name: Architectural boundary
     runs-on: ubuntu-latest

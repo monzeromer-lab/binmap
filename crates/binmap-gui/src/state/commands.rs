@@ -1,6 +1,6 @@
 //! Everything Find can do.
 
-use super::{Action, AppState, Overlay, Place, permission};
+use super::{Action, AppState, AtKeys, Overlay, Place, permission};
 use crate::control::Control;
 use binmap_core::capability::Capability;
 use binmap_core::config::TrustTier;
@@ -156,6 +156,8 @@ impl AppState {
             }
         }
         add("Program", "Ask about this program".into(), Some("Ctrl J"), Action::ToggleAsk);
+        let keys = Action::Open(Overlay::Keys(AtKeys::List));
+        add("Ask", "Add or forget a model's key".into(), None, keys);
         if self.can_reason() && self.progress.is_none() {
             let label = format!("Ask now: {}", crate::control::question_for(self));
             add("Ask", label, None, Action::StartReasoning);

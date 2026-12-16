@@ -15,7 +15,7 @@ use binmap_core::facade::{
 use binmap_core::finding::Finding;
 use binmap_core::gate::{Gate, GateOutcome, GateResult, VerificationReport};
 use binmap_core::load::{LoadReport, Network, Phase, PhaseTime, Spread};
-use binmap_core::reasoner::Reasoner;
+use binmap_core::reasoner::{ProviderKey, ProviderKeys, Reasoner, Secret};
 use binmap_core::replay::{Moment, MomentKind, Origin, ReplayReport, Watched};
 use binmap_core::traits::{Target, TargetFamily};
 use binmap_core::{Capabilities, Capability};
@@ -39,6 +39,8 @@ struct Held {
     watched: Option<ReplayReport>,
     tier: TrustTier,
     applied: Option<String>,
+    /// The only key it keeps.
+    key: Option<Secret>,
 }
 
 #[derive(Default)]
@@ -335,6 +337,31 @@ impl Engine for ScriptedEngine {
 
     fn probe_environment(&self) -> Vec<Probe> {
         self.probes.clone()
+    }
+
+    fn keys(&self) -> ProviderKeys {
+        let key = self.held.lock().expect("held").key.clone();
+        let claude = ProviderKey {
+            provider: "anthropic".into(),
+            name: "Claude".into(),
+            kept: key.map(|key| key.ends_in()),
+            variable: "ANTHROPIC_API_KEY".into(),
+            in_environment: false,
+        };
+        ProviderKeys { providers: vec![claude], unreachable: None }
+    }
+
+    fn keep_key(&self, _: &str, key: Secret) -> binmap_core::Result<()> {
+        if key.reveal().contains(' ') {
+            return Err(binmap_core::Error::Other("that is more than the key".into()));
+        }
+        self.held.lock().expect("held").key = Some(key);
+        Ok(())
+    }
+
+    fn forget_key(&self, _: &str) -> binmap_core::Result<()> {
+        self.held.lock().expect("held").key = None;
+        Ok(())
     }
 
     fn reasoners(&self) -> Vec<Reasoner> {

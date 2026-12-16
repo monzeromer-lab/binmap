@@ -240,7 +240,9 @@ pub fn backend_for(
     spec: &ProviderSpec,
     model: &str,
     transport: std::sync::Arc<dyn crate::openai::HttpTransport>,
+    keys: std::sync::Arc<dyn crate::keys::KeyStore>,
 ) -> Result<Box<dyn ModelBackend>> {
+    let credential = crate::keys::Credential::new(spec, keys);
     // A local runner hosts whatever its owner pulled, so an unlisted name is
     // accepted there and refused for a provider that bills for it.
     let model_spec = spec.model_or_unlisted(model).ok_or_else(|| {
@@ -254,10 +256,12 @@ pub fn backend_for(
 
     match spec.shape {
         crate::provider::ApiShape::OpenAiCompatible => {
-            Ok(Box::new(crate::openai::OpenAiCompatibleBackend::new(spec, &model_spec, transport)))
+            let backend = crate::openai::OpenAiCompatibleBackend::new(spec, &model_spec, transport);
+            Ok(Box::new(backend.with_credential(credential)))
         }
         crate::provider::ApiShape::Anthropic => {
-            Ok(Box::new(crate::anthropic::AnthropicBackend::new(spec, &model_spec, transport)))
+            let backend = crate::anthropic::AnthropicBackend::new(spec, &model_spec, transport);
+            Ok(Box::new(backend.with_credential(credential)))
         }
         crate::provider::ApiShape::Null => Ok(Box::new(NullBackend::new())),
     }

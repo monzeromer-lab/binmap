@@ -6,7 +6,7 @@
 
 use crate::control::{Control, Effect};
 use crate::dispatch::{Dispatch, Ui};
-use crate::state::{Action, Overlay, Place};
+use crate::state::{Action, AtKeys, Overlay, Place};
 use crate::theme::{SANS, fonts};
 use crate::views;
 use binmap_core::facade::Engine;
@@ -29,7 +29,7 @@ pub trait Recent: Send + Sync {
     fn add(&self, project: &Path);
 }
 
-gpui_kit::actions!(binmap, [Find, Dismiss, ToDo, Browse, Measure, Open, Export, Ask,]);
+gpui_kit::actions!(binmap, [Find, Dismiss, ToDo, Browse, Measure, Open, Export, Ask, Paste]);
 
 pub fn bind_keys(cx: &mut App) {
     // Ctrl everywhere, and Cmd for whoever's hands know it.
@@ -43,6 +43,7 @@ pub fn bind_keys(cx: &mut App) {
             KeyBinding::new(&key("o"), Open, None),
             KeyBinding::new(&key("e"), Export, None),
             KeyBinding::new(&key("j"), Ask, None),
+            KeyBinding::new(&key("v"), Paste, None),
         ]);
     }
     cx.bind_keys([KeyBinding::new("escape", Dismiss, None)]);
@@ -225,7 +226,17 @@ impl Binmap {
         ui
     }
 
-    /// Plain keys: text while Find is open, and the list otherwise.
+    /// Into whatever is being typed, and nowhere otherwise.
+    fn paste(&mut self, cx: &mut Context<Self>) {
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        // What is copied often ends with a line break, and Find has one line.
+        let text = copied.map(|text| text.trim().replace(['\n', '\r'], " "));
+        if let Some(text) = text.filter(|text| !text.is_empty()) {
+            self.act(Action::Type(text), cx);
+        }
+    }
+
+    /// Plain keys: text while something is being typed, and the list otherwise.
     fn key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         if let Showing::Nothing { recent, chosen, .. } = &mut self.showing {
             let count = recent.len();
@@ -246,6 +257,12 @@ impl Binmap {
         }
         let Showing::Project(control) = &self.showing else { return };
         let finding = matches!(control.state.overlay, Some(Overlay::Find { .. }));
+        let keys = match &control.state.overlay {
+            Some(Overlay::Keys(at)) => Some(at),
+            _ => None,
+        };
+        let typing = finding || matches!(keys, Some(AtKeys::Typing { .. }));
+        let confirming = matches!(keys, Some(at) if *at != AtKeys::List);
         let choosing = finding || matches!(control.state.overlay, Some(Overlay::Cores { .. }));
         let listing = control.state.overlay.is_none() && !control.state.is_browsing();
         let stroke = &event.keystroke;
@@ -254,13 +271,13 @@ impl Binmap {
             _ if held => None,
             "up" if choosing => Some(Action::Move(-1)),
             "down" if choosing => Some(Action::Move(1)),
-            "enter" if choosing => Some(Action::Confirm),
-            "backspace" if finding => Some(Action::Backspace),
+            "enter" if choosing || confirming => Some(Action::Confirm),
+            "backspace" if typing => Some(Action::Backspace),
             "up" if listing => Some(Action::Step(-1)),
             "down" if listing => Some(Action::Step(1)),
             "left" if listing => control.state.moment_beside(-1).map(Action::Moment),
             "right" if listing => control.state.moment_beside(1).map(Action::Moment),
-            _ if finding => stroke
+            _ if typing => stroke
                 .key_char
                 .clone()
                 .filter(|text| !text.chars().any(char::is_control))
@@ -327,6 +344,7 @@ impl Render for Binmap {
             .on_action(on!(Open => Action::ChooseFolder))
             .on_action(on!(Export => Action::Export))
             .on_action(on!(Ask => Action::ToggleAsk))
+            .on_action(cx.listener(|this: &mut Binmap, _: &Paste, _, cx| this.paste(cx)))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| this.key(event, cx)))
             .relative()
             .flex()

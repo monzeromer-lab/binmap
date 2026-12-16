@@ -22,8 +22,9 @@
 use crate::backend::{
     CompletionRequest, CompletionResponse, FinishReason, IdentifiedCall, ModelBackend, Role, Usage,
 };
+use crate::keys::{Credential, NoStore, authorization};
 use crate::openai::HttpTransport;
-use crate::provider::{Capabilities, ModelSpec, ProviderSpec};
+use crate::provider::{ApiShape, Capabilities, ModelSpec, ProviderSpec};
 use crate::registry::{Tool, ToolCall};
 use binmap_core::error::{Error, Result};
 use serde_json::{Value, json};
@@ -38,7 +39,7 @@ pub const API_VERSION: &str = "2023-06-01";
 pub struct AnthropicBackend {
     id: String,
     base_url: String,
-    key_env: &'static str,
+    credential: Credential,
     model: String,
     capabilities: Capabilities,
     transport: std::sync::Arc<dyn HttpTransport>,
@@ -53,7 +54,7 @@ impl AnthropicBackend {
         Self {
             id: format!("{}/{}", spec.id, model.id),
             base_url: spec.default_base_url.to_string(),
-            key_env: spec.key_env,
+            credential: Credential::new(spec, std::sync::Arc::new(NoStore)),
             model: model.id.to_string(),
             capabilities: model.capabilities.clone(),
             transport,
@@ -65,9 +66,10 @@ impl AnthropicBackend {
         self
     }
 
-    /// Read at the moment of use and never stored, as in the other backend.
-    fn key(&self) -> Option<String> {
-        std::env::var(self.key_env).ok().filter(|key| !key.trim().is_empty())
+    /// Look somewhere besides the environment for the key.
+    pub fn with_credential(mut self, credential: Credential) -> Self {
+        self.credential = credential;
+        self
     }
 }
 
@@ -86,13 +88,8 @@ impl ModelBackend for AnthropicBackend {
         // `x-api-key`, not a bearer token, and `anthropic-version` is
         // required rather than optional — an unannounced wire change is
         // exactly what a version header exists to prevent.
-        let mut headers: Vec<(&str, String)> = vec![
-            ("content-type", "application/json".into()),
-            ("anthropic-version", API_VERSION.into()),
-        ];
-        if let Some(key) = self.key() {
-            headers.push(("x-api-key", key));
-        }
+        let mut headers: Vec<(&str, String)> = vec![("content-type", "application/json".into())];
+        headers.extend(authorization(ApiShape::Anthropic, self.credential.read()?));
         let raw = self.transport.post_json(&url, &headers, &body)?;
         decode_response(&raw)
     }

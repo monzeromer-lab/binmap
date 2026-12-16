@@ -404,3 +404,57 @@ fn stopping_before_anything_was_measured_does_not_claim_to_have_kept_it() {
         assert_eq!(says.contains("is kept"), kept, "{says}");
     }
 }
+
+/// Until the keyring has answered, which it does from a thread of its own.
+fn answered(control: &mut Control) {
+    for _ in 0..500 {
+        control.drain();
+        if !control.state.keys_busy {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("the keyring never answered");
+}
+
+fn kept(control: &Control) -> Option<String> {
+    control.state.keys.as_ref()?.providers[0].kept.clone()
+}
+
+#[test]
+fn a_key_is_typed_mended_kept_and_forgotten() {
+    let mut control = Control::new(Arc::new(ScriptedEngine::new()), "demo");
+    control.act(Action::Open(Overlay::Keys(AtKeys::List)));
+    answered(&mut control);
+    assert_eq!(kept(&control), None);
+
+    control.act(Action::TypeKey("anthropic".into()));
+    control.act(Action::Type("not-a-real-key-0123456789 ".into()));
+    control.act(Action::Confirm);
+    answered(&mut control);
+    // Refused, and still there to be mended.
+    assert!(matches!(control.state.key_outcome, Some(Err(_))));
+    control.act(Action::Backspace);
+    control.act(Action::Confirm);
+    answered(&mut control);
+    assert_eq!(kept(&control).as_deref(), Some("6789"));
+    assert_eq!(control.state.overlay, Some(Overlay::Keys(AtKeys::List)));
+
+    // Once asks, and Escape goes back without having done it.
+    control.act(Action::ForgetKey("anthropic".into()));
+    control.act(Action::Close);
+    assert_eq!(control.state.overlay, Some(Overlay::Keys(AtKeys::List)));
+    assert!(kept(&control).is_some());
+    control.act(Action::ForgetKey("anthropic".into()));
+    control.act(Action::ForgetKey("anthropic".into()));
+    answered(&mut control);
+    assert_eq!(kept(&control), None);
+}
+
+#[test]
+fn a_key_is_in_nothing_that_is_printed() {
+    let mut control = Control::new(Arc::new(ScriptedEngine::new()), "demo");
+    control.act(Action::TypeKey("anthropic".into()));
+    control.act(Action::Type("not-a-real-key-0123456789".into()));
+    assert!(!format!("{:?}", control.state.overlay).contains("0123456789"));
+}

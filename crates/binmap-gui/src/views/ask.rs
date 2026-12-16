@@ -7,8 +7,8 @@
 
 use super::panel as sheet;
 use crate::dispatch::Ui;
-use crate::state::{Action, AppState};
-use crate::widgets::{heading, icon, mono, primary, quiet_button, row};
+use crate::state::{Action, AppState, AtKeys, Overlay};
+use crate::widgets::{button, heading, icon, mono, primary, quiet_button, row};
 use binmap_core::reasoner::{Mode, Reasoner};
 use binmap_core::transcript::{CallStatus, StopReason, TranscriptEvent};
 use gpui_kit::prelude::*;
@@ -39,6 +39,12 @@ pub fn panel(ui: &Ui, s: &AppState) -> Div {
                 .clone()
                 .map(|refusal| div().mt(px(8.)).text_color(c.warn).child(refusal)),
         )
+        .child(div().flex().mt(px(8.)).child(button(
+            ui,
+            "keys",
+            "Keys",
+            Action::Open(Overlay::Keys(AtKeys::List)),
+        )))
         .child(heading(ui, "What it will be asked").mt(px(18.)).mb(px(4.)))
         .child(div().child(crate::control::question_for(s)))
         .child(div().flex().mt(px(12.)).child(start(ui, s, working)))
@@ -94,7 +100,7 @@ fn reasoner(ui: &Ui, reasoner: &Reasoner, chosen: bool) -> AnyElement {
     };
     // Where the code goes is said where the choice is made, not in a
     // settings page.
-    if reasoner.cloud {
+    if reasoner.cloud && usable {
         about = format!("Sends your code off this computer, {about}");
     }
     if reasoner.mode == Mode::External {

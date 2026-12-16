@@ -15,7 +15,8 @@
 use crate::backend::{
     CompletionRequest, CompletionResponse, FinishReason, IdentifiedCall, ModelBackend, Role, Usage,
 };
-use crate::provider::{Capabilities, ModelSpec, ProviderSpec, Quirks};
+use crate::keys::{Credential, NoStore, authorization};
+use crate::provider::{ApiShape, Capabilities, ModelSpec, ProviderSpec, Quirks};
 use crate::registry::{Tool, ToolCall};
 use binmap_core::error::{Error, Result};
 use serde_json::{Value, json};
@@ -36,6 +37,11 @@ pub trait HttpTransport: Send + Sync + std::fmt::Debug {
     /// Implementations must not log a header value: one of them is a secret
     /// every time. Nothing here ever returns one (`§6.3`).
     fn post_json(&self, url: &str, headers: &[(&str, String)], body: &Value) -> Result<String>;
+
+    /// Ask for something without sending anything but the headers.
+    fn get(&self, url: &str, _headers: &[(&str, String)]) -> Result<String> {
+        Err(Error::Other(format!("nothing here can ask {url}")))
+    }
 }
 
 /// A transport that refuses.
@@ -59,7 +65,7 @@ impl HttpTransport for UnavailableTransport {
 pub struct OpenAiCompatibleBackend {
     id: String,
     base_url: String,
-    key_env: &'static str,
+    credential: Credential,
     model: String,
     capabilities: Capabilities,
     quirks: Quirks,
@@ -75,7 +81,7 @@ impl OpenAiCompatibleBackend {
         Self {
             id: format!("{}/{}", spec.id, model.id),
             base_url: spec.default_base_url.to_string(),
-            key_env: spec.key_env,
+            credential: Credential::new(spec, std::sync::Arc::new(NoStore)),
             model: model.id.to_string(),
             capabilities: model.capabilities.clone(),
             quirks: spec.quirks,
@@ -90,14 +96,10 @@ impl OpenAiCompatibleBackend {
         self
     }
 
-    /// The key, read at the moment of use and never stored on this struct.
-    ///
-    /// `§6.3` says keys belong in the OS keyring with the environment as a
-    /// fallback. Only the fallback is wired here; the keyring is its own
-    /// change, and holding the key in a field would make that change a
-    /// refactor of everything that touches this type.
-    fn key(&self) -> Option<String> {
-        std::env::var(self.key_env).ok().filter(|key| !key.trim().is_empty())
+    /// Look somewhere besides the environment for the key.
+    pub fn with_credential(mut self, credential: Credential) -> Self {
+        self.credential = credential;
+        self
     }
 }
 
@@ -118,9 +120,7 @@ impl ModelBackend for OpenAiCompatibleBackend {
         // local runner needs none, and sending an empty one is worse than
         // sending nothing.
         let mut headers: Vec<(&str, String)> = vec![("content-type", "application/json".into())];
-        if let Some(key) = self.key() {
-            headers.push(("authorization", format!("Bearer {key}")));
-        }
+        headers.extend(authorization(ApiShape::OpenAiCompatible, self.credential.read()?));
         let raw = self.transport.post_json(&url, &headers, &body)?;
         decode_response(&raw)
     }
@@ -322,11 +322,9 @@ impl UreqTransport {
         self.timeout = timeout;
         self
     }
-}
 
-impl HttpTransport for UreqTransport {
-    fn post_json(&self, url: &str, headers: &[(&str, String)], body: &Value) -> Result<String> {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
+    fn agent(&self) -> ureq::Agent {
+        ureq::Agent::config_builder()
             .timeout_global(Some(self.timeout))
             // A non-2xx is not an error to be thrown away: its body is
             // where the provider says what was wrong — "model not found",
@@ -335,7 +333,13 @@ impl HttpTransport for UreqTransport {
             // it in favour of the number.
             .http_status_as_error(false)
             .build()
-            .into();
+            .into()
+    }
+}
+
+impl HttpTransport for UreqTransport {
+    fn post_json(&self, url: &str, headers: &[(&str, String)], body: &Value) -> Result<String> {
+        let agent = self.agent();
 
         let mut request = agent.post(url);
         for (name, value) in headers {
@@ -348,43 +352,59 @@ impl HttpTransport for UreqTransport {
         let encoded = serde_json::to_string(body)
             .map_err(|error| Error::Other(format!("could not encode the request: {error}")))?;
 
-        match request.send(&encoded) {
-            Ok(mut response) => {
-                let status = response.status();
-                let body = response.body_mut().read_to_string().map_err(|error| {
-                    Error::Other(format!("could not read the response from {url}: {error}"))
-                })?;
+        answered(url, request.send(&encoded))
+    }
 
-                if status.is_success() {
-                    return Ok(body);
-                }
-
-                // Prefer what the provider said over what the status was. A 404
-                // from a local runner means the model was never pulled, and its
-                // body says so by name — which "HTTP 404" does not.
-                let explanation = serde_json::from_str::<Value>(&body)
-                    .ok()
-                    .and_then(|value| {
-                        value
-                            .pointer("/error/message")
-                            .or_else(|| value.pointer("/error"))
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                    })
-                    .filter(|message| !message.trim().is_empty());
-
-                Err(Error::Other(match explanation {
-                    Some(message) => format!("{url} returned HTTP {status}: {message}"),
-                    None => format!(
-                        "{url} returned HTTP {status}. If this is a local runner, check that the \
-                         model is pulled and the port is right."
-                    ),
-                }))
-            }
-            Err(error) => Err(Error::Other(format!(
-                "could not reach {url}: {error}. A local runner has to be running before it can \
-                 be asked anything."
-            ))),
+    fn get(&self, url: &str, headers: &[(&str, String)]) -> Result<String> {
+        let mut request = self.agent().get(url);
+        for (name, value) in headers {
+            request = request.header(*name, value);
         }
+        answered(url, request.call())
+    }
+}
+
+/// What came back, or the sentence that says why nothing did.
+fn answered(
+    url: &str,
+    response: std::result::Result<ureq::http::Response<ureq::Body>, ureq::Error>,
+) -> Result<String> {
+    match response {
+        Ok(mut response) => {
+            let status = response.status();
+            let body = response.body_mut().read_to_string().map_err(|error| {
+                Error::Other(format!("could not read the response from {url}: {error}"))
+            })?;
+
+            if status.is_success() {
+                return Ok(body);
+            }
+
+            // Prefer what the provider said over what the status was. A 404
+            // from a local runner means the model was never pulled, and its
+            // body says so by name — which "HTTP 404" does not.
+            let explanation = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .pointer("/error/message")
+                        .or_else(|| value.pointer("/error"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .filter(|message| !message.trim().is_empty());
+
+            Err(Error::Other(match explanation {
+                Some(message) => format!("{url} returned HTTP {status}: {message}"),
+                None => format!(
+                    "{url} returned HTTP {status}. If this is a local runner, check that the \
+                         model is pulled and the port is right."
+                ),
+            }))
+        }
+        Err(error) => Err(Error::Other(format!(
+            "could not reach {url}: {error}. A local runner has to be running before it can \
+                 be asked anything."
+        ))),
     }
 }

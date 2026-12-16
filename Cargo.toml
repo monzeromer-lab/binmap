@@ -49,6 +49,11 @@ binmap-measure = { path = "crates/binmap-measure" }
 binmap-session = { path = "crates/binmap-session" }
 binmap-gui = { path = "crates/binmap-gui" }
 
+# The desktop's keyring, where a model's key is kept. The window's own toolkit
+# already links it, on the same small executor, so it adds no runtime.
+oo7 = { version = "0.6", default-features = false, features = ["async-std", "native_crypto"] }
+async-io = "2.6"
+
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"

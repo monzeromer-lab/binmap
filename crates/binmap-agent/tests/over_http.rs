@@ -263,3 +263,45 @@ fn an_error_status_with_no_usable_body_still_gives_advice() {
     assert!(message.contains("500"), "{message}");
     assert!(message.contains("model is pulled"), "the fallback advice is there: {message}");
 }
+
+#[derive(Debug)]
+struct OneKey;
+
+impl binmap_agent::keys::KeyStore for OneKey {
+    fn kept(&self) -> binmap_core::Result<std::collections::BTreeMap<String, String>> {
+        Ok([("openai".to_string(), String::new())].into())
+    }
+    fn read(&self, _: &str) -> binmap_core::Result<Option<binmap_core::reasoner::Secret>> {
+        Ok(Some(binmap_core::reasoner::Secret::new("not-a-real-key")))
+    }
+    fn keep(
+        &self,
+        _: &binmap_agent::ProviderSpec,
+        _: &binmap_core::reasoner::Secret,
+    ) -> binmap_core::Result<()> {
+        Ok(())
+    }
+    fn forget(&self, _: &str) -> binmap_core::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_key_is_tried_by_asking_for_the_models() {
+    let ask = |status, body| {
+        let (port, _seen) = serve_once(status, body);
+        binmap_agent::keys::try_out(
+            provider("openai").unwrap(),
+            &format!("http://127.0.0.1:{port}/v1"),
+            Arc::new(OneKey),
+            &UreqTransport::new().with_timeout(Duration::from_secs(10)),
+        )
+    };
+    assert_eq!(ask("200 OK", r#"{"data": [{"id": "a"}, {"id": "b"}]}"#).unwrap(), 2);
+    let refused = ask("401 Unauthorized", r#"{"error": {"message": "invalid x-api-key"}}"#);
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("invalid x-api-key"), "{refused}");
+    assert!(!refused.contains("not-a-real-key"), "{refused}");
+    // A proxy's own page is not a provider saying yes.
+    assert!(ask("200 OK", "<html>Sign in</html>").is_err());
+}

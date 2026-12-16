@@ -12,9 +12,11 @@
 //! windows an order of magnitude apart. Encoding them here is how the loop
 //! avoids discovering them from a user.
 
+use crate::keys::{KeyStore, NoStore};
 use binmap_core::reasoner::{Mode, Reasoner, ReasonerChoice, Unavailable};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 /// Which wire format a provider speaks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -374,13 +376,14 @@ pub fn selectable(allow_cloud: bool) -> Vec<(&'static ProviderSpec, Option<&'sta
 /// `§6.3`: the picker shows which keys are present without displaying them.
 /// Returning a bool rather than the key is how that is kept true by
 /// construction.
-pub fn key_present(spec: &ProviderSpec) -> bool {
+pub fn key_present(spec: &ProviderSpec, kept: &BTreeMap<String, String>) -> bool {
     // A local runner needs no key, so its absence is not a reason to grey it
     // out — that would hide the one provider that always works.
     if !spec.cloud {
         return true;
     }
-    std::env::var(spec.key_env).map(|key| !key.trim().is_empty()).unwrap_or(false)
+    kept.contains_key(spec.id)
+        || std::env::var(spec.key_env).map(|key| !key.trim().is_empty()).unwrap_or(false)
 }
 
 /// The table, as the picker reads it (`U1.3`).
@@ -393,6 +396,13 @@ pub fn key_present(spec: &ProviderSpec) -> bool {
 /// `allow_cloud` comes from the project, and a forbidden row is returned
 /// carrying its reason rather than omitted (`§6.3`).
 pub fn reasoners(allow_cloud: bool) -> Vec<Reasoner> {
+    reasoners_with(allow_cloud, &NoStore)
+}
+
+/// The same, with the keys a store has. One that cannot be reached has none,
+/// and the page about keys says why.
+pub fn reasoners_with(allow_cloud: bool, keys: &dyn KeyStore) -> Vec<Reasoner> {
+    let kept = keys.kept().unwrap_or_default();
     let mut offered = Vec::new();
 
     for spec in PROVIDERS {
@@ -402,7 +412,7 @@ pub fn reasoners(allow_cloud: bool) -> Vec<Reasoner> {
             // provider the project will not permit is advice that cannot help.
             let unavailable = if spec.cloud && !allow_cloud {
                 Some(Unavailable::CloudForbidden)
-            } else if !key_present(spec) {
+            } else if !key_present(spec, &kept) {
                 Some(Unavailable::NoCredential { variable: spec.key_env.to_string() })
             } else {
                 None

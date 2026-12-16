@@ -14,7 +14,7 @@ use binmap_core::evidence::Evidence;
 use binmap_core::facade::{Probe, Product, Proposal, SweepSummary};
 use binmap_core::map::Lens;
 use binmap_core::profile::{FlameFrame, Listing, ProfileReport};
-use binmap_core::reasoner::{Reasoner, ReasonerChoice};
+use binmap_core::reasoner::{ProviderKeys, Reasoner, ReasonerChoice, Secret};
 use binmap_core::replay::ReplayReport;
 use binmap_core::traits::Target;
 use binmap_core::transcript::{SessionCost, Transcript, TranscriptEvent};
@@ -53,6 +53,20 @@ pub enum Overlay {
     Cores {
         index: usize,
     },
+    Keys(AtKeys),
+}
+
+/// Where somebody is with the models' keys.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum AtKeys {
+    #[default]
+    List,
+    Typing {
+        provider: String,
+        key: Secret,
+    },
+    /// Asked whether it should really go.
+    Forgetting(String),
 }
 
 /// Everything the interface can ask the application to do.
@@ -121,6 +135,12 @@ pub enum Action {
     ToggleAsk,
     SelectReasoner(String),
     StartReasoning,
+    /// Type a key for this provider, or paste one.
+    TypeKey(String),
+    /// Ask whether this provider's should go, and the second time, do it.
+    ForgetKey(String),
+    /// Ask the provider whether its key works.
+    TryKey(String),
 
     Recheck,
     /// Unfold one command's output, or fold it.
@@ -154,6 +174,7 @@ impl Action {
                 | Action::ToggleAsk
                 | Action::SelectReasoner(_)
                 | Action::StartReasoning
+                | Action::Open(Overlay::Keys(_))
                 | Action::Export
         )
     }
@@ -243,6 +264,12 @@ pub struct AppState {
     pub ask: bool,
     pub reasoner: ReasonerChoice,
     pub reasoner_refusal: Option<String>,
+    /// `None` until the keyring has been asked.
+    pub keys: Option<ProviderKeys>,
+    /// What the last thing done with a key came to.
+    pub key_outcome: Option<Result<String, String>>,
+    /// Waiting for the keyring, or for whoever has to unlock it.
+    pub keys_busy: bool,
     pub transcript: Transcript,
     pub cost: SessionCost,
 }
