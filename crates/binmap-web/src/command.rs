@@ -44,6 +44,8 @@ pub struct BuildCommand {
     pub own_target: Option<String>,
     /// Vite's `--minify`, which may name what does it.
     pub own_minify: Option<String>,
+    /// A `--sourcemap` that puts the map inside, as it is written.
+    pub own_maps: Option<String>,
     /// The browsers it comes to, where the tool was asked.
     pub builds_for: Option<String>,
     /// Every other flag, passed to each build unchanged.
@@ -140,9 +142,11 @@ impl BuildCommand {
                 tree_shaking: true,
                 splitting: true,
                 production: true,
+                maps_inside: false,
             },
             own_target: None,
             own_minify: None,
+            own_maps: None,
             builds_for: None,
             passed_on: Vec::new(),
         };
@@ -187,6 +191,10 @@ impl BuildCommand {
                     command.configuration.minify = value.as_deref() != Some("false");
                     command.own_minify = Some(whole);
                 }
+                "--sourcemap" if value.as_deref() == Some("inline") => {
+                    command.configuration.maps_inside = true;
+                    command.own_maps = Some(whole);
+                }
                 _ if OURS.contains(&flag) => {}
                 _ => command.passed_on.push(whole),
             }
@@ -214,6 +222,10 @@ impl BuildCommand {
         let today = crate::vite::answer(said, folder)?;
         self.configuration.target = today.target;
         self.configuration.minify = today.minify;
+        // What the script says wins over the settings file.
+        if !self.passed_on.iter().any(|flag| flag.starts_with("--sourcemap")) {
+            self.configuration.maps_inside |= today.maps_inside;
+        }
         self.builds_for = Some(today.builds_for);
         Ok(())
     }
@@ -281,9 +293,11 @@ impl BuildCommand {
                 tree_shaking: true,
                 splitting: false,
                 production: false,
+                maps_inside: false,
             },
             own_target: None,
             own_minify: None,
+            own_maps: None,
             builds_for: None,
             passed_on: Vec::new(),
         };
@@ -307,6 +321,10 @@ impl BuildCommand {
                         Some(target) => command.configuration.target = target,
                         None => command.own_target = Some(word.clone()),
                     }
+                }
+                "--sourcemap" if ["inline", "both"].contains(&value) => {
+                    command.configuration.maps_inside = true;
+                    command.own_maps = Some(word.clone());
                 }
                 "--define:process.env.NODE_ENV" => mode = Some(value.contains("production")),
                 _ if NOT_PASSED_ON.contains(&flag) => {}
@@ -347,14 +365,25 @@ impl BuildCommand {
                 true => self.own_minify.clone(),
                 false => Some(format!("--minify={}", configuration.minify)),
             };
-            return target.into_iter().chain(minify).collect();
+            let maps = self.maps(configuration, "--sourcemap=true");
+            return target.into_iter().chain(minify).chain(maps).collect();
         }
         let mut flags = configuration.flags();
         if let Some(own) = &self.own_target {
             flags.retain(|flag| !flag.starts_with("--target="));
             flags.insert(0, own.clone());
         }
+        flags.extend(self.maps(configuration, "--sourcemap=linked"));
         flags
+    }
+
+    /// Moving the maps out is the one thing tried, and `beside` is how this
+    /// tool is asked for it.
+    fn maps(&self, configuration: &WebConfiguration, beside: &str) -> Option<String> {
+        match (self.configuration.maps_inside, configuration.maps_inside) {
+            (true, false) => Some(beside.to_string()),
+            _ => self.own_maps.clone(),
+        }
     }
 
     /// The flags that turn the project's command into this one.
@@ -368,6 +397,10 @@ impl BuildCommand {
     /// Not tree shaking turned off: that can only make a bundle bigger.
     /// Splitting is only for ES modules, and esbuild refuses it for the rest.
     pub fn matrix(&self) -> WebMatrix {
+        let maps_inside = match self.configuration.maps_inside {
+            true => vec![true, false],
+            false => vec![false],
+        };
         if self.tool == Tool::Vite {
             let today = self.configuration.target;
             let mut targets = vec![today];
@@ -378,6 +411,7 @@ impl BuildCommand {
                 tree_shaking: vec![true],
                 splitting: vec![true],
                 production: vec![true],
+                maps_inside: maps_inside.clone(),
             };
         }
         let modules = self.passed_on.iter().any(|flag| flag == "--format=esm");
@@ -390,6 +424,7 @@ impl BuildCommand {
             tree_shaking: vec![true],
             splitting: if modules { vec![false, true] } else { vec![false] },
             production: vec![true],
+            maps_inside,
         }
     }
 
@@ -418,6 +453,12 @@ impl BuildCommand {
         if configuration.splitting && !today.splitting {
             costs.push(
                 "What is loaded later needs a request of its own when it is first used.".into(),
+            );
+        }
+        if today.maps_inside && !configuration.maps_inside {
+            costs.push(
+                "Source maps become files of their own, which have to be put online with the rest."
+                    .into(),
             );
         }
         if configuration.minify && !today.minify {
@@ -557,6 +598,31 @@ mod tests {
         assert_eq!(command.changes(&newer), ["--target=es2022", "--minify=true"]);
         assert!(command.gives_up(&newer)[0].contains("You build for chrome111 now"));
         assert_eq!(command.matrix().cardinality(), 6);
+    }
+
+    #[test]
+    fn maps_everybody_downloads_are_tried_outside() {
+        let command =
+            read(&[("build", "esbuild a.ts --bundle --minify --target=es2020 --sourcemap=inline")])
+                .unwrap();
+        assert!(command.configuration.maps_inside && command.passed_on.is_empty());
+        assert_eq!(command.matrix().cardinality(), 10);
+        let today = command.arguments(&command.configuration);
+        assert!(today.contains(&"--sourcemap=inline".to_string()), "{today:?}");
+        let beside = WebConfiguration { maps_inside: false, ..command.configuration };
+        assert_eq!(command.changes(&beside), ["--sourcemap=linked"]);
+        let given = command.arguments(&beside);
+        assert_eq!(given.iter().filter(|flag| flag.starts_with("--sourcemap")).count(), 1);
+        assert!(command.gives_up(&beside)[0].contains("put online"));
+
+        // Vite's can be in its settings file, and the script wins over that.
+        let said = "binmap:{\"target\":\"es2020\",\"minify\":true,\"lib\":false,\
+                    \"ssr\":false,\"sourcemap\":\"inline\",\"folders\":[\"/ours\"]}";
+        for (script, inside) in [("vite build", true), ("vite build --sourcemap", false)] {
+            let mut command = read(&[("build", script)]).unwrap();
+            command.learn(said, Path::new("/ours")).unwrap();
+            assert_eq!(command.configuration.maps_inside, inside, "{script}");
+        }
     }
 
     #[test]

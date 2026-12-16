@@ -631,6 +631,8 @@ pub fn words(settings: &[(String, String)]) -> String {
             ("minify", "true") => "minified".into(),
             ("minify", "false") => "not minified".into(),
             ("NODE_ENV", mode) => format!("{mode} mode"),
+            ("maps", "inside") => "source maps inside".into(),
+            ("maps", _) => "source maps in files of their own".into(),
             (axis, value) => format!("{axis} {value}"),
         })
         .collect();

@@ -20,6 +20,8 @@ struct Resolved {
     lib: bool,
     ssr: bool,
     folders: Vec<String>,
+    #[serde(default)]
+    sourcemap: serde_json::Value,
 }
 
 /// What a sweep needs of them.
@@ -29,6 +31,7 @@ pub struct Today {
     /// As Vite names them, for the reader.
     pub builds_for: String,
     pub minify: bool,
+    pub maps_inside: bool,
 }
 
 /// What to give `node` to have it say. `flags` are the script's own, each as
@@ -51,6 +54,7 @@ const config = await resolveConfig({{
 const builds = [config, config.environments?.client].filter(Boolean).map((one) => one.build);
 console.log({mark} + JSON.stringify({{
   target: config.build.target, minify: config.build.minify,
+  sourcemap: config.build.sourcemap,
   lib: Boolean(config.build.lib), ssr: Boolean(config.build.ssr),
   folders: builds.map((build) => build.outDir),
 }}));
@@ -99,6 +103,7 @@ pub fn answer(said: &str, folder: &Path) -> Result<Today> {
         target: known.unwrap_or(Target::Own),
         builds_for: names.join(", "),
         minify: resolved.minify != serde_json::Value::Bool(false),
+        maps_inside: resolved.sourcemap == "inline",
     })
 }
 

@@ -110,6 +110,7 @@ fn a_control_never_wins_the_ranking() {
         tree_shaking: vec![true],
         splitting: vec![false],
         production: vec![true],
+        maps_inside: vec![false],
     };
 
     let sweep = plan(scratch.path(), matrix)
@@ -139,6 +140,7 @@ fn the_disagreement_between_raw_and_transfer_size_is_reported() {
         tree_shaking: vec![true],
         splitting: vec![false],
         production: vec![true],
+        maps_inside: vec![false],
     };
 
     let sweep = plan(scratch.path(), matrix)
@@ -212,6 +214,7 @@ fn a_reduction_is_measured_against_the_baseline_rather_than_the_largest() {
         tree_shaking: vec![true],
         splitting: vec![false],
         production: vec![true],
+        maps_inside: vec![false],
     };
 
     let sweep = plan(scratch.path(), matrix)

@@ -408,6 +408,9 @@ impl PageSweep {
     pub fn summarise(&self, target: &str) -> SweepSummary {
         let baseline = self.sweep.baseline.as_ref().map(|measured| measured.download());
         let smallest = self.sweep.smallest().map(|measured| measured.configuration);
+        // Worth a word only where the project has them inside.
+        let maps_vary =
+            self.sweep.baseline.as_ref().is_some_and(|today| today.configuration.maps_inside);
         let row = |configuration: WebConfiguration, built: std::result::Result<u64, &str>| {
             let said = self.builds.iter().find(|build| build.configuration == configuration);
             let skipped = |why: &str| GateResult::Skipped { reason: why.into() };
@@ -427,7 +430,7 @@ impl PageSweep {
             Measurement {
                 id: configuration.name(),
                 flags: said.map(|build| build.flags.clone()).unwrap_or_default(),
-                settings: vec![
+                settings: [
                     (
                         "target".into(),
                         match configuration.target {
@@ -441,7 +444,13 @@ impl PageSweep {
                         "NODE_ENV".into(),
                         if configuration.production { "production" } else { "development" }.into(),
                     ),
-                ],
+                ]
+                .into_iter()
+                .chain(maps_vary.then(|| {
+                    let inside = configuration.maps_inside;
+                    ("maps".into(), if inside { "inside" } else { "beside" }.into())
+                }))
+                .collect(),
                 size_bytes: built.ok(),
                 size_delta: built
                     .ok()

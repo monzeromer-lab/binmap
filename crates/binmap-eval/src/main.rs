@@ -1835,6 +1835,7 @@ fn web_sweep(options: &WebSweepOptions) -> Result<bool, String> {
             configuration: Default::default(),
             own_target: None,
             own_minify: None,
+            own_maps: None,
             builds_for: None,
             passed_on: vec!["--format=esm".into()],
         },

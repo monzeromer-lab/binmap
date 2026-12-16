@@ -390,6 +390,12 @@ jobs:
           rm corpus/web-vite/vite.config.js
           grep -q "would write over your build" /tmp/moved.out
           test ! -e corpus/web-vite/mine
+          # A map inside the file is what most of a visit can be.
+          echo 'export default { build: { sourcemap: "inline" } }' > corpus/web-vite/vite.config.js
+          ./target/release/binmap-eval sweep corpus/web-vite | tee /tmp/maps.out
+          rm corpus/web-vite/vite.config.js
+          awk '/bytes  --sourcemap=true$/ {out=$1} /bytes  your own settings$/ {own=$1}
+            END {exit !(out > 0 && out * 3 < own * 2)}' /tmp/maps.out
 
   replay:
     name: Phase 4, following a crash back

@@ -77,6 +77,11 @@ pub struct WebConfiguration {
     /// `NODE_ENV=production`, which enables dead-code elimination inside many
     /// dependencies and is frequently the largest single lever in the matrix.
     pub production: bool,
+    /// A source map written into the file itself, so that everybody who visits
+    /// downloads it. Beside the file, only whoever opens the developer tools
+    /// does.
+    #[serde(default)]
+    pub maps_inside: bool,
 }
 
 impl Default for WebConfiguration {
@@ -93,6 +98,7 @@ impl Default for WebConfiguration {
             tree_shaking: true,
             splitting: false,
             production: true,
+            maps_inside: false,
         }
     }
 }
@@ -129,6 +135,7 @@ impl WebConfiguration {
             self.tree_shaking != other.tree_shaking,
             self.splitting != other.splitting,
             self.production != other.production,
+            self.maps_inside != other.maps_inside,
         ]
         .into_iter()
         .filter(|differs| *differs)
@@ -141,24 +148,26 @@ impl WebConfiguration {
     /// safe and stable across runs.
     pub fn name(&self) -> String {
         format!(
-            "{}-{}-{}-{}-{}",
+            "{}-{}-{}-{}-{}{}",
             self.target.flag(),
             if self.minify { "min" } else { "nomin" },
             if self.tree_shaking { "shake" } else { "noshake" },
             if self.splitting { "split" } else { "nosplit" },
-            if self.production { "prod" } else { "dev" }
+            if self.production { "prod" } else { "dev" },
+            if self.maps_inside { "-maps" } else { "" }
         )
     }
 
     /// The sentence shown beside the measurement.
     pub fn describe(&self) -> String {
         format!(
-            "target={} minify={} tree-shaking={} splitting={} NODE_ENV={}",
+            "target={} minify={} tree-shaking={} splitting={} NODE_ENV={}{}",
             self.target.flag(),
             self.minify,
             self.tree_shaking,
             self.splitting,
-            if self.production { "production" } else { "development" }
+            if self.production { "production" } else { "development" },
+            if self.maps_inside { " source maps inside" } else { "" }
         )
     }
 
@@ -181,6 +190,14 @@ pub struct WebMatrix {
     pub tree_shaking: Vec<bool>,
     pub splitting: Vec<bool>,
     pub production: Vec<bool>,
+    /// Both only for a project that has them inside now. Nobody is better off
+    /// putting them there.
+    #[serde(default = "beside")]
+    pub maps_inside: Vec<bool>,
+}
+
+fn beside() -> Vec<bool> {
+    vec![false]
 }
 
 impl Default for WebMatrix {
@@ -199,6 +216,7 @@ impl Default for WebMatrix {
             tree_shaking: vec![true, false],
             splitting: vec![false, true],
             production: vec![true],
+            maps_inside: beside(),
         }
     }
 }
@@ -212,13 +230,16 @@ impl WebMatrix {
                 for tree_shaking in &self.tree_shaking {
                     for splitting in &self.splitting {
                         for production in &self.production {
-                            all.push(WebConfiguration {
-                                target: *target,
-                                minify: *minify,
-                                tree_shaking: *tree_shaking,
-                                splitting: *splitting,
-                                production: *production,
-                            });
+                            for maps_inside in &self.maps_inside {
+                                all.push(WebConfiguration {
+                                    target: *target,
+                                    minify: *minify,
+                                    tree_shaking: *tree_shaking,
+                                    splitting: *splitting,
+                                    production: *production,
+                                    maps_inside: *maps_inside,
+                                });
+                            }
                         }
                     }
                 }
@@ -234,6 +255,7 @@ impl WebMatrix {
             * self.tree_shaking.len().max(1)
             * self.splitting.len().max(1)
             * self.production.len().max(1)
+            * self.maps_inside.len().max(1)
     }
 
     /// Just the targets, for the one-axis sweep that answers the question most
@@ -245,6 +267,7 @@ impl WebMatrix {
             tree_shaking: vec![true],
             splitting: vec![false],
             production: vec![true],
+            maps_inside: beside(),
         }
     }
 }
