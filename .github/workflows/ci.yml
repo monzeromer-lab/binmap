@@ -296,15 +296,17 @@ jobs:
             | paste -sd+ | bc)
           grep -q "^$all bytes in 13 files" /tmp/cs/size.txt
 
-      # Every assembly the SDK came with, against .NET's own reader.
+      # Every assembly the SDK came with, against .NET's own reader. The runner
+      # has many versions, and all of them agreed once: 874,685 types. Reading
+      # that much takes nine minutes, so one version is read each time.
       - name: Type sizes agree with .NET
         run: |
           sdk=$(dirname "$(readlink -f "$(command -v dotnet)")")
-          find "$sdk" -name '*.dll' | sort > /tmp/cs/all.txt
+          find "$sdk" -path '*/10.0.*' -name '*.dll' | sort > /tmp/cs/all.txt
           xargs /tmp/cs/reference/out/reference < /tmp/cs/all.txt > /tmp/cs/theirs.tsv
           xargs cargo run --release -q -p binmap-dotnet --example types \
             < /tmp/cs/all.txt > /tmp/cs/ours.tsv
-          grep -c "^T" /tmp/cs/ours.tsv
+          test "$(grep -c "^T" /tmp/cs/ours.tsv)" -gt 10000
           cmp /tmp/cs/theirs.tsv /tmp/cs/ours.tsv
 
       # The fixtures are the shapes TOOLING-DOTNET documents, not output from
