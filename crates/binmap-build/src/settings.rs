@@ -20,6 +20,9 @@ use toml_edit::{DocumentMut, Item};
 /// The file's name, in the project root.
 pub const FILE: &str = "binmap.toml";
 
+/// Lets the Autonomous tier change the source. See `TrustTier`.
+const SOURCE_PATCHES: &str = "allow_source_patches";
+
 const SECTIONS: [&str; 7] = ["sweep", "benchmark", "test", "models", "perf", "replay", "load"];
 
 /// What each section takes. `[load]` and `[models]` check their own.
@@ -62,7 +65,15 @@ pub fn apply(config: &mut ProjectConfig) -> Result<bool> {
 
     // A misspelt section would otherwise be obeyed by doing nothing, and the
     // one that keeps code on this machine is here.
-    for (section, _) in document.iter() {
+    for (section, value) in document.iter() {
+        // The one setting that is in no section, so that it stands at the top
+        // of the file where whoever reads it first sees it.
+        if section == SOURCE_PATCHES {
+            config.allow_source_patches = value.as_bool().ok_or_else(|| {
+                Error::Config(format!("{FILE}: {SOURCE_PATCHES} takes true or false"))
+            })?;
+            continue;
+        }
         if !SECTIONS.contains(&section) {
             return Err(Error::Config(format!(
                 "{FILE}: there is no section `{section}`. They are: {}",

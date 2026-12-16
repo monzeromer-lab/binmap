@@ -14,7 +14,7 @@ use std::path::PathBuf;
 /// | Observe | Measures and explains, and writes nothing. |
 /// | Propose | Generates diffs and never applies them. **The default.** |
 /// | Tune | Writes build configuration only, after the tests pass and the benchmark confirms. |
-/// | Autonomous | Applies source patches and opens a pull request. |
+/// | Autonomous | Applies source patches that passed. Opening a pull request is not built. |
 ///
 /// Ordered, so "requires at least" is a comparison.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
@@ -61,7 +61,7 @@ impl TrustTier {
                  confirms."
             }
             TrustTier::Autonomous => {
-                "Autonomous applies source patches and opens a pull request. It also requires \
+                "Autonomous applies source patches that passed every gate. It also requires \
                  allow_source_patches = true in binmap.toml."
             }
         }
@@ -379,6 +379,10 @@ pub struct ProjectConfig {
     /// application was broken.
     #[serde(default = "allow_cloud_models_default")]
     pub allow_cloud_models: bool,
+    /// Whether the Autonomous tier may change this project's source. The
+    /// project's own word, read from its `binmap.toml`, as well as the user's.
+    #[serde(default)]
+    pub allow_source_patches: bool,
 }
 
 fn allow_cloud_models_default() -> bool {
@@ -417,6 +421,7 @@ impl ProjectConfig {
             parallelism: default_parallelism(),
             trust_tier: TrustTier::default(),
             allow_cloud_models: allow_cloud_models_default(),
+            allow_source_patches: false,
         }
     }
 }

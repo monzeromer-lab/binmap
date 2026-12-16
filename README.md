@@ -99,12 +99,14 @@ The plan asks for these and they are not here.
   browserslist is not tried: neither tool reads one, and the target is what
   stands in for it. Something a project adds that does read one, such as
   Autoprefixer, goes on using the project's own.
-- **Editing your source.** Binmap writes build settings into `Cargo.toml` and
-  nothing else, and there is no Autonomous tier. A change somebody else wrote
+- **Writing a change for you.** A change to the source that somebody else wrote
   can be tried: `binmap-eval patch <project> <change.diff>` builds and tests a
   copy without it and with it, and says what it did to the size, and to the
-  speed where `binmap.toml` has a benchmark. It is for Rust only, and it is not
-  in the application. Nothing writes such a change for you.
+  speed where `binmap.toml` has a benchmark. With `--make`, and
+  `allow_source_patches = true` at the top of `binmap.toml`, one that passed
+  with its tests run is made in the project. Nothing writes such a change,
+  nothing opens a pull request with it, it is for Rust only, and none of it is
+  in the application.
 - **Agents over ACP.** The message shapes are there; nothing starts an agent.
   An agent can reach Binmap the other way, over MCP.
 - **Keys anywhere but a Linux keyring.** A model's key is kept in the desktop's

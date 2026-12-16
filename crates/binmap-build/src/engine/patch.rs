@@ -1,8 +1,10 @@
 //! Trying a change to the source (`A1.5`).
 //!
-//! The change is never made to the project. The project is copied beside its
-//! other build products, the copy is built and tested as it is, the change is
-//! applied there, and the copy goes through the same gates as any proposal.
+//! It is not tried in the project. The project is copied beside its other build
+//! products, the copy is built and tested as it is, the change is applied
+//! there, and the copy goes through the same gates as any proposal. Only a
+//! change that passed them can be made in the project, and only where the user
+//! and the project both allow it.
 //!
 //! Both builds are of one copy in one place, because where a program was built
 //! is written into it and would otherwise be part of the difference.
@@ -11,7 +13,7 @@ use super::BinmapEngine;
 use crate::cargo::CargoBuildSystem;
 use crate::lock::ProjectLock;
 use crate::unsafety::Unsafety;
-use binmap_core::config::BenchmarkCommand;
+use binmap_core::config::{BenchmarkCommand, TrustTier};
 use binmap_core::configuration::BuildConfiguration;
 use binmap_core::error::{Error, Result};
 use binmap_core::evidence::{EvidenceStore, ToolInvocation};
@@ -34,6 +36,8 @@ pub struct TriedPatch {
     /// `None` where the changed source does not build.
     pub after: Option<u64>,
     pub report: VerificationReport,
+    /// Where it was made in the project too, the command that takes it out.
+    pub undo: Option<String>,
 }
 
 impl TriedPatch {
@@ -50,6 +54,30 @@ impl BinmapEngine {
     /// It runs what the patch contains, as building and testing any change
     /// does, so it is for a patch the user chose.
     pub fn try_patch(&self, target: &Target, patch: &Path) -> Result<TriedPatch> {
+        self.patched(target, patch, false)
+    }
+
+    /// The same, and make the change in the project if it passed.
+    ///
+    /// Needs the Autonomous tier and the project's own word for it, both asked
+    /// before anything is built. A change whose tests did not run is not made.
+    pub fn make_patch(&self, target: &Target, patch: &Path) -> Result<TriedPatch> {
+        let (tier, allowed) = {
+            let config = self.inner.config.read().expect("config poisoned");
+            (config.trust_tier, config.allow_source_patches)
+        };
+        tier.require(TrustTier::Autonomous, "change the source")?;
+        if !allowed {
+            return Err(Error::Other(
+                "changing this project's source also needs allow_source_patches = true in its \
+                 binmap.toml, above every section"
+                    .into(),
+            ));
+        }
+        self.patched(target, patch, true)
+    }
+
+    fn patched(&self, target: &Target, patch: &Path, make: bool) -> Result<TriedPatch> {
         let patch = patch.canonicalize().map_err(|source| Error::io(patch, source))?;
         let config = self.inner.config.read().expect("config poisoned").clone();
         let root = config.root.canonicalize().map_err(|source| Error::io(&config.root, source))?;
@@ -101,7 +129,8 @@ impl BinmapEngine {
         };
 
         let unsafe_before = change.unsafety(&copy);
-        change.apply(&store, &copy, &project)?;
+        let tried_on = change.contents(&copy.source);
+        change.apply(&store, &copy, &tried_on)?;
         let unsafe_after = change.unsafety(&copy);
 
         let mut candidate = Candidate::new(patch.display().to_string())
@@ -143,7 +172,12 @@ impl BinmapEngine {
                 _ => {}
             }
         }
-        Ok(TriedPatch { files: change.files, before, after, report })
+        let tested = report.outcome(Gate::TestsPass).map(|outcome| &outcome.result);
+        let undo = match make && report.passed() && tested == Some(&GateResult::Passed) {
+            true => Some(change.make(&store, &copy, &project, &tried_on)?),
+            false => None,
+        };
+        Ok(TriedPatch { files: change.files, before, after, report, undo })
     }
 }
 
@@ -192,6 +226,10 @@ fn compare_speed(
 fn fewer_tests(outcome: GateOutcome, before: Option<u64>, after: Option<u64>) -> GateOutcome {
     let Some(before) = before else { return outcome };
     let after = after.unwrap_or(0);
+    if before == 0 && after == 0 {
+        // cargo calls this a success.
+        return GateOutcome::skipped(Gate::TestsPass, "this project has no tests to run");
+    }
     if after >= before {
         return GateOutcome { detail: format!("{after} pass, and {before} did before"), ..outcome };
     }
@@ -330,7 +368,7 @@ struct Change {
 
 impl Change {
     fn read(store: &EvidenceStore, copy: &Copy, project: &Project, patch: &Path) -> Result<Self> {
-        let listed = git_apply(store, copy, &["--numstat", "-z"], patch)?;
+        let listed = git_apply(store, &copy.source, &["--numstat", "-z"], patch)?;
         let named: Vec<PathBuf> = listed
             .split('\0')
             .filter_map(|entry| entry.splitn(3, '\t').nth(2))
@@ -364,23 +402,64 @@ impl Change {
         let change =
             Self { files: files.collect::<Result<_>>()?, patch: patch.to_path_buf(), strip };
         // Asked now, and not after the first build.
-        change.git(store, copy, &["--check"])?;
+        change.git(store, &copy.source, &["--check"])?;
         Ok(change)
     }
 
-    fn git(&self, store: &EvidenceStore, copy: &Copy, asked: &[&str]) -> Result<String> {
+    fn git(&self, store: &EvidenceStore, folder: &Path, asked: &[&str]) -> Result<String> {
         let level = format!("-p{}", self.strip + 1);
         let mut arguments = vec![level.as_str()];
         arguments.extend(asked);
-        git_apply(store, copy, &arguments, &self.patch)
+        git_apply(store, folder, &arguments, &self.patch)
     }
 
-    fn apply(&self, store: &EvidenceStore, copy: &Copy, project: &Project) -> Result<()> {
-        self.git(store, copy, &[])?;
+    /// What its files hold, in their order. `None` for one that is not there.
+    fn contents(&self, folder: &Path) -> Vec<Option<Vec<u8>>> {
+        self.files.iter().map(|file| std::fs::read(folder.join(file)).ok()).collect()
+    }
+
+    /// Make the change in the project. Returns the command that takes it out.
+    fn make(
+        &self,
+        store: &EvidenceStore,
+        copy: &Copy,
+        project: &Project,
+        tried_on: &[Option<Vec<u8>>],
+    ) -> Result<String> {
+        if self.contents(&project.top) != tried_on {
+            return Err(Error::Other(
+                "the change passed, and was not made: a file it changes has been edited since it \
+                 was tried. Try it again"
+                    .into(),
+            ));
+        }
+        self.git(store, &project.top, &[])?;
+        if self.contents(&project.top) != self.contents(&copy.source) {
+            return Err(Error::Other(
+                "the project's files are not as the change left them in the copy. Look at them \
+                 before going on"
+                    .into(),
+            ));
+        }
+        Ok(format!(
+            "cd {} && GIT_CEILING_DIRECTORIES={} git apply -R -p{} {}",
+            quoted(&project.top),
+            quoted(above(&project.top)),
+            self.strip + 1,
+            quoted(&self.patch)
+        ))
+    }
+
+    fn apply(
+        &self,
+        store: &EvidenceStore,
+        copy: &Copy,
+        tried_on: &[Option<Vec<u8>>],
+    ) -> Result<()> {
+        self.git(store, &copy.source, &[])?;
         // git can pass over a file and call it done.
-        let read = |folder: &Path, file: &String| std::fs::read(folder.join(file)).ok();
-        for file in &self.files {
-            let (was, is) = (read(&project.top, file), read(&copy.source, file));
+        let now = self.contents(&copy.source);
+        for ((file, was), is) in self.files.iter().zip(tried_on).zip(&now) {
             if was == is {
                 return Err(Error::Other(format!(
                     "{file} is the same with the patch as without it, so there is nothing to try"
@@ -396,19 +475,28 @@ impl Change {
     }
 }
 
-/// Run `git apply` on the copy, which is in no repository as far as it knows.
+/// For a shell, which takes everything between two quotes as it is.
+fn quoted(path: &Path) -> String {
+    format!("'{}'", path.display().to_string().replace('\'', r"'\''"))
+}
+
+fn above(folder: &Path) -> &Path {
+    folder.parent().unwrap_or(folder)
+}
+
+/// Run `git apply` in a folder that is in no repository as far as it knows.
 ///
 /// In one, it passes over every file outside the folder it is run in, and says
 /// that it succeeded.
-fn git_apply(store: &EvidenceStore, copy: &Copy, asked: &[&str], patch: &Path) -> Result<String> {
+fn git_apply(store: &EvidenceStore, folder: &Path, asked: &[&str], patch: &Path) -> Result<String> {
     let mut arguments = vec!["apply".to_string()];
     arguments.extend(asked.iter().map(|argument| argument.to_string()));
     arguments.push(patch.display().to_string());
     let alone = BTreeMap::from([(
         "GIT_CEILING_DIRECTORIES".to_string(),
-        copy.folder.display().to_string(),
+        above(folder).display().to_string(),
     )]);
-    let output = ToolRunner::new(store.clone(), &copy.source)
+    let output = ToolRunner::new(store.clone(), folder)
         .run_with_env(ToolInvocation::new("git", arguments), &alone)?;
     if !output.succeeded() {
         let said = output.stderr.lines().next().unwrap_or("git gave no reason").to_string();
@@ -451,5 +539,7 @@ mod tests {
         assert!(fewer_tests(passed(), Some(6), None).result.is_failure());
         assert_eq!(fewer_tests(passed(), Some(6), Some(7)).result, GateResult::Passed);
         assert_eq!(fewer_tests(passed(), None, None), passed());
+        let none = fewer_tests(passed(), Some(0), Some(0)).result;
+        assert!(matches!(none, GateResult::Skipped { .. }), "nothing was checked");
     }
 }

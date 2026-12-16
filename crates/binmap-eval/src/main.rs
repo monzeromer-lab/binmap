@@ -285,8 +285,12 @@ struct PatchOptions {
     #[arg(long)]
     target: Option<String>,
     /// Fail unless the program is at least this much smaller, in percent.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "make")]
     at_least: Option<f64>,
+    /// If it passes, make the change in the project too. This is the
+    /// Autonomous tier, and `binmap.toml` must say allow_source_patches = true.
+    #[arg(long)]
+    make: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -608,7 +612,13 @@ fn patch(options: &PatchOptions) -> Result<bool, String> {
     let target =
         choose(&engine, options.target.as_deref(), binmap_core::Capability::SizeAttribution)?;
     println!("building and testing a copy of {} twice, without the change and with it", target.id);
-    let tried = engine.try_patch(&target, &options.patch).map_err(|error| error.to_string())?;
+    let tried = if options.make {
+        engine.set_trust_tier(binmap_core::config::TrustTier::Autonomous);
+        engine.make_patch(&target, &options.patch)
+    } else {
+        engine.try_patch(&target, &options.patch)
+    };
+    let tried = tried.map_err(|error| error.to_string())?;
 
     println!("\nchanges {}", tried.files.join(", "));
     for outcome in &tried.report.outcomes {
@@ -629,6 +639,14 @@ fn patch(options: &PatchOptions) -> Result<bool, String> {
         println!("\n{} -> {after} bytes ({change})", tried.before);
     }
     println!("{}", tried.report.summary());
+    match &tried.undo {
+        Some(undo) => println!("made in {}. To take it out:\n  {undo}", options.root.display()),
+        None if options.make => {
+            println!("not made in the project, as it did not pass with its tests run");
+            return Ok(false);
+        }
+        None => {}
+    }
 
     let enough = match (options.at_least, tried.smaller_by()) {
         (Some(wanted), Some(percent)) if percent < wanted => {
