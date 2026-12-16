@@ -262,7 +262,9 @@ that fixes it:
 - `hyperfine` — runtime measurement. Without it runtime is not an objective.
 - `bloaty` — a cross-check on size attribution.
 - `miri` — the sanitizer gate.
-- `gdb` — following a crash back to the line that set the bad value.
+- `gdb` — following a crash back to the line that set the bad value. It cannot
+  record a C library built for newer processors, as in Ubuntu's `amd64v3`
+  packages, and Binmap says so when it meets one.
 - Chrome or Chromium — load time.
 
 ## Development

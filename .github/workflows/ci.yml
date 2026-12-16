@@ -280,14 +280,22 @@ jobs:
   replay:
     name: Phase 4, following a crash back
     runs-on: ubuntu-latest
+    # The runner's own C library is built for newer processors than gdb can
+    # record. Ubuntu's ordinary one is in its image. gdb turns address
+    # randomisation off, which a container forbids unless told otherwise.
+    container:
+      image: ubuntu:26.04
+      options: --cap-add=SYS_PTRACE --security-opt seccomp=unconfined
     steps:
+      - name: What the image leaves out
+        run: apt-get update && apt-get install -y git curl ca-certificates build-essential
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
       # Without gdb the live tests pass by doing nothing.
       - name: gdb
-        run: sudo apt-get update && sudo apt-get install -y gdb
+        run: apt-get install -y gdb
 
       - name: Recording tests
         run: cargo test --release -p binmap-replay

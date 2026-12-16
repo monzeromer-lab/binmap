@@ -213,8 +213,16 @@ impl Session {
                         continue;
                     }
                     if let Some(said) = said {
+                        let why = if said.contains("VEX instruction") {
+                            " The program, or the C library it runs on, was built for newer \
+                             processors than gdb can record. Some systems ship every library that \
+                             way: on Ubuntu those are the amd64v3 packages. If it is the program, \
+                             build it without `target-cpu`."
+                        } else {
+                            ""
+                        };
                         return Err(Error::Other(format!(
-                            "gdb could not record the whole run. {said}"
+                            "gdb could not record the whole run. {said}{why}"
                         )));
                     }
                     return Ok(record);
