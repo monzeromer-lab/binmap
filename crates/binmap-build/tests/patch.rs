@@ -47,6 +47,7 @@ fn a_change_is_judged_by_what_it_does_and_never_made_to_the_project() {
 
     assert_eq!(tried("breaks").report.rejected_by(), Some(Gate::TestsPass));
     assert_eq!(tried("fewer").report.rejected_by(), Some(Gate::TestsPass));
+    // With colours always on, as CI has them, this once said "0 new".
     assert_eq!(tried("warns").report.rejected_by(), Some(Gate::NoNewWarnings));
 
     assert_eq!(source(), was);

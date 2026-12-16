@@ -48,6 +48,11 @@ impl ToolOutput {
 /// nobody who opened a project agreed to a download.
 pub const NO_INSTALL: (&str, &str) = ("RUSTUP_AUTO_INSTALL", "0");
 
+/// Whatever the user's own setting. With colours on, a warning begins with the
+/// code for yellow and not with `warning:`, so nothing here knew it for one and
+/// a build that added some was told it had added none.
+const NO_COLOUR: (&str, &str) = ("CARGO_TERM_COLOR", "never");
+
 /// Runs external tools against one project, recording every one.
 #[derive(Debug, Clone)]
 pub struct ToolRunner {
@@ -86,7 +91,7 @@ impl ToolRunner {
             .unwrap_or_else(|| self.root.clone());
 
         let mut command = Command::new(&invocation.tool);
-        command.args(&invocation.arguments).current_dir(&directory).env(NO_INSTALL.0, NO_INSTALL.1);
+        command.args(&invocation.arguments).current_dir(&directory).envs([NO_INSTALL, NO_COLOUR]);
         for (key, value) in env {
             command.env(key, value);
         }
