@@ -167,7 +167,13 @@ fn score_card(ui: &Ui, s: &AppState, score: &Score) -> Stateful<Div> {
                 .child(div().text_color(c.quiet).child(score.label))
                 .when(leads_to.is_some(), |row| row.child(chevron(ui, false))),
         )
-        .child(figure(ui, score.value.clone(), 20.))
+        .child(
+            // Words are longer than figures, and a card is narrow beside Ask.
+            match score.value.contains(|c: char| c.is_ascii_digit()) {
+                true => figure(ui, score.value.clone(), 20.),
+                false => figure(ui, score.value.clone(), 16.).line_height(px(28.)),
+            },
+        )
         .child(div().text_color(note).child(score.note.clone()))
         .children(bars);
     match leads_to {

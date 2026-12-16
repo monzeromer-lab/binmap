@@ -114,8 +114,9 @@ The plan asks for these and they are not here.
   17.1 does not record a few instructions, so a value that passed through one,
   such as `popcnt` or `bsf`, can be lost on the way back.
 - **In a profile:** no hardware counters, so no cache or branch misses.
-- **Interface tests that compare pictures.** Pages are tested for what they
-  offer and not for how they look.
+- **Pictures of every state.** `scripts/pictures.sh` draws eleven pages with
+  made-up results, at one window size, and compares each with the picture kept
+  of it. Hovering, scrolling, other sizes and error states are not compared.
 
 ## What it will not do
 

@@ -117,7 +117,7 @@ fn files(ui: &Ui, load: &LoadReport) -> Div {
         .flex()
         .flex_col()
         .mt(px(24.))
-        .child(
+        .children((!load.files.is_empty()).then(|| {
             div()
                 .flex()
                 .gap(px(12.))
@@ -129,8 +129,8 @@ fn files(ui: &Ui, load: &LoadReport) -> Div {
                 .child(cell(66.).child("Download"))
                 .child(cell(76.).child("On its own"))
                 .child(cell(116.).child("Parse and compile"))
-                .child(cell(60.).child("Run")),
-        )
+                .child(cell(60.).child("Run"))
+        }))
         .children(load.files.iter().take(MOST).map(line))
         .when(more > 0, |list| {
             let left: u64 = load.files.iter().skip(MOST).map(|file| file.bytes).sum();

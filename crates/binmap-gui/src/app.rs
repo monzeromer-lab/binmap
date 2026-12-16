@@ -374,6 +374,21 @@ impl Render for Binmap {
 
 /// Open the window, on `project` if there is one.
 pub fn run(open: Opener, recent: Arc<dyn Recent>, project: Option<PathBuf>) {
+    start(move |window, cx| Binmap::new(open, recent, project, window, cx));
+}
+
+/// Open the window on a page as it stands, with nothing behind it to open
+/// another project with. For looking at one.
+pub fn show(control: Control) {
+    let open: Opener = Arc::new(|_| Err("there are no projects here".into()));
+    start(move |window, cx| {
+        let mut this = Binmap::new(open, Arc::new(NoRecent), None, window, cx);
+        this.showing = Showing::Project(Box::new(control));
+        this
+    });
+}
+
+fn start(view: impl FnOnce(&mut Window, &mut Context<Binmap>) -> Binmap + 'static) {
     gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx: &mut App| {
         gpui_kit::init(cx);
         if let Err(error) = cx.text_system().add_fonts(fonts()) {
@@ -403,7 +418,7 @@ pub fn run(open: Opener, recent: Arc<dyn Recent>, project: Option<PathBuf>) {
             ..Default::default()
         };
         let opened = cx.open_window(options, |window, cx| {
-            let app = cx.new(|cx| Binmap::new(open, recent, project, window, cx));
+            let app = cx.new(|cx| view(window, cx));
             cx.new(|cx| gpui_kit::component::Root::new(AnyView::from(app), window, cx))
         });
         if let Err(error) = opened {
