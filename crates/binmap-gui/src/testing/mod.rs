@@ -53,6 +53,8 @@ pub struct ScriptedEngine {
     pub started: Mutex<Vec<Request>>,
     pub restored: Mutex<Vec<String>>,
     pub exported: Mutex<Vec<String>>,
+    /// What it says about itself when it is a file.
+    shared: Option<String>,
 }
 
 impl ScriptedEngine {
@@ -82,6 +84,11 @@ impl ScriptedEngine {
             ProbeStatus::Present => Probe::present("Rust", name, "present"),
             other => Probe::needs("Rust", name, other, "missing", "cargo install it"),
         });
+        self
+    }
+
+    pub fn as_a_file(mut self) -> Self {
+        self.shared = Some("Measured by somebody.".into());
         self
     }
 
@@ -291,6 +298,10 @@ pub fn crash(entries: Vec<binmap_core::crash::StackEntry>) -> CrashReport {
 impl Engine for ScriptedEngine {
     fn targets(&self) -> binmap_core::Result<Vec<Target>> {
         Ok(self.targets.clone())
+    }
+
+    fn shared(&self) -> Option<String> {
+        self.shared.clone()
     }
 
     fn probe_environment(&self) -> Vec<Probe> {

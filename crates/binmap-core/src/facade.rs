@@ -381,7 +381,11 @@ pub trait Engine: Send + Sync {
             .and_then(|targets| targets.into_iter().find(|t| t.id == target))
             .map(|found| found.capabilities)
             .unwrap_or_default();
-        crate::worklist::Worklist::read(&self.holdings(target).readings(), &can)
+        let mut list = crate::worklist::Worklist::read(&self.holdings(target).readings(), &can);
+        if self.shared().is_some() {
+            list.unchecked.clear();
+        }
+        list
     }
 
     /// Everything measured about a target, in one piece.
@@ -406,6 +410,13 @@ pub trait Engine: Send + Sync {
             own: self.own_crates(),
             applied: self.applied_configuration(target),
         }
+    }
+
+    /// What to say when this is a file somebody sent, and not a project.
+    ///
+    /// Nothing can be run or changed then, so the interface offers none of it.
+    fn shared(&self) -> Option<String> {
+        None
     }
 
     /// A target's most recently analysed crash.

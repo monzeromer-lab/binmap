@@ -21,6 +21,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 pub enum Effect {
     Copy(String),
     ChooseFolder,
+    ChooseSession,
     ChooseCore,
     OpenProject(PathBuf),
 }
@@ -70,6 +71,7 @@ impl Control {
         let (sender, events) = channel();
         let mut state = AppState::default();
         state.project = project.into();
+        state.shared = engine.shared();
         match engine.targets() {
             Ok(targets) => {
                 state.selected_target = opens_on(&targets).map(|target| target.id.clone());
@@ -270,6 +272,12 @@ impl Control {
     }
 
     pub fn act(&mut self, action: Action) -> Option<Effect> {
+        // The shortcuts are not drawn, so they are not hidden either.
+        if self.state.shared.is_some() && action.needs_the_project() {
+            self.state
+                .warn("This is a file and not the project. Open the project itself for that.");
+            return None;
+        }
         match action {
             Action::Go(place) => {
                 self.state.overlay = None;
@@ -530,6 +538,7 @@ impl Control {
                 }
             }
             Action::ChooseFolder => return Some(Effect::ChooseFolder),
+            Action::ChooseSession => return Some(Effect::ChooseSession),
             Action::OpenProject(path) => return Some(Effect::OpenProject(path)),
         }
         None

@@ -30,6 +30,10 @@ fn main() {
 
 /// The interface only ever sees what this returns.
 fn open(project: &Path) -> Result<Arc<dyn Engine>, String> {
+    if binmap_build::engine::is_session(project) {
+        let engine = BinmapEngine::open_shared(project).map_err(|error| error.to_string())?;
+        return Ok(Arc::new(engine));
+    }
     let gates = GatePlan::new(ToolInvocation::new("cargo", ["build", "--release", "--quiet"]))
         .testing_with(ToolInvocation::new("cargo", ["test", "--release", "--quiet"]));
     match BinmapEngine::open(ProjectConfig::new(project), gates) {

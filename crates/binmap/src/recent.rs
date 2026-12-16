@@ -25,7 +25,8 @@ impl binmap_gui::app::Recent for RecentProjects {
         let text = self.file.as_ref().and_then(|file| std::fs::read_to_string(file).ok());
         // One that has been moved or deleted is not worth offering.
         let paths = text.iter().flat_map(|text| text.lines()).map(PathBuf::from);
-        paths.filter(|path| path.is_dir()).take(MOST).collect()
+        let opens = |path: &PathBuf| path.is_dir() || binmap_build::engine::is_session(path);
+        paths.filter(opens).take(MOST).collect()
     }
 
     /// Forgetting is not worth interrupting anyone for, so a list that cannot

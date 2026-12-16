@@ -106,8 +106,6 @@ The plan asks for these and they are not here.
   the stops the search found: you cannot set a watchpoint of your own.
 - **In a profile:** no hardware counters, so no cache or branch misses.
 - **The `build-std` axis**, which needs nightly and is refused.
-- **Opening someone else's `binmap.json`.** Export works, and Binmap reads back
-  its own sessions.
 - **Interface tests that compare pictures.** Pages are tested for what they
   offer and not for how they look.
 
@@ -153,6 +151,10 @@ cargo run --release -p binmap -- path/to/your/crate
 The path may be a Rust project or a web one. Nothing is measured until you ask.
 What has been measured becomes one list, in one order: broken, then slower,
 then what could be better. Reopening a project restores it.
+
+A session exported with `Ctrl E` opens the same way, from the start page or by
+its path. It shows what was measured and by which commit, and nothing can be
+run or changed from it: there is a file and no project.
 
 **To do** is that list. **Browse** is a map of the program by size, by time, or
 by what a crash passed through. The Summary says where it stands and what

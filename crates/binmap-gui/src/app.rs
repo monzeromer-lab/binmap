@@ -177,6 +177,7 @@ impl Binmap {
             (Showing::Project(control), action) => control.act(action),
             (_, Action::OpenProject(path)) => Some(Effect::OpenProject(path)),
             (Showing::Nothing { .. }, Action::ChooseFolder) => Some(Effect::ChooseFolder),
+            (Showing::Nothing { .. }, Action::ChooseSession) => Some(Effect::ChooseSession),
             // Whatever it finds is ignored once nothing is waiting for it.
             (Showing::Opening(_, before), Action::Close) => {
                 self.showing = match before.take() {
@@ -193,6 +194,9 @@ impl Binmap {
             Some(Effect::OpenProject(path)) => self.open_project(path, cx),
             Some(Effect::ChooseFolder) => {
                 choose(cx, true, "Open this project", Action::OpenProject);
+            }
+            Some(Effect::ChooseSession) => {
+                choose(cx, false, "Open this session", Action::OpenProject);
             }
             Some(Effect::ChooseCore) => {
                 choose(cx, false, "Read this core dump", Action::CheckCrash);
@@ -216,7 +220,9 @@ impl Binmap {
         let dispatch: Dispatch = std::rc::Rc::new(move |action, _: &mut Window, cx: &mut App| {
             let _ = this.update(cx, |app: &mut Binmap, cx| app.act(action, cx));
         });
-        Ui::new(dispatch)
+        let mut ui = Ui::new(dispatch);
+        ui.reading = matches!(&self.showing, Showing::Project(c) if c.state.shared.is_some());
+        ui
     }
 
     /// Plain keys: text while Find is open, and the list otherwise.

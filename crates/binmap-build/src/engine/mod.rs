@@ -13,8 +13,10 @@ mod load;
 pub mod manifest;
 mod profile;
 mod replay;
+mod shared;
 mod tools;
 mod web;
+pub use shared::is_session;
 
 pub use tools::Measured;
 
@@ -85,6 +87,8 @@ struct Inner {
     /// persistence and `F0.8`'s resume-after-exit were both unreachable
     /// however complete the types looked.
     sessions: SessionStore,
+    /// What to say about the file this came from, when there is no project.
+    shared: Option<String>,
 }
 
 /// A question for a model, and which one.
@@ -143,20 +147,33 @@ impl BinmapEngine {
         gates: GatePlan,
         benchmark: Option<Arc<dyn MeasurementSource>>,
     ) -> Result<Self> {
+        // A page may be beside a program, or be all there is.
+        let page = load::target(&config);
+        let mut targets = match page {
+            Some(_) if !config.root.join("Cargo.toml").is_file() => Vec::new(),
+            _ => CargoBuildSystem::new(
+                ToolRunner::new(EvidenceStore::new(), config.root.clone()),
+                config.target_directory.clone(),
+            )
+            .targets(&config.root)?,
+        };
+        targets.extend(page);
+        Ok(Self::open_with_targets(config, gates, benchmark, targets))
+    }
+
+    fn open_with_targets(
+        config: ProjectConfig,
+        gates: GatePlan,
+        benchmark: Option<Arc<dyn MeasurementSource>>,
+        targets: Vec<Target>,
+    ) -> Self {
         // Beside our own build products, never in the user's tree.
         let sessions = SessionStore::new(config.target_directory.join("sessions"));
         let runner = ToolRunner::new(EvidenceStore::new(), config.root.clone());
         let builder = CargoBuildSystem::new(runner.clone(), config.target_directory.clone())
             .with_profile(config.profile.clone());
-        // A page may be beside a program, or be all there is.
-        let page = load::target(&config);
-        let mut targets = match page {
-            Some(_) if !config.root.join("Cargo.toml").is_file() => Vec::new(),
-            _ => builder.targets(&config.root)?,
-        };
-        targets.extend(page);
 
-        Ok(Self {
+        Self {
             inner: Arc::new(Inner {
                 config: RwLock::new(config),
                 runner,
@@ -177,8 +194,9 @@ impl BinmapEngine {
                 next_run: AtomicU64::new(0),
                 restored: Mutex::new(BTreeSet::new()),
                 sessions,
+                shared: None,
             }),
-        })
+        }
     }
 
     pub fn evidence_store(&self) -> &EvidenceStore {
@@ -230,7 +248,11 @@ impl BinmapEngine {
             }
         });
         let Some(outcome) = loaded? else { return Ok(0) };
+        self.adopt(target_id, outcome)
+    }
 
+    /// Take in a session, and say how many measurements it had.
+    fn adopt(&self, target_id: &str, outcome: binmap_session::ImportOutcome) -> Result<usize> {
         self.inner.runner.store().adopt(outcome.artifact.evidence.clone());
         self.inner.keep_findings(target_id, outcome.findings);
         // One without areas was written by a version that did not divide the
@@ -251,17 +273,21 @@ impl BinmapEngine {
                 .lock()
                 .expect("crashes poisoned")
                 .insert(target_id.to_string(), crash);
+            adopted += 1;
         }
         if let Some(Ok(load)) = outcome.artifact.run_state(kept::LOAD) {
             self.inner.loads.lock().expect("loads poisoned").insert(target_id.to_string(), load);
+            adopted += 1;
         }
         if let Some(Ok(page)) = outcome.artifact.run_state::<web::PageSweep>(kept::PAGE_SWEEP) {
             self.inner.pages.lock().expect("pages poisoned").insert(target_id.to_string(), page);
             adopted += 1;
         }
         // Each target's session has its own copy of this. Only the one that
-        // still matches the file is true.
-        if let Some(Ok(written)) = outcome.artifact.run_state::<Written>(kept::WRITTEN)
+        // still matches the file is true. One that came in a file is nobody's:
+        // undoing it would write what a stranger chose where they chose.
+        if self.inner.shared.is_none()
+            && let Some(Ok(written)) = outcome.artifact.run_state::<Written>(kept::WRITTEN)
             && written.is_untouched()
         {
             *self.inner.written.lock().expect("written poisoned") = Some(written);
@@ -1282,6 +1308,7 @@ impl Engine for BinmapEngine {
     }
 
     fn start(&self, request: Request, events: Arc<dyn EventSink>) -> Result<(RunId, Cancellation)> {
+        self.inner.require_project()?;
         let cancellation = Cancellation::new();
 
         // Every run ends by writing the whole session. One that started
@@ -1487,7 +1514,12 @@ impl Engine for BinmapEngine {
         self.inner.runner.store().records()
     }
 
+    fn shared(&self) -> Option<String> {
+        self.inner.shared.clone()
+    }
+
     fn export_session(&self, target: &str) -> Result<(std::path::PathBuf, String)> {
+        self.inner.require_project()?;
         let target = self.target_by_id(target)?;
 
         let directory = self.inner.config.read().expect("config poisoned").target_directory.clone();
@@ -1514,10 +1546,15 @@ impl Engine for BinmapEngine {
     }
 
     fn own_crates(&self) -> Vec<String> {
-        self.inner.own_crates()
+        let mut own = self.inner.own_crates();
+        if self.inner.shared.is_some() {
+            own.extend(self.inner.crates_called_yours());
+        }
+        own
     }
 
     fn applied_configuration(&self, target: &str) -> Option<String> {
+        self.inner.require_project().ok()?;
         let (manifest, profile) = self.inner.manifest();
         let text = std::fs::read_to_string(manifest).ok()?;
         self.inner
@@ -1619,6 +1656,15 @@ impl Engine for BinmapEngine {
     }
 
     fn source(&self, file: &str, line: u32) -> binmap_core::profile::Listing {
+        if self.inner.shared.is_some() {
+            // A file of that name here is not the one that was measured.
+            return binmap_core::profile::Listing {
+                function: String::new(),
+                file: file.to_string(),
+                lines: Vec::new(),
+                unavailable: Some("The source is not in the file you were sent".into()),
+            };
+        }
         let root = self.inner.config.read().expect("config poisoned").root.clone();
         binmap_perf::report::around(file, line, &root)
     }
@@ -1628,6 +1674,9 @@ impl Engine for BinmapEngine {
     }
 
     fn rebase(&self, target: &str) -> bool {
+        if self.inner.shared.is_some() {
+            return false;
+        }
         let profile = self
             .inner
             .profiles
@@ -1667,6 +1716,7 @@ impl Engine for BinmapEngine {
         target: &str,
         configuration: &BuildConfiguration,
     ) -> Result<Proposal> {
+        self.inner.require_project()?;
         if self.inner.target_by_id(target).is_ok_and(|t| t.capabilities.is_a_page()) {
             return Err(Error::Other(
                 "Binmap does not write to package.json. Add the flags to your build script \

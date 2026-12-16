@@ -123,7 +123,35 @@ pub enum Action {
     Entry(usize),
     Export,
     ChooseFolder,
+    /// Look for a session somebody sent.
+    ChooseSession,
     OpenProject(PathBuf),
+}
+
+impl Action {
+    /// Whether this runs something in the project, changes it, or sends what
+    /// is in it somewhere. None of that can be done to a file.
+    pub fn needs_the_project(&self) -> bool {
+        matches!(
+            self,
+            Action::Check(_)
+                | Action::CheckCrash(_)
+                | Action::ChooseCore
+                | Action::MeasureAgain
+                | Action::CarryOn
+                | Action::Record
+                | Action::Rebase
+                | Action::Propose(_)
+                | Action::Write
+                | Action::Undo
+                | Action::Open(Overlay::Permission | Overlay::Cores { .. })
+                | Action::SetTier(_)
+                | Action::ToggleAsk
+                | Action::SelectReasoner(_)
+                | Action::StartReasoning
+                | Action::Export
+        )
+    }
 }
 
 /// Something running.
@@ -160,6 +188,8 @@ pub struct AppState {
     pub project: String,
     /// Where it is, to shorten the paths in it.
     pub root: Option<String>,
+    /// What to say about the file this is, when it is not a project.
+    pub shared: Option<String>,
     pub targets: Vec<Target>,
     pub selected_target: Option<String>,
     pub place: Place,
@@ -229,6 +259,9 @@ impl AppState {
         let can: Capabilities =
             self.target().map(|target| target.capabilities.clone()).unwrap_or_default();
         self.list = Worklist::read(&holdings.readings(), &can);
+        if self.shared.is_some() {
+            self.list.unchecked.clear();
+        }
         let mut uncompared = holdings.profile.clone();
         if let Some(profile) = &mut uncompared {
             profile.comparison = None;
@@ -314,6 +347,9 @@ impl AppState {
             || matches!(self.case().map(|case| &case.subject), Some(Subject::Settings { .. }));
         let id = self.shown_configuration().filter(|_| on_page)?;
         let sweep = self.sweep().filter(|sweep| sweep.product == Product::Program)?;
+        if self.shared.is_some() {
+            return None;
+        }
         let build = sweep.measured.iter().find(|m| m.id == id)?;
         let applied = self.holdings.applied.as_deref() == Some(id);
         (build.built && build.passed() && !applied).then_some(id)
@@ -333,7 +369,8 @@ impl AppState {
     /// The flags that make the shown build of a page, where there are any to
     /// add.
     pub fn flags_to_copy(&self) -> Option<(&str, &str)> {
-        let sweep = self.sweep().filter(|sweep| sweep.product == Product::Page)?;
+        let page = |sweep: &&SweepSummary| sweep.product == Product::Page && self.shared.is_none();
+        let sweep = self.sweep().filter(page)?;
         let id = self.shown_configuration()?;
         let build = sweep.measured.iter().find(|m| m.id == id)?;
         (build.built && !build.flags.is_empty()).then_some((id, &build.flags))

@@ -559,6 +559,9 @@ fn open_with(
     options: &Options,
     overrides: impl FnOnce(&mut ProjectConfig),
 ) -> Result<BinmapEngine, String> {
+    if binmap_build::engine::is_session(&options.root) {
+        return BinmapEngine::open_shared(&options.root).map_err(|error| error.to_string());
+    }
     let mut config = ProjectConfig::new(&options.root);
     if let Some(jobs) = options.jobs {
         config.parallelism = jobs.max(1);
@@ -916,6 +919,9 @@ fn todo(options: &TodoOptions) -> Result<bool, String> {
     let target = &opening_target(&engine, &options.open)?;
     engine.restore(&target.id).map_err(|error| error.to_string())?;
 
+    if options.check && engine.shared().is_some() {
+        return Err("this is a file somebody sent, so there is nothing here to check".into());
+    }
     if options.check {
         for question in engine.worklist(&target.id).unchecked {
             let target = target.id.clone();
@@ -961,6 +967,9 @@ fn todo(options: &TodoOptions) -> Result<bool, String> {
     }
 
     let list = engine.worklist(&target.id);
+    if let Some(said) = engine.shared() {
+        println!("{said}\n");
+    }
     println!("{}\n  {}\n", target.id, list.headline);
     for score in &list.scores {
         println!("  {:<10} {:<14} {}", score.label, score.value, score.note);

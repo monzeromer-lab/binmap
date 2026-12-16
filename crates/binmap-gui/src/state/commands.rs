@@ -137,6 +137,7 @@ impl AppState {
             }
         }
         add("Program", "Open another project".into(), Some("Ctrl O"), Action::ChooseFolder);
+        add("Program", "Open a session somebody sent".into(), None, Action::ChooseSession);
         if self.has_checked_anything() {
             let label = "Export what was measured, with private paths removed".to_string();
             add("Program", label, Some("Ctrl E"), Action::Export);
@@ -167,6 +168,9 @@ impl AppState {
 
         let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
         commands.retain(|command| {
+            if self.shared.is_some() && command.action.needs_the_project() {
+                return false;
+            }
             let label = command.label.to_lowercase();
             words.iter().all(|word| label.contains(word))
         });
@@ -197,7 +201,8 @@ impl AppState {
             if let Some((id, _)) = self.flags_to_copy() {
                 add("Copy the flags".into(), Action::CopyPatch(id.to_string()));
             }
-            if let Some(id) = self.shown_configuration().filter(|_| !page) {
+            if let Some(id) = self.shown_configuration().filter(|_| !page && self.shared.is_none())
+            {
                 add("Copy the patch".into(), Action::CopyPatch(id.to_string()));
             }
             if !self.show_all {

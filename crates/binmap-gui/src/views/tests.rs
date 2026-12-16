@@ -8,6 +8,7 @@ use binmap_core::Capability;
 use binmap_core::attribution::Owner;
 use binmap_core::config::TrustTier;
 use binmap_core::crash::{FrameConfidence, StackEntry};
+use binmap_core::facade::Engine;
 use binmap_core::worklist::Question;
 use gpui_kit::size;
 use std::rc::Rc;
@@ -53,7 +54,8 @@ fn control() -> Control {
 
 /// Everything that can be clicked on the page in view.
 fn offered(state: &AppState) -> Vec<Action> {
-    let ui = Ui::new(Rc::new(|_, _, _| {}));
+    let mut ui = Ui::new(Rc::new(|_, _, _| {}));
+    ui.reading = state.shared.is_some();
     let _ = frame::title_bar(&ui, state);
     let _ = frame::strips(&ui, state);
     let _ = body(&ui, state, size(px(1440.), px(900.)));
@@ -161,4 +163,35 @@ fn the_flags_of_a_page_are_copied_and_never_written() {
     control.act(Action::Configuration("build-0".into()));
     let copy = Action::CopyPatch("build-0".into());
     assert!(!offered(&control.state).contains(&copy));
+}
+
+#[test]
+fn a_file_somebody_sent_is_read_and_offers_nothing_that_needs_the_project() {
+    let engine = Arc::new(
+        ScriptedEngine::new()
+            .with_target("app::app", "bin", EVERYTHING)
+            .with_sizes(&[("app", Owner::Yours, 500), ("core", Owner::Std, 400)])
+            .with_earlier_sizes(&[("app", Owner::Yours, 300)])
+            .with_sweep("app::app", 3, 1)
+            .as_a_file()
+            .finishing(),
+    );
+    let mut control = Control::new(Arc::clone(&engine) as Arc<dyn Engine>, "app.binmap.json");
+    assert!(control.state.list.unchecked.is_empty(), "there is nothing to check it on");
+    assert!(!control.state.list.cases.is_empty());
+    for place in places(&control) {
+        control.act(Action::Go(place.clone()));
+        let found = control.state.commands("").into_iter().map(|command| command.action);
+        let asked: Vec<Action> = offered(&control.state)
+            .into_iter()
+            .chain(found)
+            .filter(|action| action.needs_the_project())
+            .collect();
+        assert_eq!(asked, [], "on {place:?}");
+        assert_eq!(missing(&control.state), [], "on {place:?}");
+    }
+    // Ctrl R is a shortcut and not a button.
+    control.act(Action::MeasureAgain);
+    assert!(engine.started.lock().unwrap().is_empty());
+    assert!(control.state.notice.as_ref().unwrap().bad);
 }

@@ -450,6 +450,9 @@ pub fn actions(ui: &Ui, s: &AppState) -> Div {
     let bar = action_bar(ui);
     let Some((sweep, m)) = shown(s) else { return bar };
     let say = |text: &'static str| div().flex_1().text_color(c.quiet).child(text);
+    if s.shared.is_some() {
+        return bar.child(say("Open the project itself to use these settings."));
+    }
 
     if sweep.product == Product::Page {
         let text = |text: String| div().flex_1().min_w_0().text_color(c.quiet).child(text);

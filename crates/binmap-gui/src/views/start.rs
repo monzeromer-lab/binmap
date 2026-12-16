@@ -2,7 +2,7 @@
 
 use crate::dispatch::Ui;
 use crate::state::Action;
-use crate::widgets::{heading, mono, primary, row};
+use crate::widgets::{button, heading, mono, primary, row};
 use gpui_kit::prelude::*;
 use gpui_kit::{Div, ExternalPaths, div, px};
 use std::path::PathBuf;
@@ -48,7 +48,14 @@ pub fn page(
                         .text_color(c.quiet)
                         .child("The folder with Cargo.toml or package.json in it. Opening changes nothing in it."),
                 )
-                .child(choose),
+                .child(
+                    div().flex().gap(px(8.)).child(choose).child(button(
+                        ui,
+                        "session",
+                        "Open a file somebody sent",
+                        Action::ChooseSession,
+                    )),
+                ),
         });
     let recent = recent.iter().enumerate().map(|(index, path)| {
         let name = path.file_name().map(|name| name.to_string_lossy().into_owned());

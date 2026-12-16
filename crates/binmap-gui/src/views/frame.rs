@@ -176,5 +176,9 @@ pub fn strips(ui: &Ui, s: &AppState) -> Vec<Div> {
             )
             .child(quiet_button(ui, "dismiss", "Dismiss", Action::Dismiss))
     });
-    notice.into_iter().chain(running).collect()
+    let shared = s.shared.as_ref().map(|said| {
+        let text = div().flex_1().min_w_0().text_color(c.text).child(said.clone());
+        strip().bg(c.raised).child(heading(ui, "Somebody's session").flex_none()).child(text)
+    });
+    shared.into_iter().chain(notice).chain(running).collect()
 }
