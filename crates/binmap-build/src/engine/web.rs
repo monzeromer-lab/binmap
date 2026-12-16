@@ -17,12 +17,11 @@ use binmap_core::traits::Target;
 use binmap_core::worklist::bytes;
 use binmap_core::{Capabilities, Capability};
 use binmap_web::command::BuildCommand;
-use binmap_web::configuration::WebConfiguration;
+use binmap_web::configuration::{Target::Own, WebConfiguration};
 use binmap_web::project::{WebProject, discover};
 use binmap_web::sweep::{WebSweep, WebSweepPlan};
 use binmap_web::{CompressionSettings, Tier};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How many of the reader's own functions have their source shown.
@@ -168,8 +167,21 @@ impl Inner {
         let config = self.config.read().expect("config poisoned").clone();
         let root = config.root.canonicalize().unwrap_or_else(|_| config.root.clone());
         let project = discover(&root)?;
-        let command = BuildCommand::read(&project.scripts)?;
-        let esbuild = esbuild(&root)?;
+        let mut command = BuildCommand::read(&project.scripts)?;
+        let program = command.program(&root)?;
+        // Nothing is written there. It is only where the answer is checked for.
+        let nowhere = root.join("node_modules").join(".binmap").join("asked");
+        if let Some(question) = command.question(&nowhere) {
+            let invocation =
+                ToolInvocation::new("node", question).in_directory(root.display().to_string());
+            let output = self.runner.run(invocation)?;
+            if !output.succeeded() {
+                let said = output.combined();
+                let why = said.lines().find(|line| line.contains("Error")).unwrap_or("").trim();
+                return Err(Error::Other(format!("Vite cannot read its settings here. {why}")));
+            }
+            command.learn(&output.combined(), &nowhere)?;
+        }
 
         let matrix = command.matrix();
         let beside = !matrix.configurations().contains(&command.configuration);
@@ -200,19 +212,12 @@ impl Inner {
             });
             done += 1;
             folders.push(folder.to_path_buf());
-            let mut arguments = command.arguments(configuration);
-            arguments.push(format!("--outdir={}", folder.display()));
-            arguments.push(format!("--metafile={}", folder.join("meta.json").display()));
-            arguments.push("--log-level=warning".into());
-            let invocation = ToolInvocation::new(esbuild.display().to_string(), arguments)
+            let arguments = command.build(configuration, folder);
+            let invocation = ToolInvocation::new(program.display().to_string(), arguments)
                 .in_directory(root.display().to_string());
             let output = self.runner.run(invocation)?;
-            if !output.succeeded() {
-                let said = output.combined();
-                let first = said.lines().find(|line| !line.trim().is_empty()).unwrap_or("");
-                return Err(Error::Other(first.trim().to_string()));
-            }
-            Ok(())
+            let failure = command.failure(configuration, output.succeeded(), &output.combined());
+            failure.map_or(Ok(()), |why| Err(Error::Other(why)))
         });
         if !config.keep_build_directories {
             for folder in &folders {
@@ -398,18 +403,6 @@ impl Inner {
     }
 }
 
-/// The project's own esbuild, so the version is the one it ships with.
-fn esbuild(root: &std::path::Path) -> Result<PathBuf> {
-    let found = root.join("node_modules").join(".bin").join("esbuild");
-    found.is_file().then_some(found).ok_or_else(|| {
-        Error::Other(
-            "esbuild is not installed in this project. Install its packages first, with `npm \
-             install` or the tool you use"
-                .into(),
-        )
-    })
-}
-
 impl PageSweep {
     /// As the settings page reads it.
     pub fn summarise(&self, target: &str) -> SweepSummary {
@@ -420,7 +413,7 @@ impl PageSweep {
             let skipped = |why: &str| GateResult::Skipped { reason: why.into() };
             let outcomes = match built {
                 Ok(_) => vec![
-                    GateOutcome::new(Gate::Builds, GateResult::Passed, "esbuild built it"),
+                    GateOutcome::new(Gate::Builds, GateResult::Passed, "it was built"),
                     GateOutcome::new(
                         Gate::TestsPass,
                         skipped("your tests run your source and not what is bundled from it"),
@@ -435,7 +428,13 @@ impl PageSweep {
                 id: configuration.name(),
                 flags: said.map(|build| build.flags.clone()).unwrap_or_default(),
                 settings: vec![
-                    ("target".into(), configuration.target.flag().into()),
+                    (
+                        "target".into(),
+                        match configuration.target {
+                            Own => "your own".into(),
+                            known => known.flag().into(),
+                        },
+                    ),
                     ("splitting".into(), on(configuration.splitting)),
                     ("minify".into(), on(configuration.minify)),
                     (

@@ -1,0 +1,14 @@
+{
+  "name": "binmap-corpus-web-vite",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A page Vite builds. It waits at the top of a module, which browsers before ES2022 cannot do, and Vite builds it for them anyway.",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build"
+  },
+  "devDependencies": {
+    "vite": "8.3.8"
+  }
+}

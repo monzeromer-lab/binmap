@@ -12,6 +12,8 @@ corpus/web/node_modules/
 corpus/web/dist/
 corpus/web-heavy/node_modules/
 corpus/web-heavy/dist/
+corpus/web-vite/node_modules/
+corpus/web-vite/dist/
 
 # Crash-analysis fixtures: megabytes each, and only meaningful beside the exact
 # binary that produced them. `corpus/crasher/capture.sh` regenerates the pair.

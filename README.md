@@ -90,10 +90,13 @@ The plan asks for these and they are not here.
 - **C#.** Two readers exist, for the ILC dependency graph and for a build
   log's trim and AOT warnings. There is no sweep, no size attribution, no crash
   or speed analysis, and nothing of it in the application.
-- **Web builds by anything but esbuild.** Sizes are read from an esbuild
-  metafile or from source maps, whoever wrote them. Trying other settings needs
-  a build script that calls esbuild; a project built by Vite or webpack is not
-  offered it. The sweep does not vary browserslist or source maps.
+- **Web builds by anything but esbuild and Vite.** Sizes are read from an
+  esbuild metafile or from source maps, whoever wrote them. Trying other
+  settings needs a build script that calls esbuild or `vite build`; one that
+  calls webpack is not offered it, and nor is a framework whose plugin puts the
+  build where it likes. For Vite the target and minifying are tried, and
+  nothing else its settings file can say. The sweep does not vary browserslist
+  or source maps.
 - **Editing your source.** Binmap writes build settings into `Cargo.toml` and
   nothing else. There is no Autonomous tier, and no way to verify a source
   change.

@@ -412,3 +412,12 @@ fn paths_and_sizes_read_as_a_person_says_them() {
     assert_eq!(signed_bytes(-233_000), "−233 kB");
     assert_eq!(duration(238_000_000_000), "3m 58s");
 }
+
+#[test]
+fn a_build_of_no_use_is_not_said_to_do_anything() {
+    let mut sweep = sweep(vec![built("es2015", 10, GateResult::Passed)]);
+    sweep.product = Product::Page;
+    sweep.measured[0].built = false;
+    sweep.measured[0].gives_up = vec!["It works on very old browsers.".into()];
+    assert!(!cost_of(&sweep, &sweep.measured[0]).contains("works on"));
+}

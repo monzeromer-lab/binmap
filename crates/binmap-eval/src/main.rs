@@ -1321,9 +1321,12 @@ fn page_sweep(
     summary.measured.sort_by_key(|build| build.size_bytes.unwrap_or(u64::MAX));
     println!("\nfirst download, compressed, smallest first:");
     for build in &summary.measured {
-        let size = build.size_bytes.map_or("does not build".into(), |size| format!("{size} bytes"));
+        let size = build.size_bytes.map_or("no use".into(), |size| format!("{size} bytes"));
         let flags = if build.flags.is_empty() { "your own settings" } else { &build.flags };
         println!("  {size:>16}  {flags}");
+        for gate in build.gates.outcomes.iter().filter(|_| !build.built) {
+            println!("  {:>16}  {}", "", gate.detail);
+        }
     }
     if let Some(path) = &options.export {
         let described = engine.export(page, path).map_err(|error| error.to_string())?;
@@ -1759,28 +1762,55 @@ fn web(options: &WebOptions) -> Result<bool, String> {
 /// Drives esbuild by CLI flags into a directory of ours, so the user's config
 /// files and their existing `dist/` are never touched.
 fn web_sweep(options: &WebSweepOptions) -> Result<bool, String> {
+    use binmap_web::command::Tool;
     use binmap_web::configuration::WebMatrix;
 
     let project = binmap_web::project::discover(&options.root).map_err(|e| e.to_string())?;
-    let matrix =
-        if options.targets_only { WebMatrix::targets_only() } else { WebMatrix::default() };
-
     println!("{}", project.describe());
-    let command = match &options.entry {
+    let mut command = match &options.entry {
         Some(entry) => binmap_web::command::BuildCommand {
             script: "--entry".into(),
+            tool: Tool::Esbuild,
             entries: vec![entry.clone()],
             configuration: Default::default(),
             own_target: None,
+            own_minify: None,
+            builds_for: None,
             passed_on: vec!["--format=esm".into()],
         },
         None => binmap_web::command::BuildCommand::read(&project.scripts)
             .map_err(|error| format!("{error}. Name a file to start from with --entry"))?,
     };
+    let root = options.root.canonicalize().map_err(|error| error.to_string())?;
+    let program = command.program(&root).map_err(|error| error.to_string())?;
+    let nowhere = root.join("node_modules/.binmap/asked");
+    if let Some(question) = command.question(&nowhere) {
+        let said = std::process::Command::new("node")
+            .current_dir(&root)
+            .args(question)
+            .output()
+            .map_err(|error| format!("could not run node: {error}"))?;
+        if !said.status.success() {
+            return Err(format!(
+                "Vite cannot read its settings here: {}",
+                String::from_utf8_lossy(&said.stderr)
+            ));
+        }
+        let said = String::from_utf8_lossy(&said.stdout);
+        command.learn(&said, &nowhere).map_err(|error| error.to_string())?;
+    }
+    let matrix = match command.tool {
+        Tool::Vite => command.matrix(),
+        Tool::Esbuild if options.targets_only => WebMatrix::targets_only(),
+        Tool::Esbuild => WebMatrix::default(),
+    };
     println!(
         "sweeping {} configurations of {}",
         matrix.cardinality(),
-        command.entries.join(" and ")
+        match command.entries.as_slice() {
+            [] => project.name.clone(),
+            entries => entries.join(" and "),
+        }
     );
 
     let settings = binmap_web::CompressionSettings::default();
@@ -1791,30 +1821,25 @@ fn web_sweep(options: &WebSweepOptions) -> Result<bool, String> {
         settings,
     };
 
-    let root = options.root.clone();
     let sweep = plan
         .run(|configuration, _, directory| {
-            let mut esbuild = std::process::Command::new("npx");
-            esbuild
+            let output = std::process::Command::new(&program)
                 .current_dir(&root)
-                .arg("--no-install")
-                .arg("esbuild")
-                .args(command.arguments(configuration))
-                .arg("--sourcemap")
-                .arg("--metafile=".to_string() + &directory.join("meta.json").display().to_string())
-                .arg("--outdir=".to_string() + &directory.display().to_string());
-
-            let output = esbuild.output().map_err(|error| {
-                binmap_core::Error::Other(format!("could not run esbuild: {error}"))
-            })?;
-            if !output.status.success() {
-                return Err(binmap_core::Error::Other(format!(
-                    "{} did not build: {}",
-                    configuration.name(),
-                    String::from_utf8_lossy(&output.stderr).lines().next().unwrap_or("")
-                )));
-            }
-            Ok(())
+                .args(command.build(configuration, directory))
+                .output()
+                .map_err(|error| {
+                    binmap_core::Error::Other(format!(
+                        "could not run {}: {error}",
+                        program.display()
+                    ))
+                })?;
+            let said = [output.stdout, output.stderr].concat();
+            let failure = command.failure(
+                configuration,
+                output.status.success(),
+                &String::from_utf8_lossy(&said),
+            );
+            failure.map_or(Ok(()), |why| Err(binmap_core::Error::Other(why)))
         })
         .map_err(|e| e.to_string())?;
 

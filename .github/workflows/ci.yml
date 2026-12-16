@@ -345,6 +345,24 @@ jobs:
           grep -q "src/analysis.ts::analyse" /tmp/profile.out
           rm corpus/web/binmap.toml
 
+      # Vite says the older targets succeeded, and their result does not run
+      # there. And a framework that moves the build must not be let near it.
+      - name: A page that Vite builds
+        run: |
+          (cd corpus/web-vite && npm ci --no-audit --no-fund)
+          ./target/release/binmap-eval sweep corpus/web-vite | tee /tmp/vite.out
+          grep -Eq "[0-9]+ bytes  your own settings" /tmp/vite.out
+          grep -Eq "[0-9]+ bytes  --target=es2022" /tmp/vite.out
+          grep -Eq "no use  --target=es2015" /tmp/vite.out
+          grep -q "Top-level await is not available" /tmp/vite.out
+          test ! -e corpus/web-vite/dist
+          echo 'export default { plugins: [{ name: "framework",
+            config: () => ({ build: { outDir: "mine" } }) }] }' > corpus/web-vite/vite.config.js
+          if ./target/release/binmap-eval sweep corpus/web-vite 2> /tmp/moved.out; then exit 1; fi
+          rm corpus/web-vite/vite.config.js
+          grep -q "would write over your build" /tmp/moved.out
+          test ! -e corpus/web-vite/mine
+
   replay:
     name: Phase 4, following a crash back
     runs-on: ubuntu-latest

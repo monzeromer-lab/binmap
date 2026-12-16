@@ -749,6 +749,9 @@ fn failure_words(m: &Measurement) -> &'static str {
 
 /// What a configuration gives up, from its own settings and measurements.
 pub fn cost_of(sweep: &SweepSummary, m: &Measurement) -> String {
+    if !m.built {
+        return "It cannot be used, so there is nothing to weigh up.".into();
+    }
     if sweep.product == Product::Page {
         let mut costs = m.gives_up.clone();
         costs.push("Nothing has run this build. Try the page before you ship it.".into());

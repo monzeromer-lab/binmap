@@ -1,4 +1,4 @@
-//! The project's own esbuild command, read out of `package.json`.
+//! The project's own build command, read out of `package.json`.
 //!
 //! A sweep compares with what the project does today, and what it does today
 //! is in that script. Comparing with settings of ours instead would report a
@@ -11,18 +11,41 @@
 use crate::configuration::{Target, WebConfiguration, WebMatrix};
 use binmap_core::error::{Error, Result};
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// A bundler whose settings can be varied from its command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tool {
+    Esbuild,
+    Vite,
+}
+
+impl Tool {
+    pub fn name(self) -> &'static str {
+        match self {
+            Tool::Esbuild => "esbuild",
+            Tool::Vite => "vite",
+        }
+    }
+}
 
 /// What a project runs to build its bundle.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildCommand {
     /// The script it was read from.
     pub script: String,
+    pub tool: Tool,
+    /// The files it starts from. For Vite, the folder it was given, if any.
     pub entries: Vec<String>,
     /// What it asks for on the axes a sweep varies.
     pub configuration: WebConfiguration,
     /// A `--target` that is not one of ours, such as a list of browsers. It is
-    /// kept as it is, and not varied.
+    /// kept as it is. With esbuild it is not varied.
     pub own_target: Option<String>,
+    /// Vite's `--minify`, which may name what does it.
+    pub own_minify: Option<String>,
+    /// The browsers it comes to, where the tool was asked.
+    pub builds_for: Option<String>,
     /// Every other flag, passed to each build unchanged.
     pub passed_on: Vec<String>,
 }
@@ -47,13 +70,15 @@ const NOT_PASSED_ON: [&str; 12] = [
 impl BuildCommand {
     /// The build script in `scripts`, or why there is none to be had.
     pub fn read(scripts: &BTreeMap<String, String>) -> Result<Self> {
-        let mut found: Vec<(&String, Vec<String>)> = Vec::new();
+        let mut found: Vec<(&String, (Tool, Vec<String>))> = Vec::new();
         let mut unreadable = None;
         for (name, script) in scripts {
-            if !script.split_whitespace().any(|word| word == "esbuild") {
+            let named = |name| script.split_whitespace().any(|word| word == name);
+            // `vite` alone is the server it has for development.
+            if !named("esbuild") && !(named("vite") && named("build")) {
                 continue;
             }
-            match esbuild_in(script) {
+            match tool_in(script) {
                 Ok(Some(words)) => found.push((name, words)),
                 Ok(None) => {}
                 Err(why) => unreadable = Some((name, why)),
@@ -62,7 +87,7 @@ impl BuildCommand {
         // `serve` and `watch` scripts call the same tool. `build` is what
         // everyone calls the one that ships.
         let at = found.iter().position(|(name, _)| *name == "build");
-        let (name, words) = match (at, found.len(), unreadable) {
+        let (name, (tool, words)) = match (at, found.len(), unreadable) {
             (Some(at), ..) => found.swap_remove(at),
             (None, _, Some((name, why))) => {
                 return Err(Error::Other(format!("the script `{name}` cannot be read: {why}")));
@@ -70,26 +95,185 @@ impl BuildCommand {
             (None, 1, None) => found.swap_remove(0),
             (None, 0, None) => {
                 return Err(Error::Other(
-                    "no script in package.json runs esbuild directly, and that is the only build \
-                     whose settings Binmap can vary"
+                    "no script in package.json runs esbuild or `vite build` directly, and those \
+                     are the only builds whose settings Binmap can vary"
                         .into(),
                 ));
             }
             (None, _, None) => {
                 return Err(Error::Other(
-                    "several scripts in package.json run esbuild and none is called `build`, so \
-                     it is not clear which one ships"
+                    "several scripts in package.json build and none is called `build`, so it is \
+                     not clear which one ships"
                         .into(),
                 ));
             }
         };
-        Self::from_words(name, &words)
+        match tool {
+            Tool::Esbuild => Self::from_esbuild(name, &words),
+            Tool::Vite => Self::from_vite(name, &words),
+        }
     }
 
-    fn from_words(script: &str, words: &[String]) -> Result<Self> {
+    fn from_vite(script: &str, words: &[String]) -> Result<Self> {
+        let refuse = |why: &str| Err(Error::Other(format!("the script `{script}` {why}")));
+        // Whatever else is given a word after it takes that word.
+        const ALONE: [&str; 4] = ["--emptyOutDir", "--clearScreen", "--watch", "--app"];
+        const OURS: [&str; 9] = [
+            "--outDir",
+            "--emptyOutDir",
+            "--clearScreen",
+            "--logLevel",
+            "--manifest",
+            "--debug",
+            "--filter",
+            "--profile",
+            "--watch",
+        ];
+        let mut command = Self {
+            script: script.to_string(),
+            tool: Tool::Vite,
+            entries: Vec::new(),
+            // Until Vite is asked. These are what it does when nobody says.
+            configuration: WebConfiguration {
+                target: Target::Own,
+                minify: true,
+                tree_shaking: true,
+                splitting: true,
+                production: true,
+            },
+            own_target: None,
+            own_minify: None,
+            builds_for: None,
+            passed_on: Vec::new(),
+        };
+        let mut words = words.iter().peekable();
+        while let Some(word) = words.next() {
+            if !word.starts_with('-') {
+                command.entries.push(word.clone());
+                continue;
+            }
+            let (flag, value) = match word.split_once('=') {
+                Some((flag, value)) => (flag, Some(value.to_string())),
+                None => (word.as_str(), None),
+            };
+            let flag = match flag {
+                "-c" => "--config",
+                "-m" => "--mode",
+                "-l" => "--logLevel",
+                "-w" => "--watch",
+                "-d" => "--debug",
+                "-f" => "--filter",
+                long => long,
+            };
+            let value = value.or_else(|| {
+                (!ALONE.contains(&flag))
+                    .then(|| words.next_if(|next| !next.starts_with('-')).cloned())
+                    .flatten()
+            });
+            let whole = match &value {
+                Some(value) => format!("{flag}={value}"),
+                None => flag.to_string(),
+            };
+            match flag {
+                "--ssr" => return refuse("builds for a server, so no browser downloads it"),
+                "--app" => return refuse("builds more than the page, and into several folders"),
+                "--target" => {
+                    let known =
+                        Target::ALL.into_iter().find(|t| Some(t.flag()) == value.as_deref());
+                    command.configuration.target = known.unwrap_or(Target::Own);
+                    command.own_target = known.is_none().then_some(whole);
+                }
+                "--minify" => {
+                    command.configuration.minify = value.as_deref() != Some("false");
+                    command.own_minify = Some(whole);
+                }
+                _ if OURS.contains(&flag) => {}
+                _ => command.passed_on.push(whole),
+            }
+        }
+        Ok(command)
+    }
+
+    /// What to run to learn what the project's settings come to, where they
+    /// are not all in the script. `node` is given these.
+    pub fn question(&self, folder: &Path) -> Option<Vec<String>> {
+        let known = Some(self.configuration.target).filter(|target| *target != Target::Own);
+        let known = known.map(|target| format!("--target={}", target.flag()));
+        let flags: Vec<String> = [&self.own_target, &known, &self.own_minify]
+            .into_iter()
+            .flatten()
+            .chain(&self.passed_on)
+            .cloned()
+            .collect();
+        let root = self.entries.first().map(String::as_str);
+        (self.tool == Tool::Vite).then(|| crate::vite::question(root, &flags, folder))
+    }
+
+    /// Take in the answer.
+    pub fn learn(&mut self, said: &str, folder: &Path) -> Result<()> {
+        let today = crate::vite::answer(said, folder)?;
+        self.configuration.target = today.target;
+        self.configuration.minify = today.minify;
+        self.builds_for = Some(today.builds_for);
+        Ok(())
+    }
+
+    /// The project's own copy, so the version is the one it ships with.
+    pub fn program(&self, root: &Path) -> Result<PathBuf> {
+        let name = self.tool.name();
+        let found = root.join("node_modules").join(".bin").join(name);
+        found.is_file().then_some(found).ok_or_else(|| {
+            Error::Other(format!(
+                "{name} is not installed in this project. Install its packages first, with `npm \
+                 install` or the tool you use"
+            ))
+        })
+    }
+
+    /// Everything the tool is given to build one configuration into `folder`.
+    pub fn build(&self, configuration: &WebConfiguration, folder: &Path) -> Vec<String> {
+        let mut arguments = self.arguments(configuration);
+        let folder = folder.display();
+        arguments.extend(match self.tool {
+            Tool::Esbuild => vec![
+                format!("--outdir={folder}"),
+                format!("--metafile={folder}/meta.json"),
+                "--log-level=warning".into(),
+            ],
+            Tool::Vite => vec![
+                format!("--outDir={folder}"),
+                "--emptyOutDir".into(),
+                "--manifest=meta.json".into(),
+                "--logLevel=warn".into(),
+            ],
+        });
+        arguments
+    }
+
+    /// Why a build is no use, going by how it ended and what it said.
+    pub fn failure(
+        &self,
+        configuration: &WebConfiguration,
+        succeeded: bool,
+        said: &str,
+    ) -> Option<String> {
+        // What the project ships today is what it ships, warnings and all.
+        let today = *configuration == self.configuration;
+        match (succeeded, self.tool) {
+            (true, Tool::Vite) if !today => crate::vite::broken_promise(said),
+            (true, _) => None,
+            (false, _) => {
+                let first = said.lines().find(|line| !line.trim().is_empty()).unwrap_or("");
+                Some(first.trim().to_string())
+            }
+        }
+    }
+
+    fn from_esbuild(script: &str, words: &[String]) -> Result<Self> {
         let refuse = |why: &str| Err(Error::Other(format!("the script `{script}` {why}")));
         let mut command = Self {
             script: script.to_string(),
+            tool: Tool::Esbuild,
             entries: Vec::new(),
             configuration: WebConfiguration {
                 target: Target::EsNext,
@@ -99,6 +283,8 @@ impl BuildCommand {
                 production: false,
             },
             own_target: None,
+            own_minify: None,
+            builds_for: None,
             passed_on: Vec::new(),
         };
         let mut bundles = false;
@@ -138,17 +324,31 @@ impl BuildCommand {
         Ok(command)
     }
 
-    /// Everything esbuild is given for one configuration, except where to put
+    /// Everything the tool is given for one configuration, except where to put
     /// the result.
     pub fn arguments(&self, configuration: &WebConfiguration) -> Vec<String> {
         let mut arguments = self.entries.clone();
-        arguments.push("--bundle".into());
+        match self.tool {
+            Tool::Esbuild => arguments.push("--bundle".into()),
+            Tool::Vite => arguments.insert(0, "build".into()),
+        }
         arguments.extend(self.passed_on.iter().cloned());
         arguments.extend(self.varied(configuration));
         arguments
     }
 
     fn varied(&self, configuration: &WebConfiguration) -> Vec<String> {
+        if self.tool == Tool::Vite {
+            let target = match configuration.target {
+                Target::Own => self.own_target.clone(),
+                known => Some(format!("--target={}", known.flag())),
+            };
+            let minify = match configuration.minify == self.configuration.minify {
+                true => self.own_minify.clone(),
+                false => Some(format!("--minify={}", configuration.minify)),
+            };
+            return target.into_iter().chain(minify).collect();
+        }
         let mut flags = configuration.flags();
         if let Some(own) = &self.own_target {
             flags.retain(|flag| !flag.starts_with("--target="));
@@ -168,6 +368,18 @@ impl BuildCommand {
     /// Not tree shaking turned off: that can only make a bundle bigger.
     /// Splitting is only for ES modules, and esbuild refuses it for the rest.
     pub fn matrix(&self) -> WebMatrix {
+        if self.tool == Tool::Vite {
+            let today = self.configuration.target;
+            let mut targets = vec![today];
+            targets.extend(Target::ALL.into_iter().filter(|target| *target != today));
+            return WebMatrix {
+                targets,
+                minify: vec![true],
+                tree_shaking: vec![true],
+                splitting: vec![true],
+                production: vec![true],
+            };
+        }
         let modules = self.passed_on.iter().any(|flag| flag == "--format=esm");
         WebMatrix {
             targets: match self.own_target {
@@ -185,7 +397,19 @@ impl BuildCommand {
     pub fn gives_up(&self, configuration: &WebConfiguration) -> Vec<String> {
         let today = &self.configuration;
         let mut costs = Vec::new();
-        if self.own_target.is_none() && configuration.target > today.target {
+        if today.target == Target::Own
+            && configuration.target != Target::Own
+            && let Some(browsers) = &self.builds_for
+        {
+            costs.push(format!(
+                "It {}. You build for {browsers} now.",
+                configuration.target.audience()
+            ));
+        }
+        if today.target != Target::Own
+            && self.own_target.is_none()
+            && configuration.target > today.target
+        {
             costs.push(format!(
                 "It {}, which is fewer browsers than you build for now.",
                 configuration.target.audience()
@@ -206,17 +430,28 @@ impl BuildCommand {
     }
 }
 
-/// The words after `esbuild` in a script, where it is called directly.
-fn esbuild_in(script: &str) -> std::result::Result<Option<Vec<String>>, String> {
+/// The words after the tool's name in a script, where it is called directly.
+fn tool_in(script: &str) -> std::result::Result<Option<(Tool, Vec<String>)>, String> {
     for words in commands(script)? {
         let mut words = words.into_iter().peekable();
         // `NODE_ENV=production esbuild …`
-        while words.next_if(|word| !word.starts_with('-') && word.contains('=')).is_some() {}
+        let mut set = Vec::new();
+        while let Some(word) = words.next_if(|word| !word.starts_with('-') && word.contains('=')) {
+            set.push(word);
+        }
         if words.next_if(|w| ["npx", "pnpm", "yarn", "bunx"].contains(&w.as_str())).is_some() {
             while words.next_if(|word| word == "exec" || word.starts_with('-')).is_some() {}
         }
-        if words.next().as_deref() == Some("esbuild") {
-            return Ok(Some(words.collect()));
+        match words.next().as_deref() {
+            Some("esbuild") => return Ok(Some((Tool::Esbuild, words.collect()))),
+            Some("vite") if words.next_if_eq("build").is_some() => {
+                // esbuild reads none of these. A Vite project's settings can.
+                if let Some(set) = set.iter().find(|set| *set != "NODE_ENV=production") {
+                    return Err(format!("it sets `{set}`, which may change what is built"));
+                }
+                return Ok(Some((Tool::Vite, words.collect())));
+            }
+            _ => {}
         }
     }
     Ok(None)
@@ -296,6 +531,35 @@ mod tests {
     }
 
     #[test]
+    fn a_vite_build_keeps_its_own_settings_and_varies_the_rest() {
+        let mut command = read(&[
+            ("dev", "vite"),
+            ("build", "tsc -b && vite build app -m staging --outDir ../public --sourcemap"),
+        ])
+        .unwrap();
+        assert_eq!((command.tool, command.entries.as_slice()), (Tool::Vite, &["app".into()][..]));
+        assert_eq!(command.passed_on, ["--mode=staging", "--sourcemap"]);
+        let folder = Path::new("/ours");
+        let said = "binmap:{\"target\":[\"chrome111\"],\"minify\":false,\"lib\":false,\
+                    \"ssr\":false,\"folders\":[\"/ours\"]}";
+        command.learn(said, folder).unwrap();
+
+        // Today's is the script as it is, put somewhere else.
+        let today = command.build(&command.configuration, folder).join(" ");
+        assert_eq!(
+            today,
+            "build app --mode=staging --sourcemap --outDir=/ours --emptyOutDir \
+             --manifest=meta.json --logLevel=warn"
+        );
+        assert!(command.changes(&command.configuration).is_empty());
+        let newer =
+            WebConfiguration { target: Target::Es2022, minify: true, ..command.configuration };
+        assert_eq!(command.changes(&newer), ["--target=es2022", "--minify=true"]);
+        assert!(command.gives_up(&newer)[0].contains("You build for chrome111 now"));
+        assert_eq!(command.matrix().cardinality(), 6);
+    }
+
+    #[test]
     fn a_list_of_browsers_is_kept_and_not_varied() {
         let command = read(&[(
             "build",
@@ -313,8 +577,10 @@ mod tests {
     #[test]
     fn what_cannot_be_read_is_refused_with_the_reason() {
         for (scripts, why) in [
-            (&[("build", "vite build")][..], "no script"),
+            (&[("dev", "vite"), ("preview", "vite preview")][..], "no script"),
             (&[("build", "node esbuild.config.js")], "no script"),
+            (&[("build", "vite build --ssr src/server.ts")], "for a server"),
+            (&[("build", "STAGE=beta vite build")], "sets `STAGE=beta`"),
             (&[("build", "esbuild $ENTRY --bundle")], "asks the shell"),
             (&[("build", "esbuild src/*.ts --bundle")], "asks the shell"),
             (&[("build", "esbuild a.ts")], "does not ask for a bundle"),

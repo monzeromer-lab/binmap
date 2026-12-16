@@ -61,7 +61,7 @@ fn a_configuration_that_fails_to_build_is_kept_with_its_reason() {
     assert_eq!(sweep.failed.len(), 1);
     assert_eq!(sweep.failed[0].0.target, Target::Es2015);
     assert!(sweep.failed[0].1.contains("down-level"), "{}", sweep.failed[0].1);
-    assert!(sweep.summary().contains("did not build"), "{}", sweep.summary());
+    assert!(sweep.summary().contains("of no use"), "{}", sweep.summary());
     assert!(!sweep.measured.is_empty(), "the rest still measured");
 }
 

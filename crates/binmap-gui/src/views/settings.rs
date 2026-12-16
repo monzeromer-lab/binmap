@@ -65,6 +65,7 @@ pub fn worth(ui: &Ui, s: &AppState) -> Div {
     let Some((sweep, m)) = shown(s) else { return div() };
     let gain = match (m.size_delta, m.built) {
         (Some(delta), _) => signed_bytes(delta),
+        (None, false) if sweep.product == Product::Page => "No use".into(),
         (None, false) => "Did not build".into(),
         (None, true) => "Not measured".into(),
     };
@@ -340,6 +341,7 @@ fn table(ui: &Ui, sweep: &SweepSummary, shown: Option<&str>, all: bool) -> Div {
             m.settings.iter().filter(|setting| !shared.contains(setting)).cloned().collect();
         let yours = sweep.product == Product::Page && m.flags.is_empty();
         let (verdict, colour) = match m.rejected_by() {
+            _ if !m.built && sweep.product == Product::Page => ("No use".to_string(), c.bad),
             _ if !m.built => ("Does not build".to_string(), c.bad),
             Some(gate) => (sentence(failed(gate)), c.bad),
             None if sweep.product == Product::Page => ("Builds".into(), c.quiet),
@@ -431,15 +433,24 @@ pub fn checks(ui: &Ui, s: &AppState) -> Div {
                     ("○", format!("could not tell, {reason}"), c.warn)
                 }
             };
-            div()
+            let why = Some(&outcome.detail)
+                .filter(|why| outcome.result == GateResult::Failed && !why.is_empty());
+            let row = div()
                 .flex()
                 .gap(px(12.))
-                .py(px(7.))
-                .border_t_1()
-                .border_color(c.line)
                 .child(div().flex_none().text_color(colour).child(mark))
                 .child(div().flex_none().text_color(c.ink).child(check(outcome.gate)))
-                .child(div().flex().flex_1().justify_end().min_w_0().text_color(colour).child(word))
+                .child(
+                    div().flex().flex_1().justify_end().min_w_0().text_color(colour).child(word),
+                );
+            let why = why.map(|why| {
+                div()
+                    .pl(px(20.))
+                    .mt(px(4.))
+                    .text_color(c.text)
+                    .child(why.lines().take(3).collect::<Vec<_>>().join("\n"))
+            });
+            div().py(px(7.)).border_t_1().border_color(c.line).child(row).children(why)
         }),
     )
 }
@@ -457,7 +468,7 @@ pub fn actions(ui: &Ui, s: &AppState) -> Div {
     if sweep.product == Product::Page {
         let text = |text: String| div().flex_1().min_w_0().text_color(c.quiet).child(text);
         return match (m.built, m.flags.is_empty()) {
-            (false, _) => bar.child(text("esbuild would not build this one.".into())),
+            (false, _) => bar.child(text("This one is no use, for the reason above.".into())),
             (true, true) => bar.child(text("This is what your build script does now.".into())),
             (true, false) => bar
                 .child(primary(ui, "copy", "Copy the flags", Action::CopyPatch(m.id.clone())))
@@ -610,6 +621,7 @@ pub fn words(settings: &[(String, String)]) -> String {
             ("debug", "0" | "false" | "none") => "no debug info".into(),
             ("overflow-checks", "false") => "no overflow checks".into(),
             ("overflow-checks", "true") => "overflow checks".into(),
+            ("target", "your own") => "for the browsers you build for".into(),
             ("target", "esnext") => "for the newest browsers".into(),
             ("target", year) if year.starts_with("es20") => {
                 format!("for browsers since {}", &year[2..])

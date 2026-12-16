@@ -114,7 +114,7 @@ impl WebSweep {
             self.settings.describe()
         );
         if !self.failed.is_empty() {
-            line.push_str(&format!("; {} did not build", self.failed.len()));
+            line.push_str(&format!("; {} of no use", self.failed.len()));
         }
         if let Some(reduction) = self.best_reduction() {
             line.push_str(&format!("; the smallest is {:.1}% under baseline", reduction * 100.0));
@@ -232,13 +232,20 @@ impl WebSweepPlan<'_> {
         configuration: WebConfiguration,
         directory: &Path,
     ) -> Result<Measured> {
-        let attribution = std::fs::read(directory.join("meta.json"))
-            .ok()
-            .and_then(|raw| crate::metafile::attribute(&raw).ok());
+        let said = std::fs::read(directory.join("meta.json")).ok();
+        let attribution = said.as_ref().and_then(|raw| crate::metafile::attribute(raw).ok());
+        // Vite's manifest says less, and does say what is waited for.
+        let listed = match &attribution {
+            Some(_) => None,
+            None => said.as_deref().and_then(crate::vite::first_files),
+        };
         let root = self.root.canonicalize().unwrap_or_else(|_| self.root.to_path_buf());
         let waited_for: Option<Vec<PathBuf>> = attribution.as_ref().map(|attribution| {
             let first = attribution.chunks.iter().filter(|c| c.load.is_on_the_critical_path());
             first.map(|chunk| root.join(&chunk.path)).collect()
+        });
+        let waited_for = waited_for.or_else(|| {
+            Some(listed?.iter().map(|file| directory.join(file)).collect::<Vec<PathBuf>>())
         });
         let mut first = TransferSize { raw: 0, gzip: 0, brotli: 0, settings: self.settings };
         let mut files = Vec::new();
@@ -283,7 +290,9 @@ impl WebSweepPlan<'_> {
         }
 
         // Per-chunk, where the build left a metafile.
-        let initial_load = attribution.map(|attribution| attribution.initial_load_bytes());
+        let initial_load = attribution
+            .map(|attribution| attribution.initial_load_bytes())
+            .or((waited_for.is_some() && first.raw > 0).then_some(first.raw));
 
         Ok(Measured {
             configuration,

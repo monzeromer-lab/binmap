@@ -22,6 +22,8 @@ use serde::{Deserialize, Serialize};
 /// emits less".
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Target {
+    /// What the project's own settings say, where that is not one of these.
+    Own,
     Es2015,
     Es2017,
     Es2020,
@@ -32,6 +34,7 @@ pub enum Target {
 impl Target {
     pub fn flag(self) -> &'static str {
         match self {
+            Target::Own => "own",
             Target::Es2015 => "es2015",
             Target::Es2017 => "es2017",
             Target::Es2020 => "es2020",
@@ -47,6 +50,7 @@ impl Target {
     /// rather than a build setting.
     pub fn audience(self) -> &'static str {
         match self {
+            Target::Own => "works on the browsers your own settings name",
             Target::Es2015 => "works on very old browsers, including IE11-era engines",
             Target::Es2017 => "works on browsers from about 2017 onward",
             Target::Es2020 => "works on browsers from about 2020 onward",
@@ -55,6 +59,7 @@ impl Target {
         }
     }
 
+    /// Every one that can be asked for.
     pub const ALL: [Target; 5] =
         [Target::Es2015, Target::Es2017, Target::Es2020, Target::Es2022, Target::EsNext];
 }
