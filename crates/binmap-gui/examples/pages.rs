@@ -16,9 +16,9 @@ use binmap_gui::testing::{ScriptedEngine, crash, load, replay};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-const PAGES: [&str; 11] = [
-    "summary", "map", "settings", "crash", "replay", "load", "machine", "log", "ask", "keys",
-    "find",
+const PAGES: [&str; 12] = [
+    "summary", "map", "settings", "bundle", "crash", "replay", "load", "machine", "log", "ask",
+    "keys", "find",
 ];
 
 const EVERYTHING: &[Capability] = &[
@@ -72,6 +72,24 @@ fn measured() -> Control {
     Control::new(Arc::new(engine), "app")
 }
 
+/// The settings of a page that webpack builds, whose command is long.
+fn bundle() -> Control {
+    let can = [Capability::SizeAttribution, Capability::ConfigurationSweep];
+    let engine = ScriptedEngine::new()
+        .with_target("web::shop", "bundle", &can)
+        .with_sizes(&[("src/index.js", Owner::Yours, 41_000)])
+        .with_page_sweep_by_hand(
+            "web::shop",
+            "BROWSERSLIST='chrome >= 94, edge >= 94, firefox >= 93, safari >= 16.4, ios_saf >= \
+             16.4' NODE_ENV=production webpack --config webpack/production.js --devtool=source-map",
+        )
+        .finishing();
+    let mut control = Control::new(Arc::new(engine), "shop");
+    control.act(Action::Go(Place::Settings));
+    control.act(Action::Configuration("build-1".into()));
+    control
+}
+
 /// Wait for what the window itself would wait for.
 fn settle(control: &mut Control) {
     for _ in 0..200 {
@@ -81,7 +99,7 @@ fn settle(control: &mut Control) {
 }
 
 fn page(name: &str) -> Control {
-    let mut control = measured();
+    let mut control = if name == "bundle" { bundle() } else { measured() };
     let go = |control: &mut Control, place| drop(control.act(Action::Go(place)));
     match name {
         "map" => go(&mut control, Place::Map),

@@ -199,6 +199,15 @@ impl ScriptedEngine {
         *self.script.lock().expect("a test panicked while scripting") = events;
     }
 
+    /// The same, where the flags of one are not all it takes.
+    pub fn with_page_sweep_by_hand(self, target: &str, command: &str) -> Self {
+        let scripted = self.with_page_sweep(target, 2);
+        for sweep in &mut scripted.held().sweeps {
+            sweep.measured[1].by_hand = Some(command.into());
+        }
+        scripted
+    }
+
     /// Every `start` runs to its end at once.
     pub fn finishing(self) -> Self {
         self.script(vec![started(None), finished("Done.")]);

@@ -1781,9 +1781,7 @@ impl Engine for BinmapEngine {
         self.inner.require_project()?;
         if self.inner.target_by_id(target).is_ok_and(|t| t.capabilities.is_a_page()) {
             return Err(Error::Other(
-                "Binmap does not write to package.json. Add the flags to your build script \
-                 yourself"
-                    .into(),
+                "Binmap does not write to package.json. Change your build script yourself".into(),
             ));
         }
         let (manifest, profile) = self.inner.manifest();

@@ -467,6 +467,14 @@ pub fn actions(ui: &Ui, s: &AppState) -> Div {
 
     if sweep.product == Product::Page {
         let text = |text: String| div().flex_1().min_w_0().text_color(c.quiet).child(text);
+        if let Some(command) = m.by_hand.as_ref().filter(|_| m.built) {
+            return bar
+                .child(primary(ui, "copy", "Copy the command", Action::CopyPatch(m.id.clone())))
+                .child(text(format!(
+                    "Put this in your build script, in place of the one that bundles now. \
+                     Binmap does not. {command}"
+                )));
+        }
         return match (m.built, m.flags.is_empty()) {
             (false, _) => bar.child(text("This one is no use, for the reason above.".into())),
             (true, true) => bar.child(text("This is what your build script does now.".into())),

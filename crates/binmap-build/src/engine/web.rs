@@ -16,7 +16,7 @@ use binmap_core::profile::ProfileReport;
 use binmap_core::traits::Target;
 use binmap_core::worklist::bytes;
 use binmap_core::{Capabilities, Capability};
-use binmap_web::command::BuildCommand;
+use binmap_web::command::{BuildCommand, Environment, Ran};
 use binmap_web::configuration::{Target::Own, WebConfiguration};
 use binmap_web::project::{WebProject, discover};
 use binmap_web::sweep::{WebSweep, WebSweepPlan};
@@ -42,6 +42,8 @@ struct Build {
     configuration: WebConfiguration,
     flags: String,
     gives_up: Vec<String>,
+    #[serde(default)]
+    by_hand: Option<String>,
 }
 
 /// What can be asked about a web project.
@@ -171,17 +173,13 @@ impl Inner {
         let program = command.program(&root)?;
         // Nothing is written there. It is only where the answer is checked for.
         let nowhere = root.join("node_modules").join(".binmap").join("asked");
-        if let Some(question) = command.question(&nowhere) {
+        let mut in_project = |program: &str, arguments: Vec<String>, environment: &Environment| {
             let invocation =
-                ToolInvocation::new("node", question).in_directory(root.display().to_string());
-            let output = self.runner.run(invocation)?;
-            if !output.succeeded() {
-                let said = output.combined();
-                let why = said.lines().find(|line| line.contains("Error")).unwrap_or("").trim();
-                return Err(Error::Other(format!("Vite cannot read its settings here. {why}")));
-            }
-            command.learn(&output.combined(), &nowhere)?;
-        }
+                ToolInvocation::new(program, arguments).in_directory(root.display().to_string());
+            let output = self.runner.run_with_env(invocation, environment)?;
+            Ok(Ran { succeeded: output.succeeded(), said: output.combined() })
+        };
+        command.ask(&nowhere, &mut in_project)?;
 
         let matrix = command.matrix();
         let beside = !matrix.configurations().contains(&command.configuration);
@@ -212,12 +210,7 @@ impl Inner {
             });
             done += 1;
             folders.push(folder.to_path_buf());
-            let arguments = command.build(configuration, folder);
-            let invocation = ToolInvocation::new(program.display().to_string(), arguments)
-                .in_directory(root.display().to_string());
-            let output = self.runner.run(invocation)?;
-            let failure = command.failure(configuration, output.succeeded(), &output.combined());
-            failure.map_or(Ok(()), |why| Err(Error::Other(why)))
+            command.make(&program, configuration, folder, &mut in_project)
         });
         if !config.keep_build_directories {
             for folder in &folders {
@@ -240,6 +233,7 @@ impl Inner {
                 configuration,
                 flags: command.changes(&configuration).join(" "),
                 gives_up: command.gives_up(&configuration),
+                by_hand: command.by_hand(&configuration),
             })
             .collect();
         let summary = sweep.summary();
@@ -462,7 +456,7 @@ impl PageSweep {
                 on_frontier: smallest == Some(configuration),
                 built: built.is_ok(),
                 gives_up: said.map(|build| build.gives_up.clone()).unwrap_or_default(),
-                by_hand: None,
+                by_hand: said.and_then(|build| build.by_hand.clone()),
             }
         };
         let mut measured: Vec<Measurement> = self

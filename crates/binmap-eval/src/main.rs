@@ -1117,7 +1117,7 @@ fn todo(options: &TodoOptions) -> Result<bool, String> {
             for fact in &case.facts {
                 println!("               {} {}", fact.provenance.glyph(), fact.statement);
             }
-            if case.proof == Proof::ByHand
+            if matches!(case.proof, Proof::ByHand | Proof::Untried)
                 && let Subject::Settings { configuration } = &case.subject
                 && let Some(command) = sweeps
                     .iter()
@@ -1902,7 +1902,7 @@ fn web(options: &WebOptions) -> Result<bool, String> {
 /// Drives esbuild by CLI flags into a directory of ours, so the user's config
 /// files and their existing `dist/` are never touched.
 fn web_sweep(options: &WebSweepOptions) -> Result<bool, String> {
-    use binmap_web::command::Tool;
+    use binmap_web::command::{Environment, Ran, Tool};
     use binmap_web::configuration::WebMatrix;
 
     let project = binmap_web::project::discover(&options.root).map_err(|e| e.to_string())?;
@@ -1918,6 +1918,9 @@ fn web_sweep(options: &WebSweepOptions) -> Result<bool, String> {
             own_maps: None,
             builds_for: None,
             passed_on: vec!["--format=esm".into()],
+            environment: Environment::new(),
+            can_check: false,
+            cache: None,
         },
         None => binmap_web::command::BuildCommand::read(&project.scripts)
             .map_err(|error| format!("{error}. Name a file to start from with --entry"))?,
@@ -1925,23 +1928,24 @@ fn web_sweep(options: &WebSweepOptions) -> Result<bool, String> {
     let root = options.root.canonicalize().map_err(|error| error.to_string())?;
     let program = command.program(&root).map_err(|error| error.to_string())?;
     let nowhere = root.join("node_modules/.binmap/asked");
-    if let Some(question) = command.question(&nowhere) {
-        let said = std::process::Command::new("node")
+    let mut in_project = |program: &str, arguments: Vec<String>, environment: &_| {
+        let output = std::process::Command::new(program)
             .current_dir(&root)
-            .args(question)
+            .args(arguments)
+            .envs::<&Environment, _, _>(environment)
             .output()
-            .map_err(|error| format!("could not run node: {error}"))?;
-        if !said.status.success() {
-            return Err(format!(
-                "Vite cannot read its settings here: {}",
-                String::from_utf8_lossy(&said.stderr)
-            ));
-        }
-        let said = String::from_utf8_lossy(&said.stdout);
-        command.learn(&said, &nowhere).map_err(|error| error.to_string())?;
-    }
+            .map_err(|error| {
+                binmap_core::Error::Other(format!("could not run {program}: {error}"))
+            })?;
+        let said = [output.stdout, output.stderr].concat();
+        Ok(Ran {
+            succeeded: output.status.success(),
+            said: String::from_utf8_lossy(&said).into_owned(),
+        })
+    };
+    command.ask(&nowhere, &mut in_project).map_err(|error| error.to_string())?;
     let matrix = match command.tool {
-        Tool::Vite => command.matrix(),
+        Tool::Vite | Tool::Webpack => command.matrix(),
         Tool::Esbuild if options.targets_only => WebMatrix::targets_only(),
         Tool::Esbuild => WebMatrix::default(),
     };
@@ -1964,23 +1968,7 @@ fn web_sweep(options: &WebSweepOptions) -> Result<bool, String> {
 
     let sweep = plan
         .run(|configuration, _, directory| {
-            let output = std::process::Command::new(&program)
-                .current_dir(&root)
-                .args(command.build(configuration, directory))
-                .output()
-                .map_err(|error| {
-                    binmap_core::Error::Other(format!(
-                        "could not run {}: {error}",
-                        program.display()
-                    ))
-                })?;
-            let said = [output.stdout, output.stderr].concat();
-            let failure = command.failure(
-                configuration,
-                output.status.success(),
-                &String::from_utf8_lossy(&said),
-            );
-            failure.map_or(Ok(()), |why| Err(binmap_core::Error::Other(why)))
+            command.make(&program, configuration, directory, &mut in_project)
         })
         .map_err(|e| e.to_string())?;
 

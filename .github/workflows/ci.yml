@@ -423,6 +423,37 @@ jobs:
           awk '/bytes  --sourcemap=true$/ {out=$1} /bytes  your own settings$/ {own=$1}
             END {exit !(out > 0 && out * 3 < own * 2)}' /tmp/maps.out
 
+      # webpack leaves older browsers to Babel, which goes by a browserslist.
+      # Its cache on disk does not notice that those changed.
+      - name: A page that webpack builds
+        run: |
+          (cd corpus/web-webpack && npm ci --ignore-scripts --no-audit --no-fund)
+          ./target/release/binmap-eval sweep corpus/web-webpack | tee /tmp/webpack.out
+          awk '/bytes  your own settings$/ {own=$1}
+            /bytes  BROWSERSLIST=.chrome >= 51/ {old=$1}
+            /bytes  BROWSERSLIST=.chrome >= 94/ {new=$1}
+            END {exit !(new > 0 && new < own && own < old)}' /tmp/webpack.out
+          test ! -e corpus/web-webpack/dist
+          ./target/release/binmap-eval todo corpus/web-webpack | tee /tmp/webpack.todo
+          grep -Eq "run: BROWSERSLIST='chrome >= 94.* webpack --mode production" /tmp/webpack.todo
+          grep -q "delete node_modules/.cache/webpack once" /tmp/webpack.todo
+          # Nothing rewrites the code here, and webpack does not say so.
+          cp corpus/web-webpack/webpack.config.js /tmp/own.config.js
+          echo 'module.exports = { devtool: "inline-source-map" }' \
+            > corpus/web-webpack/webpack.config.js
+          ./target/release/binmap-eval sweep corpus/web-webpack | tee /tmp/plain.out
+          grep -Eq "no use  BROWSERSLIST='chrome >= 51" /tmp/plain.out
+          grep -q "main.js has code newer than es2015" /tmp/plain.out
+          awk '/bytes  --devtool=source-map$/ {out=$1} /bytes  your own settings$/ {own=$1}
+            END {exit !(out > 0 && out * 3 < own * 2)}' /tmp/plain.out
+          echo 'module.exports = [{}, { entry: "./src/late.js" }]' \
+            > corpus/web-webpack/webpack.config.js
+          if ./target/release/binmap-eval sweep corpus/web-webpack 2> /tmp/several.out; then
+            exit 1
+          fi
+          grep -q "several builds at once" /tmp/several.out
+          cp /tmp/own.config.js corpus/web-webpack/webpack.config.js
+
   replay:
     name: Phase 4, following a crash back
     runs-on: ubuntu-latest

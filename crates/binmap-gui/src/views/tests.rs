@@ -183,6 +183,24 @@ fn the_flags_of_a_page_are_copied_and_never_written() {
 }
 
 #[test]
+fn a_page_whose_flags_are_not_enough_is_handed_the_whole_command() {
+    const WHOLE: &str = "BROWSERSLIST='chrome >= 94' webpack --mode production";
+    let can = [Capability::SizeAttribution, Capability::ConfigurationSweep];
+    let engine = ScriptedEngine::new()
+        .with_target("web::shop", "bundle", &can)
+        .with_page_sweep_by_hand("web::shop", WHOLE)
+        .finishing();
+    let mut control = Control::new(Arc::new(engine), "shop");
+    control.act(Action::SetTier(TrustTier::Tune));
+    control.act(Action::Check(Question::Settings));
+    control.act(Action::Go(Place::Settings));
+    control.act(Action::Configuration("build-1".into()));
+    assert_eq!(missing(&control.state), []);
+    let copied = control.act(Action::CopyPatch("build-1".into()));
+    assert!(matches!(&copied, Some(crate::control::Effect::Copy(text)) if text == WHOLE));
+}
+
+#[test]
 fn a_build_cargo_toml_cannot_describe_is_a_command_to_copy() {
     let engine = ScriptedEngine::new()
         .with_target("app::app", "bin", EVERYTHING)

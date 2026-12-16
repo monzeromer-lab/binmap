@@ -406,15 +406,17 @@ impl AppState {
         self.place == Place::Map
     }
 
-    /// The flags that make the shown build of a page, where there are any to
-    /// add.
+    /// What makes the shown build, to be put to use by hand: the whole command
+    /// where flags are not enough, and a page's flags where they are.
     pub fn flags_to_copy(&self) -> Option<(&str, &str)> {
         let sweep = self.sweep().filter(|_| self.shared.is_none())?;
         let id = self.shown_configuration()?;
         let build = sweep.measured.iter().find(|m| m.id == id)?;
         let text = match sweep.product {
-            Product::Page => Some(&build.flags).filter(|flags| !flags.is_empty()),
-            Product::Program => build.by_hand.as_ref(),
+            Product::Page if build.by_hand.is_none() => {
+                Some(&build.flags).filter(|flags| !flags.is_empty())
+            }
+            _ => build.by_hand.as_ref(),
         };
         text.filter(|_| build.built).map(|text| (id, text.as_str()))
     }

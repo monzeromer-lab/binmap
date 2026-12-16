@@ -204,8 +204,10 @@ impl AppState {
                 add(label, Action::Propose(id.to_string()));
             }
             let page = h.sweep.as_ref().is_some_and(|sweep| sweep.product == Product::Page);
-            if let Some((id, _)) = self.flags_to_copy() {
-                let what = if page { "Copy the flags" } else { "Copy the command" };
+            if let Some((id, text)) = self.flags_to_copy() {
+                let flags = h.sweep.iter().flat_map(|sweep| &sweep.measured);
+                let flags = flags.filter(|build| build.id == id).any(|build| build.flags == text);
+                let what = if page && flags { "Copy the flags" } else { "Copy the command" };
                 add(what.into(), Action::CopyPatch(id.to_string()));
             } else if let Some(id) =
                 self.shown_configuration().filter(|_| !page && self.shared.is_none())

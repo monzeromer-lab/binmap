@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 pub enum Tool {
     Esbuild,
     Vite,
+    Webpack,
 }
 
 impl Tool {
@@ -25,6 +26,7 @@ impl Tool {
         match self {
             Tool::Esbuild => "esbuild",
             Tool::Vite => "vite",
+            Tool::Webpack => "webpack",
         }
     }
 }
@@ -48,9 +50,28 @@ pub struct BuildCommand {
     pub own_maps: Option<String>,
     /// The browsers it comes to, where the tool was asked.
     pub builds_for: Option<String>,
-    /// Every other flag, passed to each build unchanged.
+    /// Every other flag, passed to each build unchanged. For webpack, all the
+    /// words it is given: of a setting said twice it takes the last.
     pub passed_on: Vec<String>,
+    /// What the script sets for the tool to find. Only webpack's is kept.
+    pub environment: Environment,
+    /// Whether a build for older browsers can be checked to be one.
+    pub can_check: bool,
+    /// The folder of a cache that does not notice a change of browsers.
+    pub cache: Option<String>,
 }
+
+/// Names and values of environment variables.
+pub type Environment = BTreeMap<String, String>;
+
+/// How something that was run ended, and all it said.
+pub struct Ran {
+    pub succeeded: bool,
+    pub said: String,
+}
+
+/// Runs a program in the project, with these arguments and this environment.
+pub type Run<'a> = &'a mut dyn FnMut(&str, Vec<String>, &Environment) -> Result<Ran>;
 
 /// Flags that say where the output goes or how the tool behaves. Ours go
 /// somewhere else.
@@ -72,12 +93,12 @@ const NOT_PASSED_ON: [&str; 12] = [
 impl BuildCommand {
     /// The build script in `scripts`, or why there is none to be had.
     pub fn read(scripts: &BTreeMap<String, String>) -> Result<Self> {
-        let mut found: Vec<(&String, (Tool, Vec<String>))> = Vec::new();
+        let mut found: Vec<(&String, Call)> = Vec::new();
         let mut unreadable = None;
         for (name, script) in scripts {
             let named = |name| script.split_whitespace().any(|word| word == name);
             // `vite` alone is the server it has for development.
-            if !named("esbuild") && !(named("vite") && named("build")) {
+            if !named("esbuild") && !named("webpack") && !(named("vite") && named("build")) {
                 continue;
             }
             match tool_in(script) {
@@ -89,7 +110,7 @@ impl BuildCommand {
         // `serve` and `watch` scripts call the same tool. `build` is what
         // everyone calls the one that ships.
         let at = found.iter().position(|(name, _)| *name == "build");
-        let (name, (tool, words)) = match (at, found.len(), unreadable) {
+        let (name, Call { tool, words, environment }) = match (at, found.len(), unreadable) {
             (Some(at), ..) => found.swap_remove(at),
             (None, _, Some((name, why))) => {
                 return Err(Error::Other(format!("the script `{name}` cannot be read: {why}")));
@@ -97,8 +118,8 @@ impl BuildCommand {
             (None, 1, None) => found.swap_remove(0),
             (None, 0, None) => {
                 return Err(Error::Other(
-                    "no script in package.json runs esbuild or `vite build` directly, and those \
-                     are the only builds whose settings Binmap can vary"
+                    "no script in package.json runs esbuild, webpack or `vite build` directly, \
+                     and those are the only builds whose settings Binmap can vary"
                         .into(),
                 ));
             }
@@ -113,6 +134,28 @@ impl BuildCommand {
         match tool {
             Tool::Esbuild => Self::from_esbuild(name, &words),
             Tool::Vite => Self::from_vite(name, &words),
+            Tool::Webpack => Ok(Self {
+                script: name.to_string(),
+                tool,
+                entries: Vec::new(),
+                // Until webpack is asked.
+                configuration: WebConfiguration {
+                    target: Target::Own,
+                    minify: true,
+                    tree_shaking: true,
+                    splitting: true,
+                    production: true,
+                    maps_inside: false,
+                },
+                own_target: None,
+                own_minify: None,
+                own_maps: None,
+                builds_for: None,
+                passed_on: words,
+                environment,
+                can_check: false,
+                cache: None,
+            }),
         }
     }
 
@@ -149,6 +192,9 @@ impl BuildCommand {
             own_maps: None,
             builds_for: None,
             passed_on: Vec::new(),
+            environment: Environment::new(),
+            can_check: false,
+            cache: None,
         };
         let mut words = words.iter().peekable();
         while let Some(word) = words.next() {
@@ -202,9 +248,69 @@ impl BuildCommand {
         Ok(command)
     }
 
-    /// What to run to learn what the project's settings come to, where they
-    /// are not all in the script. `node` is given these.
-    pub fn question(&self, folder: &Path) -> Option<Vec<String>> {
+    /// Have the tool say what the project's settings come to, where they are
+    /// not all in the script. Nothing is built.
+    pub fn ask(&mut self, folder: &Path, run: Run) -> Result<()> {
+        let Some(question) = self.question(folder) else { return Ok(()) };
+        let ran = run("node", question, &self.environment)?;
+        if !ran.succeeded {
+            let why = ran.said.lines().find(|line| line.contains("Error")).unwrap_or("").trim();
+            let name = self.tool.name();
+            return Err(Error::Other(format!("{name} cannot read its settings here. {why}")));
+        }
+        self.learn(&ran.said, folder)
+    }
+
+    /// Build one configuration into `folder`, or say why it is no use.
+    pub fn make(
+        &self,
+        program: &Path,
+        configuration: &WebConfiguration,
+        folder: &Path,
+        run: Run,
+    ) -> Result<()> {
+        let environment = self.surroundings(configuration);
+        let ran =
+            run(&program.display().to_string(), self.build(configuration, folder), &environment)?;
+        if self.tool == Tool::Webpack {
+            let report = std::fs::read(folder.join("meta.json")).unwrap_or_default();
+            if !ran.succeeded
+                && let Some(why) = crate::webpack::first_error(&report)
+            {
+                return Err(Error::Other(why));
+            }
+            let changed = configuration.target != self.configuration.target;
+            if ran.succeeded
+                && changed
+                && let Some(check) = crate::webpack::check(configuration.target, folder)
+            {
+                let read = run("node", check, &self.environment)?;
+                if !read.succeeded {
+                    let why = crate::webpack::broken_promise(configuration.target, &read.said);
+                    return Err(Error::Other(why));
+                }
+            }
+        }
+        let failure = self.failure(configuration, ran.succeeded, &ran.said);
+        failure.map_or(Ok(()), |why| Err(Error::Other(why)))
+    }
+
+    /// The environment one configuration is built in.
+    fn surroundings(&self, configuration: &WebConfiguration) -> Environment {
+        let mut all = self.environment.clone();
+        if self.tool == Tool::Webpack {
+            let browsers = crate::webpack::browsers(configuration.target);
+            all.extend(browsers.map(|browsers| ("BROWSERSLIST".into(), browsers.into())));
+            // Babel goes by this one and not by webpack's mode.
+            if configuration.production && !self.configuration.production {
+                all.entry("NODE_ENV".into()).and_modify(|mode| *mode = "production".into());
+            }
+        }
+        all
+    }
+
+    /// What `node` is given to ask with.
+    fn question(&self, folder: &Path) -> Option<Vec<String>> {
         let known = Some(self.configuration.target).filter(|target| *target != Target::Own);
         let known = known.map(|target| format!("--target={}", target.flag()));
         let flags: Vec<String> = [&self.own_target, &known, &self.own_minify]
@@ -214,11 +320,30 @@ impl BuildCommand {
             .cloned()
             .collect();
         let root = self.entries.first().map(String::as_str);
-        (self.tool == Tool::Vite).then(|| crate::vite::question(root, &flags, folder))
+        match self.tool {
+            Tool::Esbuild => None,
+            Tool::Vite => Some(crate::vite::question(root, &flags, folder)),
+            Tool::Webpack => {
+                let mut words = self.build(&self.configuration, folder);
+                // Whether the project keeps a cache is part of the answer.
+                words.retain(|word| word != "--no-cache" || self.passed_on.contains(word));
+                Some(crate::webpack::question(&words))
+            }
+        }
     }
 
     /// Take in the answer.
-    pub fn learn(&mut self, said: &str, folder: &Path) -> Result<()> {
+    fn learn(&mut self, said: &str, folder: &Path) -> Result<()> {
+        if self.tool == Tool::Webpack {
+            let today = crate::webpack::answer(said, folder)?;
+            self.configuration.production = today.production;
+            self.configuration.minify = today.minify;
+            self.configuration.maps_inside = today.maps_inside;
+            self.can_check = today.can_check;
+            self.cache = today.cache;
+            self.builds_for = Some(today.builds_for);
+            return Ok(());
+        }
         let today = crate::vite::answer(said, folder)?;
         self.configuration.target = today.target;
         self.configuration.minify = today.minify;
@@ -257,6 +382,15 @@ impl BuildCommand {
                 "--emptyOutDir".into(),
                 "--manifest=meta.json".into(),
                 "--logLevel=warn".into(),
+            ],
+            Tool::Webpack => vec![
+                format!("--output-path={folder}"),
+                format!("--json={folder}/meta.json"),
+                // The project's own may leave out what is read.
+                "--stats=normal".into(),
+                // One on disk does not know that the browsers changed, and
+                // answers with what it made for the last ones.
+                "--no-cache".into(),
             ],
         });
         arguments
@@ -300,6 +434,9 @@ impl BuildCommand {
             own_maps: None,
             builds_for: None,
             passed_on: Vec::new(),
+            environment: Environment::new(),
+            can_check: false,
+            cache: None,
         };
         let mut bundles = false;
         let mut mode = None;
@@ -349,6 +486,7 @@ impl BuildCommand {
         match self.tool {
             Tool::Esbuild => arguments.push("--bundle".into()),
             Tool::Vite => arguments.insert(0, "build".into()),
+            Tool::Webpack => {}
         }
         arguments.extend(self.passed_on.iter().cloned());
         arguments.extend(self.varied(configuration));
@@ -367,6 +505,18 @@ impl BuildCommand {
             };
             let maps = self.maps(configuration, "--sourcemap=true");
             return target.into_iter().chain(minify).chain(maps).collect();
+        }
+        if self.tool == Tool::Webpack {
+            let today = &self.configuration;
+            let mut flags = Vec::new();
+            if configuration.production && !today.production {
+                flags.push("--mode=production".into());
+            }
+            if configuration.minify && !today.minify {
+                flags.push("--optimization-minimize".into());
+            }
+            flags.extend(self.maps(configuration, "--devtool=source-map"));
+            return flags;
         }
         let mut flags = configuration.flags();
         if let Some(own) = &self.own_target {
@@ -389,7 +539,27 @@ impl BuildCommand {
     /// The flags that turn the project's command into this one.
     pub fn changes(&self, configuration: &WebConfiguration) -> Vec<String> {
         let today = self.varied(&self.configuration);
-        self.varied(configuration).into_iter().filter(|flag| !today.contains(flag)).collect()
+        let set = self.surroundings(configuration).into_iter();
+        let set = set.filter(|(name, value)| self.environment.get(name) != Some(value));
+        let set = set.map(|(name, value)| format!("{name}={}", quoted(&value)));
+        set.chain(self.varied(configuration).into_iter().filter(|flag| !today.contains(flag)))
+            .collect()
+    }
+
+    /// The whole command that makes a configuration, where its flags are not
+    /// all of it. What webpack finds in the environment has to come before its
+    /// name.
+    pub fn by_hand(&self, configuration: &WebConfiguration) -> Option<String> {
+        if self.tool != Tool::Webpack || self.changes(configuration).is_empty() {
+            return None;
+        }
+        let set = self.surroundings(configuration).into_iter();
+        let set = set.map(|(name, value)| format!("{name}={}", quoted(&value)));
+        let words = self.arguments(configuration);
+        let words = words.iter().map(|word| quoted(word));
+        let whole: Vec<String> =
+            set.chain(std::iter::once(self.tool.name().to_string())).chain(words).collect();
+        Some(whole.join(" "))
     }
 
     /// What is worth building for this project.
@@ -401,6 +571,20 @@ impl BuildCommand {
             true => vec![true, false],
             false => vec![false],
         };
+        if self.tool == Tool::Webpack {
+            let mut targets = vec![Target::Own];
+            targets.extend(self.can_check.then_some(Target::ALL).into_iter().flatten());
+            return WebMatrix {
+                targets,
+                minify: vec![true],
+                tree_shaking: vec![true],
+                splitting: vec![true],
+                production: vec![true],
+                // A development build has them inside, and one to ship does not
+                // for being asked to be one.
+                maps_inside: if self.configuration.production { maps_inside } else { vec![false] },
+            };
+        }
         if self.tool == Tool::Vite {
             let today = self.configuration.target;
             let mut targets = vec![today];
@@ -450,6 +634,14 @@ impl BuildCommand {
                 configuration.target.audience()
             ));
         }
+        if configuration.target != today.target
+            && let Some(cache) = &self.cache
+        {
+            costs.push(format!(
+                "webpack's cache does not notice other browsers, so delete {cache} once or you \
+                 get the old build."
+            ));
+        }
         if configuration.splitting && !today.splitting {
             costs.push(
                 "What is loaded later needs a request of its own when it is first used.".into(),
@@ -471,8 +663,25 @@ impl BuildCommand {
     }
 }
 
-/// The words after the tool's name in a script, where it is called directly.
-fn tool_in(script: &str) -> std::result::Result<Option<(Tool, Vec<String>)>, String> {
+/// A word as a shell has to be given it.
+fn quoted(word: &str) -> String {
+    let plain = |letter: char| letter.is_ascii_alphanumeric() || "-_./:=,@%+".contains(letter);
+    match !word.is_empty() && word.chars().all(plain) {
+        true => word.to_string(),
+        false => format!("'{}'", word.replace('\'', r"'\''")),
+    }
+}
+
+/// A bundler, as a script calls it.
+struct Call {
+    tool: Tool,
+    /// What comes after its name.
+    words: Vec<String>,
+    environment: Environment,
+}
+
+/// The call in a script, where there is a direct one.
+fn tool_in(script: &str) -> std::result::Result<Option<Call>, String> {
     for words in commands(script)? {
         let mut words = words.into_iter().peekable();
         // `NODE_ENV=production esbuild …`
@@ -480,17 +689,57 @@ fn tool_in(script: &str) -> std::result::Result<Option<(Tool, Vec<String>)>, Str
         while let Some(word) = words.next_if(|word| !word.starts_with('-') && word.contains('=')) {
             set.push(word);
         }
-        if words.next_if(|w| ["npx", "pnpm", "yarn", "bunx"].contains(&w.as_str())).is_some() {
-            while words.next_if(|word| word == "exec" || word.starts_with('-')).is_some() {}
+        let runs = |words: &mut std::iter::Peekable<std::vec::IntoIter<String>>| {
+            let runners = ["npx", "pnpm", "yarn", "bunx"];
+            if words.next_if(|word| runners.contains(&word.as_str())).is_some() {
+                while words.next_if(|word| word == "exec" || word.starts_with('-')).is_some() {}
+            }
+        };
+        runs(&mut words);
+        // The same as setting them first, for Windows too.
+        if words.next_if_eq("cross-env").is_some() {
+            while let Some(word) = words.next_if(|word| word.contains('=')) {
+                set.push(word);
+            }
+            runs(&mut words);
         }
+        let call =
+            |tool, words: Vec<String>, environment| Ok(Some(Call { tool, words, environment }));
         match words.next().as_deref() {
-            Some("esbuild") => return Ok(Some((Tool::Esbuild, words.collect()))),
+            Some("esbuild") => return call(Tool::Esbuild, words.collect(), Environment::new()),
+            Some("webpack") => {
+                let words: Vec<String> = words.collect();
+                // What it has besides building, and building for ever.
+                const OTHER: [&str; 12] = [
+                    "serve",
+                    "server",
+                    "s",
+                    "watch",
+                    "w",
+                    "info",
+                    "i",
+                    "configtest",
+                    "t",
+                    "help",
+                    "--watch",
+                    "-w",
+                ];
+                let first = words.first().map(String::as_str);
+                if first.is_some_and(|first| OTHER.contains(&first))
+                    || words.iter().any(|word| word == "--watch" || word == "-w")
+                {
+                    continue;
+                }
+                let set = set.iter().filter_map(|set| set.split_once('='));
+                let set = set.map(|(name, value)| (name.to_string(), value.to_string())).collect();
+                return call(Tool::Webpack, words, set);
+            }
             Some("vite") if words.next_if_eq("build").is_some() => {
                 // esbuild reads none of these. A Vite project's settings can.
                 if let Some(set) = set.iter().find(|set| *set != "NODE_ENV=production") {
                     return Err(format!("it sets `{set}`, which may change what is built"));
                 }
-                return Ok(Some((Tool::Vite, words.collect())));
+                return call(Tool::Vite, words.collect(), Environment::new());
             }
             _ => {}
         }
@@ -656,5 +905,68 @@ mod tests {
             let error = read(scripts).expect_err(why).to_string();
             assert!(error.contains(why), "{error}");
         }
+    }
+
+    #[test]
+    fn a_webpack_build_is_given_all_its_script_says_and_then_what_is_varied() {
+        let mut command = read(&[
+            ("start", "webpack serve"),
+            ("dev", "webpack --watch"),
+            ("ship", "cross-env NODE_ENV=development API=/v2 npx webpack -c own.js --env a b"),
+        ])
+        .unwrap();
+        assert_eq!((command.tool, command.script.as_str()), (Tool::Webpack, "ship"));
+        assert_eq!(command.passed_on, ["-c", "own.js", "--env", "a", "b"]);
+        assert_eq!(command.environment["API"], "/v2");
+        let folder = Path::new("/ours");
+        let said = "binmap:{\"version\":\"5.1.0\",\"mode\":\"development\",\"devtool\":\"eval\",\
+                    \"path\":\"/ours\",\"minimize\":false,\"parser\":true,\"cache\":\"kept\"}";
+        let mut asked = Vec::new();
+        command
+            .ask(folder, &mut |program, given, environment| {
+                assert!(!given.concat().contains("--no-cache"), "{given:?}");
+                asked.push((program.to_string(), environment.clone()));
+                Ok(Ran { succeeded: true, said: said.into() })
+            })
+            .unwrap();
+        assert_eq!(asked[0].0, "node");
+        assert_eq!(asked[0].1["NODE_ENV"], "development");
+
+        let today = command.build(&command.configuration, folder).join(" ");
+        assert_eq!(
+            today,
+            "-c own.js --env a b --output-path=/ours --json=/ours/meta.json --stats=normal \
+             --no-cache"
+        );
+        assert!(command.changes(&command.configuration).is_empty());
+        let tried = command.matrix().configurations();
+        assert_eq!(tried.len(), 6);
+        assert_eq!(
+            command.changes(&tried[0]),
+            [
+                "NODE_ENV=production",
+                "--mode=production",
+                "--optimization-minimize",
+                "--devtool=source-map"
+            ]
+        );
+        assert!(command.changes(&tried[3])[0].starts_with("BROWSERSLIST='chrome >= 80, "));
+        assert!(command.gives_up(&tried[3])[0].contains("the browsers your tools assume"));
+        assert!(command.gives_up(&tried[3])[1].contains("delete kept once"));
+        assert!(!command.gives_up(&tried[0]).concat().contains("delete kept"));
+        // All of it is to be pasted, and reads back as what was meant.
+        let whole = command.by_hand(&tried[0]).unwrap();
+        assert_eq!(
+            whole,
+            "API=/v2 NODE_ENV=production webpack -c own.js --env a b --mode=production \
+             --optimization-minimize --devtool=source-map"
+        );
+        let browsers = command.by_hand(&tried[3]).unwrap();
+        let again = read(&[("build", &browsers)]).unwrap();
+        assert!(again.environment["BROWSERSLIST"].starts_with("chrome >= 80, edge"));
+        assert_eq!(command.by_hand(&command.configuration), None);
+        // What it makes for older browsers could not be checked.
+        command.can_check = false;
+        assert_eq!(command.matrix().cardinality(), 1);
     }
 }

@@ -90,15 +90,20 @@ The plan asks for these and they are not here.
 - **C#.** Two readers exist, for the ILC dependency graph and for a build
   log's trim and AOT warnings. There is no sweep, no size attribution, no crash
   or speed analysis, and nothing of it in the application.
-- **Web builds by anything but esbuild and Vite.** Sizes are read from an
-  esbuild metafile or from source maps, whoever wrote them. Trying other
-  settings needs a build script that calls esbuild or `vite build`; one that
-  calls webpack is not offered it, and nor is a framework whose plugin puts the
-  build where it likes. For Vite the target, minifying and a source map written
-  into the file are tried, and nothing else its settings file can say. A
-  browserslist is not tried: neither tool reads one, and the target is what
-  stands in for it. Something a project adds that does read one, such as
-  Autoprefixer, goes on using the project's own.
+- **Web builds by anything but esbuild, Vite and webpack.** Sizes are read from
+  an esbuild metafile or from source maps, whoever wrote them. Trying other
+  settings needs a build script that calls one of the three directly; a
+  framework whose plugin puts the build where it likes is refused. For Vite the
+  target, minifying and a source map written into the file are tried, and
+  nothing else its settings file can say. For webpack (5 and later, one build
+  and not several) it is the browsers, given as a browserslist because that is
+  what Babel and the like go by, a source map written into the file, and
+  production mode where the script asks for development. A build webpack makes
+  for older browsers is read back, and is no use if it has code they cannot
+  read. What is read is the syntax: a function those browsers lack, which needs
+  a polyfill, is not noticed. Vite and esbuild read no browserslist, so
+  something a project adds that does, such as Autoprefixer, goes on using the
+  project's own.
 - **Writing a change for you.** A change to the source that somebody else wrote
   can be tried: `binmap-eval patch <project> <change.diff>` builds and tests a
   copy without it and with it, and says what it did to the size, and to the

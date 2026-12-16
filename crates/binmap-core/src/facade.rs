@@ -141,7 +141,8 @@ pub struct Measurement {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub gives_up: Vec<String>,
     /// The command that makes this build, where a profile cannot say all of it
-    /// and so there is nothing to write into Cargo.toml.
+    /// and so there is nothing to write into Cargo.toml. For a page, where its
+    /// flags cannot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by_hand: Option<String>,
 }

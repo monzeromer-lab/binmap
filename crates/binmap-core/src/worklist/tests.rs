@@ -421,3 +421,22 @@ fn a_build_of_no_use_is_not_said_to_do_anything() {
     sweep.measured[0].gives_up = vec!["It works on very old browsers.".into()];
     assert!(!cost_of(&sweep, &sweep.measured[0]).contains("works on"));
 }
+
+#[test]
+fn visitors_are_not_given_up_for_next_to_nothing() {
+    let mut sweep = sweep(vec![
+        built("fewer-browsers", 159_000, GateResult::Passed),
+        built("same-browsers", 160_000, GateResult::Passed),
+    ]);
+    sweep.product = Product::Page;
+    sweep.baseline_bytes = Some(1_000_000);
+    for build in &mut sweep.measured {
+        build.gives_up = vec!["Source maps become files of their own.".into()];
+    }
+    sweep.measured[0].gives_up.push("It works on fewer browsers.".into());
+    let found = |sweep: &SweepSummary| settings(sweep, None)[0].id.clone();
+    assert_eq!(found(&sweep), "settings-same-browsers");
+    // For enough of a difference it is worth asking.
+    sweep.measured[0].size_bytes = Some(60_000);
+    assert_eq!(found(&sweep), "settings-fewer-browsers");
+}

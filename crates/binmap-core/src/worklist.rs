@@ -641,7 +641,22 @@ fn settings(sweep: &SweepSummary, applied: Option<&str>) -> Vec<Case> {
             saved as f64 >= whole * WORTH_REBUILDING_SHARE
         }
     };
-    let best = smallest(true).filter(worth_it);
+    // What a page's settings give up is mostly visitors. Nobody should be told
+    // to lose some for what is too little to rebuild for.
+    let nearly = |least: &Measurement| {
+        let slack = sweep.baseline_bytes.unwrap_or(0) as f64 * WORTH_REBUILDING_SHARE;
+        let limit = least.size_bytes.unwrap_or(0) as f64 + slack;
+        sweep
+            .measured
+            .iter()
+            .filter(|m| m.built && m.passed() && m.size_delta.is_some_and(|delta| delta < 0))
+            .filter(|m| m.size_bytes.is_some_and(|size| (size as f64) < limit))
+            .min_by_key(|m| (m.gives_up.len(), m.size_bytes))
+    };
+    let best = smallest(true).filter(worth_it).and_then(|least| match sweep.product {
+        Product::Program => Some(least),
+        Product::Page => nearly(least).filter(worth_it).or(Some(least)),
+    });
     let proof = match sweep.product {
         Product::Program if best.is_some_and(|m| m.by_hand.is_some()) => Proof::ByHand,
         Product::Program => Proof::Proven,

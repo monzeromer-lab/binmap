@@ -234,10 +234,13 @@ impl WebSweepPlan<'_> {
     ) -> Result<Measured> {
         let said = std::fs::read(directory.join("meta.json")).ok();
         let attribution = said.as_ref().and_then(|raw| crate::metafile::attribute(raw).ok());
-        // Vite's manifest says less, and does say what is waited for.
+        // Vite's manifest and webpack's report say less, and do say what is
+        // waited for.
         let listed = match &attribution {
             Some(_) => None,
-            None => said.as_deref().and_then(crate::vite::first_files),
+            None => said.as_deref().and_then(|said| {
+                crate::vite::first_files(said).or_else(|| crate::webpack::first_files(said))
+            }),
         };
         let root = self.root.canonicalize().unwrap_or_else(|_| self.root.to_path_buf());
         let waited_for: Option<Vec<PathBuf>> = attribution.as_ref().map(|attribution| {

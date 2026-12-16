@@ -25,6 +25,7 @@ pub mod sweep;
 pub mod tier;
 pub mod v8;
 pub mod vite;
+pub mod webpack;
 
 pub use size::{CompressionSettings, Ranking, TransferSize, measure, rank};
 pub use tier::{Detection, Tier};
