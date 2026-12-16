@@ -309,10 +309,6 @@ fn artifact_from_messages(stdout: &str, target_name: &str) -> Option<PathBuf> {
     found
 }
 
-fn count_warnings(stderr: &str) -> usize {
-    stderr.lines().filter(|line| line.trim_start().starts_with("warning:")).count()
-}
-
 impl BuildSystem for CargoBuildSystem {
     fn targets(&self, root: &Path) -> Result<Vec<Target>> {
         crate::project::discover(&self.runner, root).map(|(_, targets)| targets)
@@ -372,7 +368,7 @@ impl BuildSystem for CargoBuildSystem {
             artifact,
             succeeded: output.succeeded(),
             duration: output.duration,
-            warnings: count_warnings(&output.stderr),
+            warnings: binmap_verify::count_warnings(&output.stderr),
             evidence: output.evidence,
         })
     }

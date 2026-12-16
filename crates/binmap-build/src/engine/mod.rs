@@ -11,6 +11,7 @@
 mod kept;
 mod load;
 pub mod manifest;
+pub mod patch;
 mod profile;
 mod replay;
 mod shared;
@@ -858,47 +859,7 @@ impl Inner {
         let keep_build_directories =
             self.config.read().expect("config poisoned").keep_build_directories;
 
-        // Give the harness a sanitizer if the machine has one. Without this,
-        // MiriClean reported "no sanitizer is available" on machines that had
-        // just been probed and found one.
-        let mut gates = self.gates.clone();
-        let declared = self.config.read().expect("config poisoned").test_command.clone();
-        if let Some(test) = &declared {
-            gates = gates.testing_with(binmap_core::evidence::ToolInvocation::new(
-                test.program.clone(),
-                test.arguments.clone(),
-            ));
-        }
-        if gates.miri.is_none() && self.runner.is_available("cargo-miri") {
-            gates = gates.sanitizing_with(binmap_core::evidence::ToolInvocation::new(
-                "cargo",
-                ["miri", "test", "--quiet"],
-            ));
-        }
-
-        // And tell it whether there is any unsafe to check. Nothing set this,
-        // so MiriClean reported "the change does not touch unsafe" for every
-        // project including ones full of it — and the FFI caveat, the sentence
-        // §6 says the interface must show, could never appear.
-        let root = self.config.read().expect("config poisoned").root.clone();
-        let unsafety = crate::unsafety::Unsafety::scan(&root);
-        gates = gates.with_substantial_ffi(unsafety.foreign_calls);
-
-        // A cross-compiled project's tests are built for a machine that is not
-        // this one, so `cargo test` compiles them and then cannot run them.
-        // Reporting that as a failing suite condemned every configuration of a
-        // perfectly healthy crate — corpus/wasm swept ninety-six and passed
-        // none of them.
-        if declared.is_none()
-            && let Some(target) = crate::project::default_target(&root)
-            && !self.builder.host().is_some_and(|host| host == target)
-        {
-            gates = gates.without_tests(format!(
-                "this project builds for {target}, so its tests cannot run on this machine. \
-                 Declare a test command in binmap.toml if you have a runner for it."
-            ));
-        }
-
+        let (gates, unsafety) = self.gates_here();
         let touches_unsafe = unsafety.present;
         let sweep = Sweep {
             builder: &self.builder,
@@ -940,6 +901,52 @@ impl Inner {
                 events.emit(ended.unwrap_or(EngineEvent::Finished { run, summary: String::new() }));
             }
         }
+    }
+
+    /// The gates as this project and this machine have them, and what its
+    /// sources say about `unsafe`.
+    fn gates_here(&self) -> (GatePlan, crate::unsafety::Unsafety) {
+        // Give the harness a sanitizer if the machine has one. Without this,
+        // MiriClean reported "no sanitizer is available" on machines that had
+        // just been probed and found one.
+        let mut gates = self.gates.clone();
+        let declared = self.config.read().expect("config poisoned").test_command.clone();
+        if let Some(test) = &declared {
+            gates = gates.testing_with(binmap_core::evidence::ToolInvocation::new(
+                test.program.clone(),
+                test.arguments.clone(),
+            ));
+        }
+        if gates.miri.is_none() && self.runner.is_available("cargo-miri") {
+            gates = gates.sanitizing_with(binmap_core::evidence::ToolInvocation::new(
+                "cargo",
+                ["miri", "test", "--quiet"],
+            ));
+        }
+
+        // And tell it whether there is any unsafe to check. Nothing set this,
+        // so MiriClean reported "the change does not touch unsafe" for every
+        // project including ones full of it — and the FFI caveat, the sentence
+        // §6 says the interface must show, could never appear.
+        let root = self.config.read().expect("config poisoned").root.clone();
+        let unsafety = crate::unsafety::Unsafety::scan(&root);
+        gates = gates.with_substantial_ffi(unsafety.foreign_calls);
+
+        // A cross-compiled project's tests are built for a machine that is not
+        // this one, so `cargo test` compiles them and then cannot run them.
+        // Reporting that as a failing suite condemned every configuration of a
+        // perfectly healthy crate — corpus/wasm swept ninety-six and passed
+        // none of them.
+        if declared.is_none()
+            && let Some(target) = crate::project::default_target(&root)
+            && !self.builder.host().is_some_and(|host| host == target)
+        {
+            gates = gates.without_tests(format!(
+                "this project builds for {target}, so its tests cannot run on this machine. \
+                 Declare a test command in binmap.toml if you have a runner for it."
+            ));
+        }
+        (gates, unsafety)
     }
 
     /// What the environment probe learned about the working tree.

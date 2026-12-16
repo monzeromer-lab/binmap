@@ -42,6 +42,15 @@ impl Unsafety {
         walk(root, 0, &mut found);
         found
     }
+
+    /// Scan these files alone, for a change that says which it touches.
+    pub fn in_files<'a>(files: impl IntoIterator<Item = &'a Path>) -> Self {
+        let mut found = Unsafety::default();
+        for file in files {
+            read(file, &mut found);
+        }
+        found
+    }
 }
 
 /// Directories whose contents are not the project's own source.
@@ -68,18 +77,22 @@ fn walk(directory: &Path, depth: usize, found: &mut Unsafety) {
             continue;
         }
 
-        if path.extension().is_none_or(|extension| extension != "rs") {
-            continue;
-        }
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        read(&path, found);
+    }
+}
 
-        if mentions_unsafe(&text) {
-            found.present = true;
-            found.files += 1;
-        }
-        if mentions_foreign_calls(&text) {
-            found.foreign_calls = true;
-        }
+fn read(path: &Path, found: &mut Unsafety) {
+    if path.extension().is_none_or(|extension| extension != "rs") {
+        return;
+    }
+    let Ok(text) = std::fs::read_to_string(path) else { return };
+
+    if mentions_unsafe(&text) {
+        found.present = true;
+        found.files += 1;
+    }
+    if mentions_foreign_calls(&text) {
+        found.foreign_calls = true;
     }
 }
 

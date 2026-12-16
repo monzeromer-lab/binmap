@@ -1,0 +1,11 @@
+--- a/corpus/stress/src/lib.rs
++++ b/corpus/stress/src/lib.rs
+@@ -97,7 +97,7 @@
+         for item in &self.seen {
+             unique.insert(item.clone(), ());
+         }
+-        unique.into_keys().collect()
++        unique.into_keys().rev().collect()
+     }
+ 
+     /// Formatting machinery, reached from every instantiation. This is the

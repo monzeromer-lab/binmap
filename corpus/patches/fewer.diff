@@ -1,0 +1,11 @@
+--- a/corpus/stress/src/lib.rs
++++ b/corpus/stress/src/lib.rs
+@@ -273,7 +273,7 @@
+         assert!(described.contains("4096"), "{described}");
+     }
+ 
+-    #[test]
++    #[allow(dead_code)]
+     fn distinct_keeps_one_of_each_in_order() {
+         let mut tally: Tally<u32> = Tally::new();
+         tally.record(3).record(1).record(3);

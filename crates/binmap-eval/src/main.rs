@@ -45,6 +45,10 @@ struct Cli {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Try a change to the source in a copy of the project, and say whether it
+    /// makes the program smaller with its tests still passing. The project
+    /// itself is not changed. It runs what the patch contains.
+    Patch(PatchOptions),
     /// Print what is worth doing about a target, in order, from what earlier
     /// runs measured. Measures nothing itself unless told to.
     Todo(TodoOptions),
@@ -273,6 +277,19 @@ struct V8Options {
 }
 
 #[derive(Args, Debug, Clone)]
+struct PatchOptions {
+    root: PathBuf,
+    /// The change, as `git diff` writes it.
+    patch: PathBuf,
+    /// The target whose size is compared. The first program by default.
+    #[arg(long)]
+    target: Option<String>,
+    /// Fail unless the program is at least this much smaller, in percent.
+    #[arg(long)]
+    at_least: Option<f64>,
+}
+
+#[derive(Args, Debug, Clone)]
 struct DgmlOptions {
     /// The `.dgml` ILC writes with `<IlcGenerateDgmlFile>true</…>`.
     graph: PathBuf,
@@ -405,6 +422,7 @@ mod tests;
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match &cli.command {
+        Command::Patch(options) => patch(options),
         Command::Todo(options) => todo(options),
         Command::Map(options) => map(options),
         Command::Doctor(options) => doctor(options),
@@ -576,6 +594,47 @@ fn size(options: &Options) -> Result<bool, String> {
         }
     );
     Ok(true)
+}
+
+/// Verify a change to the source (`A1.5`).
+fn patch(options: &PatchOptions) -> Result<bool, String> {
+    let engine = open(&Options {
+        root: options.root.clone(),
+        target: options.target.clone(),
+        jobs: None,
+        export: None,
+        reduction: 0.0,
+    })?;
+    let target =
+        choose(&engine, options.target.as_deref(), binmap_core::Capability::SizeAttribution)?;
+    println!("building and testing a copy of {} twice, without the change and with it", target.id);
+    let tried = engine.try_patch(&target, &options.patch).map_err(|error| error.to_string())?;
+
+    println!("\nchanges {}", tried.files.join(", "));
+    for outcome in &tried.report.outcomes {
+        println!("  {:<13} {}: {}", outcome.result.label(), outcome.gate, outcome.detail);
+        if let Some(caveat) = &outcome.caveat {
+            println!("                {caveat}");
+        }
+    }
+    if let (Some(after), Some(percent)) = (tried.after, tried.smaller_by()) {
+        let change = match percent {
+            0.0 => "the same".to_string(),
+            less if less > 0.0 => format!("{less:.1}% smaller"),
+            more => format!("{:.1}% larger", more.abs()),
+        };
+        println!("\n{} -> {after} bytes ({change})", tried.before);
+    }
+    println!("{}", tried.report.summary());
+
+    let enough = match (options.at_least, tried.smaller_by()) {
+        (Some(wanted), Some(percent)) if percent < wanted => {
+            println!("not the {wanted}% smaller that was asked for");
+            false
+        }
+        _ => true,
+    };
+    Ok(tried.report.passed() && enough)
 }
 
 fn open(options: &Options) -> Result<BinmapEngine, String> {

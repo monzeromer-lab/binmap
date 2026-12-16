@@ -18,6 +18,10 @@ compile them; the integration tests that need one point at it explicitly.
 | `wasm` | a WASM target | Size is the whole story for something served over a network, and the levers differ. It is also the entry that proved the section reader was not reading WASM at all: `object`'s `wasm` feature was off, so a `.wasm` module reported no sections — which is not degrading honestly, it is not looking. |
 | `culprit` | — | Twenty crashes where the line that crashed is not the line at fault. Each fault is marked in the source, and Phase 4 is scored on how many it names. The programs and the search were written by the same hand, so the score flatters it. |
 
+`patches` is not a project. It holds four changes to `stress`: one makes it
+smaller, and the others break a test, take a test away and add a warning.
+`binmap-eval patch` must accept the first and refuse the rest.
+
 ## Notes worth keeping
 
 **`panic = "abort"` cannot be used to make a suite fail.** It was the obvious

@@ -1,0 +1,27 @@
+--- a/corpus/stress/src/lib.rs
++++ b/corpus/stress/src/lib.rs
+@@ -18,7 +18,6 @@
+ //! It is deliberately a few hundred lines. A corpus entry that takes minutes
+ //! to build is one nobody runs.
+ 
+-use std::collections::BTreeMap;
+ use std::fmt::{self, Debug, Display};
+ 
+ // ---------------------------------------------------------------------------
+@@ -93,11 +92,13 @@
+ 
+     /// Distinct items, in order.
+     pub fn distinct(&self) -> Vec<T> {
+-        let mut unique: BTreeMap<T, ()> = BTreeMap::new();
++        let mut unique: Vec<T> = Vec::new();
+         for item in &self.seen {
+-            unique.insert(item.clone(), ());
++            if let Err(at) = unique.binary_search(item) {
++                unique.insert(at, item.clone());
++            }
+         }
+-        unique.into_keys().collect()
++        unique
+     }
+ 
+     /// Formatting machinery, reached from every instantiation. This is the

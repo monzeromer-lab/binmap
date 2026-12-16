@@ -55,7 +55,7 @@ jobs:
       # Every page, drawn and compared with the picture kept of it.
       - name: The pages look as they did
         run: |
-          sudo apt-get install -y xvfb imagemagick mesa-vulkan-drivers
+          sudo apt-get install -y --no-install-recommends xvfb xauth imagemagick mesa-vulkan-drivers
           scripts/pictures.sh
 
       - name: Keep what was drawn
@@ -69,7 +69,7 @@ jobs:
       # A real keyring, on a bus and in a home of its own. The key is made up.
       - name: A key is kept, replaced and forgotten
         run: |
-          sudo apt-get install -y gnome-keyring dbus
+          sudo apt-get install -y --no-install-recommends gnome-keyring dbus
           cargo build -p binmap-eval
           export HOME_OF_ITS_OWN=$(mktemp -d)
           cat > "$HOME_OF_ITS_OWN/keys.sh" <<'EOF'
@@ -123,6 +123,18 @@ jobs:
       # that a crate which cannot be attributed says so rather than failing.
       - name: Size attribution
         run: cargo run --release -p binmap-eval -- size corpus/stress
+
+      # A change to the source, tried in a copy and never in the project.
+      - name: A source change is judged by what it does
+        run: |
+          try() { target/release/binmap-eval patch corpus/stress "corpus/patches/$1.diff" "${@:2}"; }
+          try smaller --at-least 1
+          for wrong in breaks fewer warns; do
+            if try "$wrong" > judged.txt; then cat judged.txt; exit 1; fi
+            grep '^Rejected by' judged.txt
+          done
+          rm judged.txt
+          git diff --exit-code
 
       - name: The gates reject what breaks the suite
         run: cargo test --release -p binmap-build --test corpus

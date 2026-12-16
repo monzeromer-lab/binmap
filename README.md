@@ -100,8 +100,11 @@ The plan asks for these and they are not here.
   stands in for it. Something a project adds that does read one, such as
   Autoprefixer, goes on using the project's own.
 - **Editing your source.** Binmap writes build settings into `Cargo.toml` and
-  nothing else. There is no Autonomous tier, and no way to verify a source
-  change.
+  nothing else, and there is no Autonomous tier. A change somebody else wrote
+  can be tried: `binmap-eval patch <project> <change.diff>` builds and tests a
+  copy without it and with it, and says what it did to the size. It does not
+  compare speed, it is for Rust only, and it is not in the application. Nothing
+  writes such a change for you.
 - **Agents over ACP.** The message shapes are there; nothing starts an agent.
   An agent can reach Binmap the other way, over MCP.
 - **Keys anywhere but a Linux keyring.** A model's key is kept in the desktop's

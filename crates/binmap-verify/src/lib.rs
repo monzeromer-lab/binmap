@@ -438,8 +438,10 @@ impl<'a> Harness<'a> {
 /// Cargo prints a per-package tally of its own — "warning: `app` (lib)
 /// generated 3 warnings" — which starts with `warning:` and is not one. Adding
 /// it inflated the count by one per package and made NoNewWarnings fail on
-/// candidates that added nothing.
-fn count_warnings(stderr: &str) -> usize {
+/// candidates that added nothing. Whoever counts the baseline counts it with
+/// this: counted another way, with the tally in, the baseline came out one too
+/// many and hid the first warning a candidate added.
+pub fn count_warnings(stderr: &str) -> usize {
     stderr
         .lines()
         .map(str::trim_start)
