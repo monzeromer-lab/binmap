@@ -124,8 +124,9 @@ fn an_ordinary_package_is_not_mistaken_for_a_node_shim() {
 
 #[test]
 fn polyfills_are_reported_with_the_number_the_decision_needs() {
-    // "Dropping an old target saves N bytes" is a business decision the tool
-    // can put a number on.
+    // Which browsers to support is a business decision the tool can put a
+    // number on. What removes them is not the build target: a real sweep of
+    // `corpus/web-heavy` is the same size at every one.
     let found = findings(
         &[
             ("node_modules/core-js/modules/es.array.flat.js", 3_000),
@@ -137,7 +138,7 @@ fn polyfills_are_reported_with_the_number_the_decision_needs() {
 
     let polyfill = found.iter().find(|f| f.kind == Kind::Polyfill).expect("polyfills");
     assert_eq!(polyfill.saves_at_most, 18_000);
-    assert!(polyfill.detail.contains("Raising the target"), "{}", polyfill.detail);
+    assert!(polyfill.detail.contains("target does not remove them"), "{}", polyfill.detail);
 }
 
 #[test]

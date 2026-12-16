@@ -4,7 +4,7 @@
 //! the built bundle — so the shapes being handled are the ones node actually
 //! emits rather than the ones the documentation describes.
 
-use binmap_web::v8::{map_through, read};
+use binmap_web::v8::{Original, map_through, read};
 use serde_json::json;
 use std::path::PathBuf;
 
@@ -209,10 +209,11 @@ fn frames_are_mapped_back_through_a_source_map() {
     .to_string();
 
     let mut read = read(profile.as_bytes()).unwrap();
-    map_through(&mut read, |url, line, _column| {
+    map_through(&mut read, |url, line, column| {
+        assert_eq!(column, 12, "a minified bundle is one line, so the column is the answer");
         assert_eq!(url, "file:///dist/index.js");
         assert_eq!(line, 0, "the lookup speaks V8's zero-based numbering");
-        Some(("src/format.ts".to_string(), 3))
+        Some(Original { file: "src/format.ts".into(), line: 3, name: None })
     });
 
     assert_eq!(read.hot[0].original.as_deref(), Some("src/format.ts"));
@@ -239,4 +240,89 @@ fn a_frame_the_map_does_not_cover_keeps_its_generated_location() {
     assert_eq!(read.hot[0].generated.as_deref(), Some("node:fs"));
     assert_eq!(read.hot[0].line, Some(41), "and its line is untouched");
     assert!(!read.hot[0].is_yours(), "node's internals are not your code");
+}
+
+fn a_frame(id: u32, name: &str, url: &str, at: (i64, i64), children: &[u32]) -> serde_json::Value {
+    json!({"id": id, "children": children, "callFrame": {
+        "functionName": name, "url": url, "lineNumber": at.0, "columnNumber": at.1}})
+}
+
+fn context(root: &std::path::Path) -> binmap_web::v8::Context {
+    binmap_web::v8::Context {
+        target: "web::shop".into(),
+        command: "node bench.js".into(),
+        build: "as built".into(),
+        taken_unix: 0,
+        commit: None,
+        root: root.to_path_buf(),
+    }
+}
+
+#[test]
+fn two_functions_on_the_one_line_of_a_minified_bundle_stay_two() {
+    // Both are called nothing. Only the column says which is which.
+    let profile = json!({
+        "nodes": [
+            a_frame(1, "(root)", "", (-1, -1), &[2, 3]),
+            a_frame(2, "", "file:///app/out.js", (0, 10), &[]),
+            a_frame(3, "", "file:///app/out.js", (0, 90), &[]),
+        ],
+        "samples": [2, 2, 3], "startTime": 1_000, "endTime": 4_000,
+    });
+    let mut read = read(profile.to_string().as_bytes()).unwrap();
+    assert_eq!(read.hot.iter().filter(|hot| hot.self_samples > 0).count(), 2);
+    map_through(&mut read, |_, _, column| {
+        let (name, line) = if column == 10 { ("first", 3) } else { ("second", 8) };
+        Some(Original { file: "src/a.ts".into(), line, name: Some(name.into()) })
+    });
+    let named: Vec<(&str, u64)> =
+        read.hot.iter().take(2).map(|hot| (hot.function.as_str(), hot.self_samples)).collect();
+    assert_eq!(named, [("first", 2), ("second", 1)]);
+}
+
+#[test]
+fn a_function_that_calls_itself_is_not_counted_twice() {
+    let profile = json!({
+        "nodes": [
+            a_frame(1, "(root)", "", (-1, -1), &[2, 5]),
+            a_frame(2, "walk", "file:///app/a.js", (4, 0), &[3]),
+            a_frame(3, "walk", "file:///app/a.js", (4, 0), &[4]),
+            a_frame(4, "walk", "file:///app/a.js", (4, 0), &[]),
+            a_frame(5, "walk", "file:///app/a.js", (4, 0), &[]),
+        ],
+        "samples": [2, 3, 4, 4, 5],
+    });
+    let read = read(profile.to_string().as_bytes()).unwrap();
+    assert_eq!((read.hot[0].self_samples, read.hot[0].total_samples), (5, 5));
+}
+
+#[test]
+fn a_report_accounts_for_every_sample_it_was_given() {
+    let profile = json!({
+        "nodes": [
+            a_frame(1, "(root)", "", (-1, -1), &[2, 3, 4, 5]),
+            a_frame(2, "(idle)", "", (-1, -1), &[]),
+            a_frame(3, "(program)", "", (-1, -1), &[]),
+            a_frame(4, "(garbage collector)", "", (-1, -1), &[]),
+            a_frame(5, "main", "file:///app/src/a%20b.js", (4, 0), &[6]),
+            a_frame(6, "readSync", "node:fs", (700, 0), &[]),
+        ],
+        "samples": [2, 2, 3, 4, 5, 5, 6, 6, 6, 6], "startTime": 0, "endTime": 10_000,
+    });
+    let report =
+        read(profile.to_string().as_bytes()).unwrap().report(context(std::path::Path::new("/app")));
+    assert_eq!((report.waiting_samples, report.samples), (2, 8), "waiting is not work");
+    assert_eq!(report.unresolved_samples, 1, "the engine's own");
+    assert_eq!(report.interval_micros, 1_000);
+    let owned: u64 = report.owners.iter().map(|(_, samples)| samples).sum();
+    assert_eq!(owned + report.unresolved_samples, report.samples);
+    assert_eq!((report.logical[0].depth, report.logical[0].samples), (0, 8));
+
+    let yours: Vec<&str> =
+        report.hot.iter().filter(|hot| hot.yours).map(|hot| hot.function.as_str()).collect();
+    assert_eq!(yours, ["src/a b.js::main"], "what Node brings is not yours");
+    // Nothing is drawn wider than what it sits on.
+    for frame in &report.logical {
+        assert!(frame.start + frame.samples <= 8, "{frame:?}");
+    }
 }

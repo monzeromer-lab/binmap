@@ -17,6 +17,7 @@
 //! is often larger than the code it describes.
 
 use crate::tier::Tier;
+pub use binmap_core::attribution::package_of;
 use binmap_core::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -55,6 +56,9 @@ struct Output {
     inputs: BTreeMap<String, InputInOutput>,
     #[serde(rename = "entryPoint")]
     entry_point: Option<String>,
+    /// The style sheet made of what this script's files import.
+    #[serde(rename = "cssBundle")]
+    css_bundle: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -255,6 +259,32 @@ impl BundleAttribution {
         None
     }
 
+    /// What every module was first imported by, on the shortest way from an
+    /// entry point. An entry point is imported by nothing.
+    pub fn imported_by(&self) -> BTreeMap<&str, Option<&str>> {
+        let mut edges: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for edge in &self.graph {
+            edges.entry(&edge.from).or_default().push(&edge.to);
+        }
+        let mut found: BTreeMap<&str, Option<&str>> = BTreeMap::new();
+        let mut queue: VecDeque<&str> = self
+            .chunks
+            .iter()
+            .filter(|chunk| chunk.load == Load::Entry)
+            .filter_map(|chunk| chunk.entry_point.as_deref())
+            .collect();
+        found.extend(queue.iter().map(|entry| (*entry, None)));
+        while let Some(module) = queue.pop_front() {
+            for next in edges.get(module).into_iter().flatten() {
+                if !found.contains_key(next) {
+                    found.insert(next, Some(module));
+                    queue.push_back(next);
+                }
+            }
+        }
+        found
+    }
+
     /// Why this module is here, as a sentence.
     pub fn explain(&self, module: &str) -> String {
         match self.why_is_this_here(module) {
@@ -437,6 +467,10 @@ fn critical_path<'a>(parsed: &'a Metafile, lazily_imported: &BTreeSet<&str>) -> 
 
     while let Some(path) = queue.pop_front() {
         let Some(output) = parsed.outputs.get(path) else { continue };
+        // Nothing imports it, and a page that loads the script loads it too.
+        if let Some(styles) = &output.css_bundle {
+            reachable.insert(styles.as_str());
+        }
         for import in &output.imports {
             if import.kind == "dynamic-import" {
                 continue;
@@ -454,19 +488,4 @@ fn critical_path<'a>(parsed: &'a Metafile, lazily_imported: &BTreeSet<&str>) -> 
 /// Whether an output is a source map rather than something a user downloads.
 fn is_a_source_map(path: &str) -> bool {
     path.ends_with(".map")
-}
-
-/// The package a module path belongs to, where it says so.
-///
-/// Handles scoped packages, which is the case a naive split gets wrong:
-/// `node_modules/@scope/name/file.js` is `@scope/name`, not `@scope`.
-pub fn package_of(module: &str) -> Option<String> {
-    let after = module.rsplit_once("node_modules/").map(|(_, rest)| rest)?;
-    let mut parts = after.split('/');
-    let first = parts.next()?;
-    if first.starts_with('@') {
-        let second = parts.next()?;
-        return Some(format!("{first}/{second}"));
-    }
-    (!first.is_empty()).then(|| first.to_string())
 }

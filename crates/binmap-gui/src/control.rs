@@ -209,7 +209,9 @@ impl Control {
             return;
         }
         self.state.notice = None;
-        let keeps = matches!(purpose, Purpose::Check(Question::Settings));
+        // The builds of a page take a moment, and are kept together or not at all.
+        let keeps = matches!(purpose, Purpose::Check(Question::Settings))
+            && !self.state.capabilities().is_a_page();
         self.state.progress = Some(Progress { keeps, ..Progress::new(title.into()) });
         self.active = Some(Active { run: None, purpose, cancellation: None });
         match self.engine.start(request, Arc::new(Channel(self.sender.clone()))) {
@@ -419,6 +421,12 @@ impl Control {
             Action::PutAway => self.state.proposal = None,
             Action::Undo => self.start(Purpose::Change, "Putting it back", Request::Undo),
             Action::CopyPatch(id) => {
+                let flags = self.state.flags_to_copy().filter(|(shown, _)| *shown == id);
+                if let Some((_, flags)) = flags {
+                    let flags = flags.to_string();
+                    self.state.say("The flags are on the clipboard.");
+                    return Some(Effect::Copy(flags));
+                }
                 let proposal = self.propose(&id)?;
                 self.state.say("The patch is on the clipboard.");
                 return Some(Effect::Copy(proposal.diff));
@@ -556,6 +564,9 @@ pub fn question_for(state: &AppState) -> String {
         }
         Some((Subject::Copies { generic }, _)) => {
             format!("How could {generic} in {target} be compiled fewer times?")
+        }
+        Some((Subject::Weight { .. }, title)) => {
+            format!("{title}. Does {target} need it, and what would replace it?")
         }
         Some((Subject::Settings { configuration }, _)) => {
             format!("What would {target} give up by building with {configuration}?")

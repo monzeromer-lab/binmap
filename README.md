@@ -90,9 +90,10 @@ The plan asks for these and they are not here.
 - **C#.** Two readers exist, for the ILC dependency graph and for a build
   log's trim and AOT warnings. There is no sweep, no size attribution, no crash
   or speed analysis, and nothing of it in the application.
-- **JavaScript and TypeScript in the application.** Load time is. Sizes, the
-  web sweep and V8 profiles are reached through `binmap-eval web`, `web-sweep`
-  and `v8`. The sweep does not vary browserslist or source maps.
+- **Web builds by anything but esbuild.** Sizes are read from an esbuild
+  metafile or from source maps, whoever wrote them. Trying other settings needs
+  a build script that calls esbuild; a project built by Vite or webpack is not
+  offered it. The sweep does not vary browserslist or source maps.
 - **Editing your source.** Binmap writes build settings into `Cargo.toml` and
   nothing else. There is no Autonomous tier, and no way to verify a source
   change.
@@ -149,7 +150,7 @@ beside the numbers, not in a footnote.
 cargo run --release -p binmap -- path/to/your/crate
 ```
 
-The path may be a Rust project, or a web one for its load time. Nothing is measured until you ask.
+The path may be a Rust project or a web one. Nothing is measured until you ask.
 What has been measured becomes one list, in one order: broken, then slower,
 then what could be better. Reopening a project restores it.
 
@@ -194,6 +195,8 @@ Also optional, and in the same file.
 [perf]
 arguments = ["build"]
 seconds = 20
+# For a web project these are what Node is given, and it has to end by itself:
+# arguments = ["bench.js"]
 
 # What to run when recording a crash. Otherwise what the core dump was given.
 [replay]

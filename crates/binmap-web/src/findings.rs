@@ -14,6 +14,7 @@
 //! backend's collapse strategies follow.
 
 use crate::metafile::{BundleAttribution, ModuleCost};
+use binmap_core::worklist::bytes as human;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -151,11 +152,11 @@ fn duplicate_dependencies(modules: &[ModuleCost]) -> Vec<Finding> {
                 kind: Kind::DuplicateDependency,
                 title: format!("{package} is in the bundle {} times", copies.len()),
                 detail: format!(
-                    "{} copies totalling {total} bytes. Deduplicating to one would save at most \
-                     {} — the largest copy has to stay. Found at: {}. Check which versions these \
+                    "{} copies, {} in all. Deduplicating to one would save at most {} — the largest copy has to stay. Found at: {}. Check which versions these \
                      are with `npm ls {package}` before forcing one.",
                     copies.len(),
-                    total - largest,
+                    human(total),
+                    human(total - largest),
                     paths.join(", ")
                 ),
                 saves_at_most: total - largest,
@@ -212,7 +213,7 @@ fn node_polyfills(modules: &[ModuleCost]) -> Vec<Finding> {
 
     vec![Finding {
         kind: Kind::NodePolyfill,
-        title: format!("{total} bytes of Node shims in a browser bundle"),
+        title: format!("{} of Node shims in a browser bundle", human(total)),
         detail: format!(
             "{} is here because something in the tree assumed it was running on a server. \
              Nobody chose this, which is what makes it worth looking at: find which dependency \
@@ -246,11 +247,12 @@ fn polyfills(modules: &[ModuleCost]) -> Vec<Finding> {
 
     vec![Finding {
         kind: Kind::Polyfill,
-        title: format!("{total} bytes of polyfills for older browsers"),
+        title: format!("{} of polyfills for older browsers", human(total)),
         detail: format!(
-            "{} polyfill modules are in the bundle because the build targets browsers that lack \
-             the features they replace. Raising the target removes them, and the sweep can \
-             measure exactly how much each target level costs.",
+            "{} polyfill modules are in the bundle, for browsers that lack the features they \
+             replace. A newer build target does not remove them: it changes what syntax is \
+             written, and these were imported. Import only the ones the browsers you support \
+             are missing.",
             found.len()
         ),
         saves_at_most: total,
@@ -295,9 +297,9 @@ fn whole_library_imports(
             Finding {
                 kind: Kind::WholeLibraryImport,
                 title: if files == 1 {
-                    format!("{package} is one {bytes}-byte module, included whole")
+                    format!("{package} is one file of {}, included whole", human(bytes))
                 } else {
-                    format!("{package} contributes {files} modules for {bytes} bytes")
+                    format!("{package} brings {files} files, {} in all", human(bytes))
                 },
                 detail: format!(
                     "Only {callers} import{} in this bundle reaches {package}, and {} included. \
@@ -370,7 +372,7 @@ fn barrel_imports(attribution: &BundleAttribution, modules: &[ModuleCost]) -> Ve
 
             (pulled >= WORTH_REPORTING).then(|| Finding {
                 kind: Kind::BarrelImport,
-                title: format!("{module} re-exports {imports} modules costing {pulled} bytes"),
+                title: format!("{module} re-exports {imports} files, {} in all", human(pulled)),
                 detail: format!(
                     "This module contributes almost no bytes of its own but pulls in {imports} \
                      others, which is the shape of a re-export barrel. Importing directly from \

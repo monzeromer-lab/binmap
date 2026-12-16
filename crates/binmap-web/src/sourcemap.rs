@@ -27,6 +27,7 @@ use crate::tier::Tier;
 use binmap_core::error::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
 
 /// What one original source costs in the generated output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +91,33 @@ impl SourceAttribution {
             if self.has_embedded_sources { "embedded in the map" } else { "not embedded" }
         )
     }
+}
+
+/// A source as its map names it, as a path in the project.
+///
+/// A map says where a file is from where the map itself is, and a bundler that
+/// has a scheme of its own puts that in front.
+pub fn in_project(source: &str, beside: &Path, root: &Path) -> String {
+    let plain = source
+        .strip_prefix("webpack://")
+        .map(|rest| rest.split_once('/').map_or(rest, |(_, path)| path).trim_start_matches("./"));
+    if let Some(plain) = plain {
+        return plain.to_string();
+    }
+    if source.contains("://") || source.starts_with('<') {
+        return source.to_string();
+    }
+    let mut path = PathBuf::new();
+    for step in beside.join(source).components() {
+        match step {
+            Component::ParentDir => {
+                path.pop();
+            }
+            Component::CurDir => {}
+            step => path.push(step),
+        }
+    }
+    path.strip_prefix(root).unwrap_or(&path).display().to_string()
 }
 
 /// Attribute `generated` to its original sources using `map`.

@@ -10,7 +10,7 @@ use binmap_core::crash::{CrashReport, Grounding};
 use binmap_core::event::{Cancellation, EngineEvent, EventSink, RunId};
 use binmap_core::evidence::Evidence;
 use binmap_core::facade::{
-    Engine, Measurement, Probe, ProbeStatus, Proposal, Request, SweepSummary,
+    Engine, Measurement, Probe, ProbeStatus, Product, Proposal, Request, SweepSummary,
 };
 use binmap_core::finding::Finding;
 use binmap_core::gate::{Gate, GateOutcome, GateResult, VerificationReport};
@@ -145,6 +145,7 @@ impl ScriptedEngine {
                 },
                 on_frontier: passed && index + 1 == passing,
                 built: true,
+                gives_up: Vec::new(),
             }
         });
         let sweep = SweepSummary {
@@ -155,9 +156,22 @@ impl ScriptedEngine {
             noise_floor_samples: 0,
             measured: measured.collect(),
             complete: true,
+            product: Default::default(),
         };
         self.held().sweeps.push(sweep);
         self
+    }
+
+    /// The same, of a page: the first build is the project's own.
+    pub fn with_page_sweep(self, target: &str, builds: usize) -> Self {
+        let scripted = self.with_sweep(target, builds, 0);
+        for sweep in &mut scripted.held().sweeps {
+            sweep.product = Product::Page;
+            for (index, build) in sweep.measured.iter_mut().enumerate().skip(1) {
+                build.flags = format!("--target=es{}", 2015 + index);
+            }
+        }
+        scripted
     }
 
     /// What every `start` will emit from now on.
@@ -195,9 +209,12 @@ fn sizes(regions: &[(&str, Owner, u64)]) -> Attribution {
                 owner: *owner,
                 bytes: *bytes,
                 largest: Vec::new(),
+                brought_in_by: Vec::new(),
             })
             .collect(),
         monomorphizations: Vec::new(),
+        remarks: Vec::new(),
+        delivered: None,
         attributed_bytes: regions.iter().map(|(_, _, bytes)| bytes).sum(),
         inferred_fraction: 0.0,
         generic_arguments_available: true,

@@ -8,6 +8,7 @@ use std::path::PathBuf;
 pub(super) const SIZE_BASELINE: &str = "size-baseline";
 pub(super) const CRASH: &str = "crash";
 pub(super) const LOAD: &str = "load";
+pub(super) const PAGE_SWEEP: &str = "page-sweep";
 pub(super) const WRITTEN: &str = "written";
 
 /// A target's size: what it is, and what it is compared with.
@@ -64,6 +65,8 @@ mod tests {
             drivers: Vec::new(),
             regions: Vec::new(),
             monomorphizations: Vec::new(),
+            remarks: Vec::new(),
+            delivered: None,
             attributed_bytes: bytes,
             inferred_fraction: 0.0,
             generic_arguments_available: true,

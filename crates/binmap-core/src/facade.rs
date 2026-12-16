@@ -137,6 +137,20 @@ pub struct Measurement {
     /// flagged by whatever produced the point.
     pub on_frontier: bool,
     pub built: bool,
+    /// What it gives up, where that is not to be read from `settings`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gives_up: Vec<String>,
+}
+
+/// What the builds of a sweep are builds of.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Product {
+    /// A file cargo made. Its size is its size on disk.
+    #[default]
+    Program,
+    /// Scripts a page loads. Their size is what a first visit downloads.
+    Page,
 }
 
 impl Measurement {
@@ -167,6 +181,8 @@ pub struct SweepSummary {
     pub noise_floor_samples: usize,
     pub measured: Vec<Measurement>,
     pub complete: bool,
+    #[serde(default)]
+    pub product: Product,
 }
 
 impl SweepSummary {

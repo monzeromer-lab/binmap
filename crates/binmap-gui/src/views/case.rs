@@ -24,6 +24,7 @@ pub fn page(ui: &Ui, s: &AppState, case: &Case) -> Div {
             Subject::Load => load::evidence(ui, s),
             Subject::Settings { .. } => settings::evidence(ui, s),
             Subject::Copies { generic } => copies(ui, s, generic),
+            Subject::Weight { area } => files(ui, s, area.as_deref()),
         })
         .child(known(ui, s, case));
     div()
@@ -113,6 +114,41 @@ fn known(ui: &Ui, s: &AppState, case: &Case) -> Div {
         .when(matches!(case.subject, Subject::Settings { .. }), |columns| {
             columns.child(settings::checks(ui, s).flex_1().min_w_0())
         })
+}
+
+/// The files of the package an entry is about.
+fn files(ui: &Ui, s: &AppState, area: Option<&str>) -> Div {
+    const MOST: usize = 12;
+    let c = ui.c;
+    let regions = s.holdings.attribution.iter().flat_map(|attribution| &attribution.regions);
+    let Some(region) = regions.into_iter().find(|region| Some(region.name.as_str()) == area) else {
+        return div();
+    };
+    let whole = region.bytes.max(1) as f32;
+    div()
+        .flex()
+        .flex_col()
+        .mt(px(22.))
+        .gap(px(8.))
+        .child(heading(ui, format!("Inside {}, {}", region.name, bytes(region.bytes))))
+        .children(inside(region, MOST).into_iter().map(|(name, size)| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(
+                    row()
+                        .child(mono(name).min_w_0().truncate())
+                        .child(mono(bytes(size)).flex_none().text_color(c.ink)),
+                )
+                .child(
+                    div()
+                        .h(px(3.))
+                        .rounded(px(2.))
+                        .bg(c.dependency)
+                        .w(relative((size as f32 / whole).max(0.005))),
+                )
+        }))
 }
 
 /// Where a generic's copies sit, and what each was made for.

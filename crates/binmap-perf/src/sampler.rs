@@ -638,6 +638,14 @@ fn signal_thread(pid: i32, thread: i32, signal: i32) -> i64 {
     unsafe { syscall(SYS_TGKILL, i64::from(pid), i64::from(thread), i64::from(signal)) }
 }
 
+/// End a process that was started in a group of its own, and everything it
+/// started.
+pub fn end_group(pid: u32) {
+    if let Ok(pid @ 1..) = i32::try_from(pid) {
+        let _ = kill(-pid);
+    }
+}
+
 fn kill(pid: i32) -> i32 {
     unsafe { kill_raw(pid, SIGKILL) }
 }

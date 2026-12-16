@@ -116,7 +116,7 @@ pub fn proof(ui: &Ui, proof: &Proof) -> Div {
     let c = ui.c;
     let mark = div().flex_none().size(px(8.));
     let (mark, colour) = match proof {
-        Proof::Unproven | Proof::Measured => {
+        Proof::Unproven | Proof::Measured | Proof::Untried => {
             (mark.rounded_full().border_2().border_color(c.quiet), c.quiet)
         }
         Proof::Proven | Proof::Applied => (mark.rounded_full().bg(c.good), c.good),

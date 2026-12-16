@@ -11,7 +11,7 @@
 use crate::attribution::Attribution;
 use crate::capability::{Capabilities, Capability};
 use crate::crash::CrashReport;
-use crate::facade::{Measurement, SweepSummary};
+use crate::facade::{Measurement, Product, SweepSummary};
 use crate::finding::Provenance;
 use crate::gate::{Gate, GateResult};
 use crate::load::{LoadReport, Phase, milliseconds};
@@ -22,6 +22,8 @@ use crate::replay::{ORIGIN_RULE, ReplayReport};
 const WORTH_COLLAPSING: u64 = 4_096;
 /// …or below this share of the program.
 const WORTH_COLLAPSING_SHARE: f64 = 0.005;
+/// A page's other settings have to save this much of it to be worth a change.
+const WORTH_REBUILDING_SHARE: f64 = 0.01;
 /// How many entries one kind of problem may put on the list.
 const PER_KIND: usize = 3;
 
@@ -63,6 +65,8 @@ pub enum Proof {
     Measured,
     /// Built and checked, and it passed.
     Proven,
+    /// Built and measured. Nothing ran it.
+    Untried,
     Failed(Gate),
     Applied,
 }
@@ -73,6 +77,7 @@ impl Proof {
             Proof::Unproven => "No fix tried yet".into(),
             Proof::Measured => "Measured, no change suggested".into(),
             Proof::Proven => "Proven, ready to apply".into(),
+            Proof::Untried => "Built and measured, not run".into(),
             Proof::Failed(gate) => format!("Failed: {}", gate.describes()),
             Proof::Applied => "Applied".into(),
         }
@@ -83,10 +88,20 @@ impl Proof {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Subject {
     Crash,
-    Slowdown { function: String },
+    Slowdown {
+        function: String,
+    },
     Load,
-    Settings { configuration: String },
-    Copies { generic: String },
+    Settings {
+        configuration: String,
+    },
+    Copies {
+        generic: String,
+    },
+    /// Something in there that may not have to be.
+    Weight {
+        area: Option<String>,
+    },
 }
 
 /// One reason to believe an entry.
@@ -156,8 +171,10 @@ impl Question {
     }
 
     /// What asking costs, before it is asked.
-    pub fn price(self) -> &'static str {
+    pub fn price(self, can: &Capabilities) -> &'static str {
         match self {
+            Question::Size if can.is_a_page() => "Reads what you built, and builds nothing.",
+            Question::Speed if can.is_a_page() => "Runs your workload in Node.",
             Question::Size => "Builds it once, in Binmap's own folder.",
             Question::Speed => "Builds it, then runs your program.",
             Question::Settings => "Builds it many times, in Binmap's own folder.",
@@ -258,6 +275,7 @@ impl Worklist {
         cases.extend(readings.load.map(load));
         cases.extend(readings.sweep.map(|s| settings(s, readings.applied)).unwrap_or_default());
         cases.extend(readings.attribution.map(|a| copies(a, readings.own)).unwrap_or_default());
+        cases.extend(readings.attribution.map(weight).unwrap_or_default());
         cases.sort_by_key(|case| case.group);
 
         Self {
@@ -306,7 +324,11 @@ pub fn bytes(value: u64) -> String {
 
 /// The same with a sign, using a real minus.
 pub fn signed_bytes(value: i64) -> String {
-    let sign = if value < 0 { "−" } else { "+" };
+    let sign = match value {
+        ..0 => "−",
+        0 => "",
+        1.. => "+",
+    };
     format!("{sign}{}", bytes(value.unsigned_abs()))
 }
 
@@ -596,7 +618,19 @@ fn settings(sweep: &SweepSummary, applied: Option<&str>) -> Vec<Case> {
             .filter(|m| m.size_delta.is_some_and(|delta| delta < 0))
             .min_by_key(|m| m.size_bytes)
     };
-    let best = smallest(true);
+    let worth_it = |m: &&Measurement| match sweep.product {
+        Product::Program => true,
+        Product::Page => {
+            let whole = sweep.baseline_bytes.unwrap_or(0) as f64;
+            let saved = m.size_delta.unwrap_or(0).unsigned_abs();
+            saved as f64 >= whole * WORTH_REBUILDING_SHARE
+        }
+    };
+    let best = smallest(true).filter(worth_it);
+    let proof = match sweep.product {
+        Product::Program => Proof::Proven,
+        Product::Page => Proof::Untried,
+    };
     let mut cases = Vec::new();
 
     if let Some(done) = applied.and_then(|id| sweep.measured.iter().find(|m| m.id == id)) {
@@ -608,7 +642,7 @@ fn settings(sweep: &SweepSummary, applied: Option<&str>) -> Vec<Case> {
         done.is_none_or(|done| m.size_bytes < done.size_bytes)
     };
     if let Some(best) = best.filter(|m| !same(m) && beats_applied(m)) {
-        cases.push(setting_case(sweep, best, Proof::Proven));
+        cases.push(setting_case(sweep, best, proof));
     }
     if let Some(near) = smallest(false)
         && best.is_none_or(|best| near.size_bytes < best.size_bytes)
@@ -630,7 +664,21 @@ fn setting_case(sweep: &SweepSummary, m: &Measurement, proof: Proof) -> Case {
     let mut facts = Vec::new();
     if let (Some(before), Some(after)) = (sweep.baseline_bytes, m.size_bytes) {
         facts.push(Fact::measured(
-            format!("The file is {} now and {} with these settings.", bytes(before), bytes(after)),
+            match sweep.product {
+                Product::Program => {
+                    format!(
+                        "The file is {} now and {} with these settings.",
+                        bytes(before),
+                        bytes(after)
+                    )
+                }
+                Product::Page => format!(
+                    "A first visit downloads {} of script and style with your build command, and \
+                     {} with these settings.",
+                    bytes(before),
+                    bytes(after)
+                ),
+            },
             m.flags.clone(),
         ));
     }
@@ -657,7 +705,11 @@ fn setting_case(sweep: &SweepSummary, m: &Measurement, proof: Proof) -> Case {
         subject: Subject::Settings { configuration: m.id.clone() },
         title,
         figure: signed_bytes(delta),
-        unit: percent.unwrap_or_else(|| "file size".into()),
+        unit: match (percent, sweep.product) {
+            (Some(percent), Product::Program) => percent,
+            (Some(percent), Product::Page) => format!("of the first download, {percent}"),
+            (None, _) => "file size".into(),
+        },
         cost: cost_of(sweep, m),
         proof,
         facts,
@@ -681,6 +733,11 @@ fn failure_words(m: &Measurement) -> &'static str {
 
 /// What a configuration gives up, from its own settings and measurements.
 pub fn cost_of(sweep: &SweepSummary, m: &Measurement) -> String {
+    if sweep.product == Product::Page {
+        let mut costs = m.gives_up.clone();
+        costs.push("Nothing has run this build. Try the page before you ship it.".into());
+        return costs.join(" ");
+    }
     let set = |axis: &str| {
         m.settings.iter().find(|(name, _)| name == axis).map(|(_, value)| value.as_str())
     };
@@ -747,6 +804,34 @@ fn copies(attribution: &Attribution, own: &[String]) -> Vec<Case> {
         .collect()
 }
 
+/// What a page carries that it may not need, the heaviest first.
+fn weight(attribution: &Attribution) -> Vec<Case> {
+    let remarks = attribution.remarks.iter().take(PER_KIND);
+    remarks
+        .map(|remark| {
+            let mut facts = vec![Fact::derived(remark.detail.clone(), &remark.rule)];
+            let region = attribution.regions.iter().find(|r| Some(&r.name) == remark.area.as_ref());
+            if let Some(chain) = region.map(|r| &r.brought_in_by).filter(|chain| chain.len() > 1) {
+                facts.push(Fact::measured(
+                    format!("It is here because {}.", chain.join(" imports ")),
+                    "the imports your bundler recorded",
+                ));
+            }
+            Case {
+                id: format!("weight-{}", remark.id),
+                group: Group::Better,
+                subject: Subject::Weight { area: remark.area.clone() },
+                title: remark.title.clone(),
+                figure: signed_bytes(-(remark.saves_at_most as i64)),
+                unit: "at most, before compression".into(),
+                cost: remark.cost.clone(),
+                proof: Proof::Unproven,
+                facts,
+            }
+        })
+        .collect()
+}
+
 fn unchecked(readings: &Readings, can: &Capabilities) -> Vec<Question> {
     [
         (Question::Crash, Capability::CrashAnalysis, readings.crash.is_none()),
@@ -780,12 +865,17 @@ fn headline(cases: &[Case], readings: &Readings) -> String {
     let better = |proven: bool| {
         cases
             .iter()
-            .find(|case| case.group == Group::Better && (case.proof == Proof::Proven) == proven)
+            .filter(|case| case.group == Group::Better)
+            .find(|case| matches!(case.proof, Proof::Proven | Proof::Untried) == proven)
     };
     if let Some(case) = better(true) {
         parts.push(format!("{} to save", case.figure.trim_start_matches('−')));
     } else if let Some(case) = better(false) {
-        parts.push(format!("up to {} of repeated code", case.figure.trim_start_matches('−')));
+        let what = match case.subject {
+            Subject::Weight { .. } => "code the page may not need",
+            _ => "repeated code",
+        };
+        parts.push(format!("up to {} of {what}", case.figure.trim_start_matches('−')));
     }
 
     let looked = readings.attribution.is_some()
@@ -839,20 +929,29 @@ fn scores(readings: &Readings, can: &Capabilities) -> Vec<Score> {
             (Some(now), None, sweep) => Score {
                 label: "Size",
                 value: bytes(now.attributed_bytes),
-                note: match sweep.and_then(|sweep| sweep.baseline_bytes) {
-                    Some(file) => format!("Code and data, in a {} file", bytes(file)),
-                    None => "Code and data, without debug info".into(),
+                note: match (&now.delivered, sweep.and_then(|sweep| sweep.baseline_bytes)) {
+                    (Some(sent), _) => {
+                        format!("{} to download first, compressed", bytes(sent.first))
+                    }
+                    (None, Some(file)) => format!("Code and data, in a {} file", bytes(file)),
+                    (None, None) => "Code and data, without debug info".into(),
                 },
                 better: None,
                 bars: None,
             },
-            (None, _, Some(SweepSummary { baseline_bytes: Some(baseline), .. })) => Score {
-                label: "Size",
-                value: bytes(*baseline),
-                note: "The file on disk".into(),
-                better: None,
-                bars: None,
-            },
+            (None, _, Some(SweepSummary { baseline_bytes: Some(baseline), product, .. })) => {
+                Score {
+                    label: "Size",
+                    value: bytes(*baseline),
+                    note: match product {
+                        Product::Program => "The file on disk".into(),
+                        Product::Page => "Downloaded first, compressed".into(),
+                    },
+                    better: None,
+                    bars: None,
+                }
+            }
+            _ if can.is_a_page() => blank("Size", "Reads what you built"),
             _ => blank("Size", "Takes one build"),
         });
     }
@@ -880,7 +979,8 @@ fn scores(readings: &Readings, can: &Capabilities) -> Vec<Score> {
             ],
         });
     }
-    if can.has(Capability::ConfigurationSweep) {
+    // Nothing here runs a page's tests.
+    if can.has(Capability::ConfigurationSweep) && !can.is_a_page() {
         let tests = readings.sweep.and_then(|sweep| {
             let verdicts: Vec<&GateResult> = sweep
                 .measured

@@ -108,6 +108,7 @@ fn first_step(ui: &Ui, s: &AppState) -> Vec<Stateful<Div>> {
             format!("See how to save {}", case.figure.trim_start_matches('−'))
         }
         Subject::Copies { .. } => "See the repeated code".into(),
+        Subject::Weight { .. } => "See what may not be needed".into(),
     };
     let mut steps = Vec::new();
     let first = s.list.cases.iter().find(|case| case.group < Group::DidNotHold);

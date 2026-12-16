@@ -163,6 +163,36 @@ pub struct Region {
     pub bytes: u64,
     /// The largest things in it. The rest is the difference from `bytes`.
     pub largest: Vec<(String, u64)>,
+    /// What brought it in, where the build recorded that: each file imports
+    /// the next.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub brought_in_by: Vec<String>,
+}
+
+/// What crosses the network, for what is served rather than run from disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Delivered {
+    /// Compressed bytes a first visit waits for.
+    pub first: u64,
+    /// Compressed bytes fetched only when something asks for them.
+    pub later: u64,
+    /// How they were compressed.
+    pub compression: String,
+}
+
+/// Something a named rule noticed about what is in there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Remark {
+    pub id: String,
+    pub title: String,
+    pub detail: String,
+    /// What acting on it gives up.
+    pub cost: String,
+    /// The most it could save, before compression.
+    pub saves_at_most: u64,
+    pub rule: String,
+    /// The area it is about.
+    pub area: Option<String>,
 }
 
 /// Everything the attribution layer produces from one symbol table.
@@ -178,6 +208,11 @@ pub struct Attribution {
     pub regions: Vec<Region>,
     /// Generics with more than one instantiation, by aggregate cost.
     pub monomorphizations: Vec<Monomorphization>,
+    /// What the rules for this kind of program noticed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remarks: Vec<Remark>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered: Option<Delivered>,
     /// Bytes the symbol table accounts for.
     pub attributed_bytes: u64,
     /// How much of the attribution rests on inferred sizes.
@@ -185,6 +220,31 @@ pub struct Attribution {
     /// `false` where the binary used legacy mangling, in which case generic
     /// grouping is prefix matching and worth less.
     pub generic_arguments_available: bool,
+}
+
+/// The npm package a file belongs to, where its path says so.
+///
+/// Scoped packages are the case a naive split gets wrong:
+/// `node_modules/@scope/name/file.js` is `@scope/name`, not `@scope`.
+pub fn package_of(module: &str) -> Option<String> {
+    let after = module.rsplit_once("node_modules/").map(|(_, rest)| rest)?;
+    let mut parts = after.split('/');
+    let first = parts.next()?;
+    if first.starts_with('@') {
+        let second = parts.next()?;
+        return Some(format!("{first}/{second}"));
+    }
+    (!first.is_empty()).then(|| first.to_string())
+}
+
+/// The file in `src/format.ts::formatRow`, which is how a JavaScript function
+/// is named here. Two files often have a function of one name.
+pub fn script_of(function: &str) -> Option<&str> {
+    const ENDINGS: [&str; 10] =
+        [".js", ".ts", ".mjs", ".cjs", ".mts", ".cts", ".jsx", ".tsx", ".vue", ".svelte"];
+    let (file, _) = function.rsplit_once("::")?;
+    (file.starts_with("node:") || ENDINGS.iter().any(|ending| file.ends_with(ending)))
+        .then_some(file)
 }
 
 /// The crate a function belongs to, read from its demangled name.

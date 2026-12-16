@@ -14,6 +14,7 @@ pub mod manifest;
 mod profile;
 mod replay;
 mod tools;
+mod web;
 
 pub use tools::Measured;
 
@@ -70,6 +71,8 @@ struct Inner {
     replays: Mutex<BTreeMap<String, binmap_core::replay::ReplayReport>>,
     /// Profiles by target, each with the one it is compared against.
     profiles: Mutex<BTreeMap<String, profile::History>>,
+    /// The last sweep of each page.
+    pages: Mutex<BTreeMap<String, web::PageSweep>>,
     /// The last change we made to the user's manifest.
     written: Mutex<Option<Written>>,
     next_run: AtomicU64,
@@ -169,6 +172,7 @@ impl BinmapEngine {
                 loads: Mutex::new(BTreeMap::new()),
                 replays: Mutex::new(BTreeMap::new()),
                 profiles: Mutex::new(BTreeMap::new()),
+                pages: Mutex::default(),
                 written: Mutex::new(None),
                 next_run: AtomicU64::new(0),
                 restored: Mutex::new(BTreeSet::new()),
@@ -250,6 +254,10 @@ impl BinmapEngine {
         }
         if let Some(Ok(load)) = outcome.artifact.run_state(kept::LOAD) {
             self.inner.loads.lock().expect("loads poisoned").insert(target_id.to_string(), load);
+        }
+        if let Some(Ok(page)) = outcome.artifact.run_state::<web::PageSweep>(kept::PAGE_SWEEP) {
+            self.inner.pages.lock().expect("pages poisoned").insert(target_id.to_string(), page);
+            adopted += 1;
         }
         // Each target's session has its own copy of this. Only the one that
         // still matches the file is true.
@@ -814,6 +822,9 @@ impl Inner {
         events: &dyn EventSink,
         cancellation: &Cancellation,
     ) {
+        if target.capabilities.is_a_page() {
+            return self.run_page_sweep(run, target, events, cancellation);
+        }
         let mut state =
             self.runs.lock().expect("runs poisoned").get(&run).cloned().unwrap_or_else(|| {
                 let matrix = self.config.read().expect("config poisoned").matrix.clone();
@@ -942,6 +953,9 @@ impl Inner {
         events: &dyn EventSink,
         cancellation: &Cancellation,
     ) {
+        if target.capabilities.is_a_page() {
+            return self.run_page_size(run, target, events, cancellation);
+        }
         let analysis = crate::attribute::SizeAnalysis {
             builder: &self.builder,
             runner: &self.runner,
@@ -1141,6 +1155,9 @@ impl Inner {
         if let Some(load) = self.loads.lock().expect("loads poisoned").get(target) {
             artifact = artifact.with_run(kept::LOAD, kept::LOAD, load)?;
         }
+        if let Some(page) = self.pages.lock().expect("pages poisoned").get(target) {
+            artifact = artifact.with_run(kept::PAGE_SWEEP, kept::PAGE_SWEEP, page)?;
+        }
         Ok(artifact)
     }
 
@@ -1201,6 +1218,7 @@ fn summarise(state: &SweepState) -> SweepSummary {
             gates: m.report.clone(),
             on_frontier: frontier.contains(&index),
             built: m.built,
+            gives_up: Vec::new(),
         })
         .collect();
 
@@ -1216,6 +1234,7 @@ fn summarise(state: &SweepState) -> SweepSummary {
             .unwrap_or(0),
         measured,
         complete: state.complete,
+        product: binmap_core::facade::Product::Program,
     }
 }
 
@@ -1284,7 +1303,11 @@ impl Engine for BinmapEngine {
         }
 
         let (run, target) = match request {
-            Request::Sweep { target } => (self.inner.mint_run(), self.inner.target_by_id(&target)?),
+            Request::Sweep { target } => {
+                let target = self.inner.target_by_id(&target)?;
+                target.capabilities.require(binmap_core::Capability::ConfigurationSweep)?;
+                (self.inner.mint_run(), target)
+            }
             Request::ResumeSweep { run } => {
                 let about = self.inner.runs.lock().expect("runs poisoned").get(&run).cloned();
                 if let Some(Err(error)) = about.map(|state| self.restore(&state.target)) {
@@ -1305,6 +1328,13 @@ impl Engine for BinmapEngine {
                 // The noise floor is measured as the baseline of any sweep, so
                 // asking for it alone is a sweep with an empty matrix.
                 let target = self.inner.target_by_id(&target)?;
+                if target.capabilities.is_a_page() {
+                    return Err(Error::Other(
+                        "a page is not timed by its build settings, so there is no noise to \
+                         measure for them"
+                            .into(),
+                    ));
+                }
                 let run = self.inner.mint_run();
                 self.inner.runs.lock().expect("runs poisoned").insert(
                     run.clone(),
@@ -1522,7 +1552,10 @@ impl Engine for BinmapEngine {
     }
 
     fn sweeps(&self) -> Vec<SweepSummary> {
-        self.inner.runs.lock().expect("runs poisoned").values().map(summarise).collect()
+        let runs = self.inner.runs.lock().expect("runs poisoned");
+        let pages = self.inner.pages.lock().expect("pages poisoned");
+        let pages = pages.iter().map(|(target, page)| page.summarise(target));
+        runs.values().map(summarise).chain(pages).collect()
     }
 
     fn trust_tier(&self) -> TrustTier {
@@ -1634,6 +1667,13 @@ impl Engine for BinmapEngine {
         target: &str,
         configuration: &BuildConfiguration,
     ) -> Result<Proposal> {
+        if self.inner.target_by_id(target).is_ok_and(|t| t.capabilities.is_a_page()) {
+            return Err(Error::Other(
+                "Binmap does not write to package.json. Add the flags to your build script \
+                 yourself"
+                    .into(),
+            ));
+        }
         let (manifest, profile) = self.inner.manifest();
         let before =
             std::fs::read_to_string(&manifest).map_err(|source| Error::io(&manifest, source))?;

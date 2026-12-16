@@ -30,7 +30,18 @@ pub struct Measured {
     /// which would silently claim a split build's lazy chunks are part of the
     /// initial load.
     pub initial_load: Option<u64>,
+    /// The same files, compressed.
+    #[serde(default)]
+    pub first: Option<TransferSize>,
     pub assets: usize,
+}
+
+impl Measured {
+    /// What a first visit downloads, or everything where the build does not
+    /// say which part that is.
+    pub fn download(&self) -> u64 {
+        self.first.as_ref().unwrap_or(&self.size).transfer()
+    }
 }
 
 /// A whole sweep.
@@ -55,11 +66,17 @@ impl WebSweep {
     /// Shippable, because the matrix contains controls — an unminified
     /// development build is a measurement, not a candidate, and ranking it
     /// alongside real options would make the list untrustworthy.
+    ///
+    /// Of two that are as small, the one that changes less: a setting that
+    /// saves nothing is not one to recommend.
     pub fn smallest(&self) -> Option<&Measured> {
+        let changed = |m: &Measured| {
+            self.baseline.as_ref().map_or(0, |b| b.configuration.differences(&m.configuration))
+        };
         self.measured
             .iter()
             .filter(|m| m.configuration.is_shippable())
-            .min_by_key(|m| m.size.transfer())
+            .min_by_key(|m| (m.download(), changed(m)))
     }
 
     /// Where raw and transfer size disagree about which configuration is
@@ -80,8 +97,8 @@ impl WebSweep {
     /// How much the best shippable configuration saves, as a fraction of the
     /// baseline's transfer size.
     pub fn best_reduction(&self) -> Option<f64> {
-        let baseline = self.baseline.as_ref()?.size.transfer();
-        let best = self.smallest()?.size.transfer();
+        let baseline = self.baseline.as_ref()?.download();
+        let best = self.smallest()?.download();
         if baseline == 0 {
             return None;
         }
@@ -114,8 +131,8 @@ impl WebSweep {
 /// What to build, and how.
 pub struct WebSweepPlan<'a> {
     pub root: &'a Path,
-    /// The entry point, relative to the root.
-    pub entry: &'a str,
+    /// What everything else is compared with.
+    pub baseline: WebConfiguration,
     pub matrix: WebMatrix,
     pub settings: CompressionSettings,
 }
@@ -154,11 +171,12 @@ impl WebSweepPlan<'_> {
         // The baseline first, and it is measured rather than assumed — the
         // native side shipped a baseline that asserted cargo's defaults
         // wrongly and made every number nine times too flattering.
-        let baseline_configuration = WebConfiguration::default();
+        let baseline_configuration = self.baseline;
         let mut failed: Vec<(WebConfiguration, String)> = Vec::new();
         let baseline =
             match self.build_and_measure(&baseline_configuration, &output_root, &mut build) {
                 Ok(baseline) => Some(baseline),
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Err(error) => {
                     failed.push((baseline_configuration, error.to_string()));
                     None
@@ -179,6 +197,7 @@ impl WebSweepPlan<'_> {
             // rather than aborting the run.
             match self.build_and_measure(&configuration, &output_root, &mut build) {
                 Ok(result) => measured.push(result),
+                Err(Error::Cancelled) => return Err(Error::Cancelled),
                 Err(error) => failed.push((configuration, error.to_string())),
             }
         }
@@ -213,20 +232,24 @@ impl WebSweepPlan<'_> {
         configuration: WebConfiguration,
         directory: &Path,
     ) -> Result<Measured> {
-        let entries = std::fs::read_dir(directory).map_err(|error| {
-            Error::Other(format!("could not read {}: {error}", directory.display()))
-        })?;
+        let attribution = std::fs::read(directory.join("meta.json"))
+            .ok()
+            .and_then(|raw| crate::metafile::attribute(&raw).ok());
+        let root = self.root.canonicalize().unwrap_or_else(|_| self.root.to_path_buf());
+        let waited_for: Option<Vec<PathBuf>> = attribution.as_ref().map(|attribution| {
+            let first = attribution.chunks.iter().filter(|c| c.load.is_on_the_critical_path());
+            first.map(|chunk| root.join(&chunk.path)).collect()
+        });
+        let mut first = TransferSize { raw: 0, gzip: 0, brotli: 0, settings: self.settings };
+        let mut files = Vec::new();
+        crate::project::files_in(directory, 8, &mut files);
 
         let mut raw = 0u64;
         let mut gzip = 0u64;
         let mut brotli = 0u64;
         let mut assets = 0usize;
 
-        for entry in entries.filter_map(|entry| entry.ok()) {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
+        for path in files {
             let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
             // Source maps and the metafile are not page weight, and counting
             // them would make every configuration look several times larger
@@ -244,6 +267,11 @@ impl WebSweepPlan<'_> {
             gzip += size.gzip;
             brotli += size.brotli;
             assets += 1;
+            if waited_for.as_ref().is_some_and(|files| files.contains(&path)) {
+                first.raw += size.raw;
+                first.gzip += size.gzip;
+                first.brotli += size.brotli;
+            }
         }
 
         if assets == 0 {
@@ -255,15 +283,14 @@ impl WebSweepPlan<'_> {
         }
 
         // Per-chunk, where the build left a metafile.
-        let initial_load = std::fs::read(directory.join("meta.json"))
-            .ok()
-            .and_then(|raw| crate::metafile::attribute(&raw).ok())
-            .map(|attribution| attribution.initial_load_bytes());
+        let initial_load = attribution.map(|attribution| attribution.initial_load_bytes());
 
         Ok(Measured {
             configuration,
             size: TransferSize { raw, gzip, brotli, settings: self.settings },
             initial_load,
+            // Nothing found where it was said to be is not a free download.
+            first: (first.raw > 0).then_some(first),
             assets,
         })
     }

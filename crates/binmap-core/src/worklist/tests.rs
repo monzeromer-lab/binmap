@@ -34,6 +34,7 @@ fn built(id: &str, bytes: u64, tests: GateResult) -> Measurement {
         },
         on_frontier: false,
         built: true,
+        gives_up: Vec::new(),
     }
 }
 
@@ -46,6 +47,7 @@ fn sweep(measured: Vec<Measurement>) -> SweepSummary {
         noise_floor_samples: 0,
         measured,
         complete: true,
+        product: Default::default(),
     }
 }
 
@@ -63,6 +65,8 @@ fn attribution(crates: &[(&str, u64)]) -> Attribution {
         drivers: Vec::new(),
         regions: Vec::new(),
         monomorphizations: Vec::new(),
+        remarks: Vec::new(),
+        delivered: None,
         attributed_bytes: crates.iter().map(|(_, bytes)| bytes).sum(),
         inferred_fraction: 0.0,
         generic_arguments_available: true,

@@ -11,7 +11,7 @@ use binmap_core::capability::{Capabilities, Capability};
 use binmap_core::config::TrustTier;
 use binmap_core::event::EngineEvent;
 use binmap_core::evidence::Evidence;
-use binmap_core::facade::{Probe, Proposal, SweepSummary};
+use binmap_core::facade::{Probe, Product, Proposal, SweepSummary};
 use binmap_core::map::Lens;
 use binmap_core::profile::{FlameFrame, Listing, ProfileReport};
 use binmap_core::reasoner::{Reasoner, ReasonerChoice};
@@ -313,7 +313,8 @@ impl AppState {
         let on_page = self.place == Place::Settings
             || matches!(self.case().map(|case| &case.subject), Some(Subject::Settings { .. }));
         let id = self.shown_configuration().filter(|_| on_page)?;
-        let build = self.sweep()?.measured.iter().find(|m| m.id == id)?;
+        let sweep = self.sweep().filter(|sweep| sweep.product == Product::Program)?;
+        let build = sweep.measured.iter().find(|m| m.id == id)?;
         let applied = self.holdings.applied.as_deref() == Some(id);
         (build.built && build.passed() && !applied).then_some(id)
     }
@@ -327,6 +328,20 @@ impl AppState {
 
     pub fn is_browsing(&self) -> bool {
         self.place == Place::Map
+    }
+
+    /// The flags that make the shown build of a page, where there are any to
+    /// add.
+    pub fn flags_to_copy(&self) -> Option<(&str, &str)> {
+        let sweep = self.sweep().filter(|sweep| sweep.product == Product::Page)?;
+        let id = self.shown_configuration()?;
+        let build = sweep.measured.iter().find(|m| m.id == id)?;
+        (build.built && !build.flags.is_empty()).then_some((id, &build.flags))
+    }
+
+    /// What can be asked about the target that is open.
+    pub fn capabilities(&self) -> Capabilities {
+        self.target().map(|target| target.capabilities.clone()).unwrap_or_default()
     }
 
     /// Go somewhere, if there is anything there.

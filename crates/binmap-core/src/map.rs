@@ -8,7 +8,8 @@
 //! Like [`crate::worklist`], this measures nothing and lives outside the
 //! interface so the harness can print it.
 
-use crate::attribution::{Owner, Region, crate_of};
+use crate::attribution::{Owner, Region, crate_of, package_of, script_of};
+use crate::capability::Capabilities;
 use crate::worklist::{
     Case, Readings, Subject, Worklist, bytes, region_changes, short_path, signed_bytes,
 };
@@ -80,6 +81,10 @@ pub struct Cell {
 pub fn area_of(function: &str) -> String {
     if function.contains("core::ptr::drop_in_place") || function.contains("core::ptr::drop_glue") {
         return "drop code".into();
+    }
+    // A package is one area, and each file of your own is one.
+    if let Some(file) = script_of(function) {
+        return package_of(file).unwrap_or_else(|| file.into());
     }
     // `memcpy [libc.so.6]` ran, and not from this file.
     if let Some((_, library)) = function.strip_suffix(']').and_then(|name| name.rsplit_once(" ["))
@@ -172,10 +177,11 @@ pub struct Detail {
     pub bad: bool,
 }
 
-/// Everything known about one area, or about the whole program.
-pub fn details(area: Option<&str>, readings: &Readings) -> Vec<Detail> {
+/// Everything known about one area, or about the whole program. What cannot be
+/// asked of this target is left out, and not called unchecked.
+pub fn details(area: Option<&str>, readings: &Readings, can: &Capabilities) -> Vec<Detail> {
     let Some(area) = area else {
-        return Worklist::read(readings, &everything())
+        return Worklist::read(readings, can)
             .scores
             .into_iter()
             .map(|score| Detail {
@@ -238,6 +244,7 @@ pub fn area_of_case(case: &Case, readings: &Readings) -> Option<String> {
     match &case.subject {
         Subject::Settings { .. } | Subject::Load => None,
         Subject::Copies { generic } => Some(area_of(generic)),
+        Subject::Weight { area } => area.clone(),
         Subject::Slowdown { function } => Some(area_of(function)),
         Subject::Crash => {
             let crash = readings.crash?;
@@ -276,6 +283,10 @@ pub fn questions(area: Option<&str>, list: &Worklist, readings: &Readings) -> Ve
                     crate::worklist::Group::DidNotHold => "Why not go smaller still?".into(),
                     _ => "Can the whole thing be smaller?".into(),
                 },
+                Subject::Weight { area: Some(area) } => {
+                    format!("Does all of {} have to be here?", short_path(area))
+                }
+                Subject::Weight { area: None } => "Does all of this have to be here?".into(),
                 Subject::Copies { generic } => {
                     format!("Why is {} in here so many times?", short_path(generic))
                 }
@@ -331,19 +342,6 @@ fn percent(share: f64) -> String {
     }
 }
 
-/// Every capability, for reading the scores without asking about a target.
-fn everything() -> crate::Capabilities {
-    use crate::Capability;
-    [
-        Capability::SizeAttribution,
-        Capability::PerformanceAttribution,
-        Capability::ConfigurationSweep,
-        Capability::CrashAnalysis,
-    ]
-    .into_iter()
-    .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,6 +379,7 @@ mod tests {
             owner: Owner::Yours,
             bytes: 100,
             largest: vec![("app::a".into(), 60), ("app::b".into(), 25)],
+            brought_in_by: Vec::new(),
         };
         let parts = inside(&region, 1);
         assert_eq!(parts, [("app::a".to_string(), 60), ("everything else".to_string(), 40)]);

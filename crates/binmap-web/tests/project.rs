@@ -207,3 +207,21 @@ fn a_package_json_with_no_name_falls_back_to_the_directory() {
     let project = discover(scratch.path()).unwrap();
     assert!(!project.name.is_empty(), "a target with no name cannot be selected");
 }
+
+#[test]
+fn what_vite_writes_a_folder_down_is_found() {
+    let root = tempfile::tempdir().unwrap();
+    write(root.path(), "package.json", r#"{ "name": "app", "devDependencies": { "vite": "6" } }"#);
+    write(root.path(), "dist/index.html", "<script src=/assets/index-a1.js></script>");
+    write(root.path(), "dist/assets/index-a1.js", "let a = 1");
+    write(root.path(), "dist/assets/index-a1.js.map", "{}");
+    write(root.path(), "dist/node_modules/x/x.js", "let x = 1");
+    let project = discover(root.path()).unwrap();
+    let scripts: Vec<String> = project
+        .assets
+        .iter()
+        .map(|asset| asset.path.strip_prefix(root.path()).unwrap().display().to_string())
+        .filter(|path| path.ends_with(".js"))
+        .collect();
+    assert_eq!(scripts, ["dist/assets/index-a1.js"]);
+}

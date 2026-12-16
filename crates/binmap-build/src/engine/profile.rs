@@ -135,6 +135,12 @@ impl Inner {
         // measuring, and for the directory it builds into.
         let _lock = crate::lock::ProjectLock::acquire(&config.target_directory)?;
 
+        if target.capabilities.is_a_page() {
+            let (report, evidence) =
+                self.page_profile(run, target, &config, events, cancellation)?;
+            return self.keep_profile(run, target, report, &evidence, events);
+        }
+
         events.emit(EngineEvent::Progress {
             run: run.clone(),
             completed: 0,
@@ -235,7 +241,18 @@ impl Inner {
                 target.name, report.duration_millis
             )));
         }
+        self.keep_profile(run, target, report, &evidence, events)
+    }
 
+    /// Compare a profile with the one before, keep it, and say what it shows.
+    fn keep_profile(
+        &self,
+        run: &RunId,
+        target: &Target,
+        report: ProfileReport,
+        evidence: &EvidenceId,
+        events: &dyn EventSink,
+    ) -> Result<String> {
         let (report, same) = {
             let mut profiles = self.profiles.lock().expect("profiles poisoned");
             let history = profiles.entry(target.id.clone()).or_default();
@@ -245,7 +262,7 @@ impl Inner {
         self.replace_findings(
             "perf",
             target,
-            self.profile_findings(&report, &evidence),
+            self.profile_findings(&report, evidence),
             run,
             events,
         );
@@ -373,7 +390,7 @@ fn summary(report: &ProfileReport) -> String {
 }
 
 /// What the evidence record keeps: the counts, as the sampler saw them.
-fn transcript_of(report: &ProfileReport) -> String {
+pub(super) fn transcript_of(report: &ProfileReport) -> String {
     let mut text = format!(
         "{}\n{} looks found a thread waiting\n{} samples unresolved\n",
         report.describe(),

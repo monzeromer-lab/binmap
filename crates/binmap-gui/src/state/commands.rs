@@ -4,6 +4,7 @@ use super::{Action, AppState, Overlay, Place, permission};
 use crate::control::Control;
 use binmap_core::capability::Capability;
 use binmap_core::config::TrustTier;
+use binmap_core::facade::Product;
 use binmap_core::map::Lens;
 use binmap_core::worklist::{Question, Subject, short_path};
 
@@ -192,14 +193,21 @@ impl AppState {
                 let label = "Apply to Cargo.toml, after showing the lines".to_string();
                 add(label, Action::Propose(id.to_string()));
             }
-            if let Some(id) = self.shown_configuration() {
+            let page = h.sweep.as_ref().is_some_and(|sweep| sweep.product == Product::Page);
+            if let Some((id, _)) = self.flags_to_copy() {
+                add("Copy the flags".into(), Action::CopyPatch(id.to_string()));
+            }
+            if let Some(id) = self.shown_configuration().filter(|_| !page) {
                 add("Copy the patch".into(), Action::CopyPatch(id.to_string()));
             }
             if !self.show_all {
                 add("Show every build".into(), Action::ShowAll);
             }
             for build in h.sweep.iter().flat_map(|sweep| &sweep.measured) {
-                let label = format!("Look at the build with {}", build.flags);
+                let label = match build.flags.as_str() {
+                    "" => "Look at the build with your own settings".to_string(),
+                    flags => format!("Look at the build with {flags}"),
+                };
                 add(label, Action::Configuration(build.id.clone()));
             }
         }

@@ -7,7 +7,7 @@ use crate::state::{Action, AppState, permission};
 use crate::theme::MONO;
 use crate::widgets::{self, button, heading, mono, primary, quiet_button, row, swatch};
 use binmap_core::config::TrustTier;
-use binmap_core::facade::{Measurement, SweepSummary};
+use binmap_core::facade::{Measurement, Product, SweepSummary};
 use binmap_core::gate::{Gate, GateResult};
 use binmap_core::worklist::{bytes, cost_of, duration, signed_bytes};
 use gpui_kit::prelude::*;
@@ -18,7 +18,16 @@ pub fn page(ui: &Ui, s: &AppState) -> Div {
     let c = ui.c;
     let Some(sweep) = s.sweep() else { return div() };
     let passed = sweep.measured.iter().filter(|m| m.built && m.passed()).count();
-    let mut about = format!("{} builds, {passed} passed your checks.", sweep.measured.len());
+    let mut about = match sweep.product {
+        Product::Program => {
+            format!("{} builds, {passed} passed your checks.", sweep.measured.len())
+        }
+        Product::Page => format!(
+            "{} builds, {passed} worked. A size is what a first visit downloads, compressed. \
+             Nothing has run them.",
+            sweep.measured.len()
+        ),
+    };
     if !sweep.complete {
         about += " It was stopped before the end, so there may be better ones.";
     }
@@ -329,9 +338,11 @@ fn table(ui: &Ui, sweep: &SweepSummary, shown: Option<&str>, all: bool) -> Div {
         }
         let own: Vec<_> =
             m.settings.iter().filter(|setting| !shared.contains(setting)).cloned().collect();
+        let yours = sweep.product == Product::Page && m.flags.is_empty();
         let (verdict, colour) = match m.rejected_by() {
             _ if !m.built => ("Does not build".to_string(), c.bad),
             Some(gate) => (sentence(failed(gate)), c.bad),
+            None if sweep.product == Product::Page => ("Builds".into(), c.quiet),
             None => ("Passes".into(), c.good),
         };
         let row = ui
@@ -349,7 +360,18 @@ fn table(ui: &Ui, sweep: &SweepSummary, shown: Option<&str>, all: bool) -> Div {
                     .hover(move |s| s.bg(c.raised)),
                 Action::Configuration(m.id.clone()),
             )
-            .child(div().flex_1().min_w_0().text_color(c.ink).child(words(&own)))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(10.))
+                    .text_color(c.ink)
+                    .child(words(&own))
+                    .when(yours, |name| {
+                        name.child(div().text_color(c.quiet).child("What you have now"))
+                    }),
+            )
             .child(number(m.size_bytes.map(bytes).unwrap_or_else(|| "none".into())))
             .child(number(m.size_delta.map(signed_bytes).unwrap_or_default()))
             .when(running, |row| {
@@ -378,7 +400,10 @@ fn table(ui: &Ui, sweep: &SweepSummary, shown: Option<&str>, all: bool) -> Div {
                 .child(head("Change"))
                 .when(running, |row| row.child(head("Run time")))
                 .when(building, |row| row.child(head("Build takes")))
-                .child(div().flex_none().w(px(150.)).child("Your checks")),
+                .child(div().flex_none().w(px(150.)).child(match sweep.product {
+                    Product::Program => "Your checks",
+                    Product::Page => "Result",
+                })),
         )
         .children(rows)
         .when(few, |d| {
@@ -394,7 +419,8 @@ fn table(ui: &Ui, sweep: &SweepSummary, shown: Option<&str>, all: bool) -> Div {
 /// What the selected build was put through.
 pub fn checks(ui: &Ui, s: &AppState) -> Div {
     let c = ui.c;
-    let outcomes = shown(s).map(|(_, m)| m.gates.outcomes.as_slice()).unwrap_or_default();
+    let Some((_, m)) = shown(s) else { return div() };
+    let outcomes = &m.gates.outcomes;
     div().flex().flex_col().child(heading(ui, "Your checks").mb(px(8.))).children(
         outcomes.iter().map(|outcome| {
             let (mark, word, colour) = match &outcome.result {
@@ -422,10 +448,20 @@ pub fn checks(ui: &Ui, s: &AppState) -> Div {
 pub fn actions(ui: &Ui, s: &AppState) -> Div {
     let c = ui.c;
     let bar = action_bar(ui);
-    let Some((_, m)) = shown(s) else { return bar };
-    let copy = button(ui, "copy", "Copy the patch", Action::CopyPatch(m.id.clone()));
+    let Some((sweep, m)) = shown(s) else { return bar };
     let say = |text: &'static str| div().flex_1().text_color(c.quiet).child(text);
 
+    if sweep.product == Product::Page {
+        let text = |text: String| div().flex_1().min_w_0().text_color(c.quiet).child(text);
+        return match (m.built, m.flags.is_empty()) {
+            (false, _) => bar.child(text("esbuild would not build this one.".into())),
+            (true, true) => bar.child(text("This is what your build script does now.".into())),
+            (true, false) => bar
+                .child(primary(ui, "copy", "Copy the flags", Action::CopyPatch(m.id.clone())))
+                .child(text(format!("Add {} to your build script. Binmap does not.", m.flags))),
+        };
+    }
+    let copy = button(ui, "copy", "Copy the patch", Action::CopyPatch(m.id.clone()));
     if let Some(proposal) = &s.proposal {
         let write = match Control::may_write(s.tier) {
             true => primary(ui, "write", "Write the change", Action::Write),
@@ -565,6 +601,15 @@ pub fn words(settings: &[(String, String)]) -> String {
             ("debug", "0" | "false" | "none") => "no debug info".into(),
             ("overflow-checks", "false") => "no overflow checks".into(),
             ("overflow-checks", "true") => "overflow checks".into(),
+            ("target", "esnext") => "for the newest browsers".into(),
+            ("target", year) if year.starts_with("es20") => {
+                format!("for browsers since {}", &year[2..])
+            }
+            ("splitting", "true") => "split into parts".into(),
+            ("splitting", "false") => "in one part".into(),
+            ("minify", "true") => "minified".into(),
+            ("minify", "false") => "not minified".into(),
+            ("NODE_ENV", mode) => format!("{mode} mode"),
             (axis, value) => format!("{axis} {value}"),
         })
         .collect();

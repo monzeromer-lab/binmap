@@ -337,7 +337,7 @@ pub fn attribute(table: &SymbolTable, own_crates: &[String]) -> Attribution {
             let mut largest: Vec<(String, u64)> = items.into_iter().collect();
             largest.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
             largest.truncate(LARGEST);
-            Region { name, owner, bytes, largest }
+            Region { name, owner, bytes, largest, brought_in_by: Vec::new() }
         })
         .collect();
     regions.sort_by_key(|region| std::cmp::Reverse(region.bytes));
@@ -348,6 +348,8 @@ pub fn attribute(table: &SymbolTable, own_crates: &[String]) -> Attribution {
         drivers,
         regions,
         monomorphizations,
+        remarks: Vec::new(),
+        delivered: None,
         inferred_fraction: table.inferred_fraction,
         generic_arguments_available: table.mangling() != Some(Mangling::Legacy),
     }

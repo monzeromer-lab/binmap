@@ -119,6 +119,8 @@ pub struct WebProject {
     pub root: PathBuf,
     pub name: String,
     pub bundler: Option<Bundler>,
+    /// What `package.json` calls its commands.
+    pub scripts: std::collections::BTreeMap<String, String>,
     /// Where the build landed, if it has been built.
     pub output_directory: Option<PathBuf>,
     pub assets: Vec<Asset>,
@@ -222,6 +224,7 @@ pub fn discover(root: &Path) -> Result<WebProject> {
         root: root.to_path_buf(),
         name,
         bundler,
+        scripts: package.scripts,
         output_directory,
         assets,
         metafile,
@@ -275,15 +278,12 @@ fn detect(
 
 /// Every JavaScript asset in a directory, with its map where one exists.
 ///
-/// One level deep only. A `dist` with nested route directories is common, but
-/// so is a `dist/assets` full of images, and walking everything to find them
-/// costs more than it returns for a first pass.
+/// A few levels deep: Vite writes everything into `dist/assets`.
 fn collect_assets(directory: &Path) -> Vec<Asset> {
-    let Ok(entries) = std::fs::read_dir(directory) else { return Vec::new() };
-    let mut assets: Vec<Asset> = entries
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .filter(|path| path.is_file())
+    let mut files = Vec::new();
+    files_in(directory, 4, &mut files);
+    let mut assets: Vec<Asset> = files
+        .into_iter()
         .filter(|path| {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
             // `.map` is not an asset a user downloads, and `.d.ts` is not
@@ -301,6 +301,20 @@ fn collect_assets(directory: &Path) -> Vec<Asset> {
         .collect();
     assets.sort_by(|left, right| left.path.cmp(&right.path));
     assets
+}
+
+/// Every file in a directory and the ones inside it, `deep` levels down.
+/// Links are not followed, so this ends.
+pub(crate) fn files_in(directory: &Path, deep: usize, found: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(directory) else { return };
+    for entry in entries.filter_map(|entry| entry.ok()) {
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_file() {
+            found.push(entry.path());
+        } else if kind.is_dir() && deep > 0 && entry.file_name() != "node_modules" {
+            files_in(&entry.path(), deep - 1, found);
+        }
+    }
 }
 
 /// esbuild's metafile, under whichever name it was written.

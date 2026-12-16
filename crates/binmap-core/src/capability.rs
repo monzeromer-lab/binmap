@@ -43,7 +43,7 @@ impl Capability {
     pub fn describe(self) -> &'static str {
         match self {
             Capability::ConfigurationSweep => "sweep build configurations",
-            Capability::SizeAttribution => "attribute size to crates and functions",
+            Capability::SizeAttribution => "attribute size to packages and functions",
             Capability::CompressedSize => "report gzip and brotli sizes",
             Capability::SourceMapping => "map the artifact back to source",
             Capability::Monomorphization => "group generic instantiations",
@@ -74,6 +74,11 @@ impl Capabilities {
 
     pub fn has(&self, capability: Capability) -> bool {
         self.0.contains(&capability)
+    }
+
+    /// Whether this is a page that is served, and not a program on disk.
+    pub fn is_a_page(&self) -> bool {
+        self.has(Capability::LoadTime)
     }
 
     pub fn iter(&self) -> impl Iterator<Item = Capability> + '_ {
@@ -159,7 +164,7 @@ mod tests {
                 .collect();
         assert_eq!(
             several.sentence(),
-            "Binmap can sweep build configurations, attribute size to crates and functions and disassemble."
+            "Binmap can sweep build configurations, attribute size to packages and functions and disassemble."
         );
 
         assert_eq!(Capabilities::none().sentence(), "Nothing Binmap can measure yet.");

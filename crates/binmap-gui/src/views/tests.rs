@@ -130,3 +130,35 @@ fn a_build_that_failed_its_checks_is_offered_nowhere() {
     assert!(!offered(&control.state).contains(&failed));
     assert!(control.state.commands("").iter().all(|command| command.action != failed));
 }
+
+#[test]
+fn the_flags_of_a_page_are_copied_and_never_written() {
+    let can = [Capability::LoadTime, Capability::SizeAttribution, Capability::ConfigurationSweep];
+    let engine = ScriptedEngine::new()
+        .with_target("web::shop", "bundle", &can)
+        .with_sizes(&[("lodash", Owner::Dependency, 900), ("src/a.ts", Owner::Yours, 10)])
+        .with_page_sweep("web::shop", 3)
+        .finishing();
+    let mut control = Control::new(Arc::new(engine), "shop");
+    control.act(Action::SetTier(TrustTier::Tune));
+    control.act(Action::Check(Question::Settings));
+    for place in places(&control) {
+        control.act(Action::Go(place.clone()));
+        assert_eq!(missing(&control.state), [], "on {place:?}");
+        assert_eq!(control.state.can_apply(), None);
+    }
+
+    control.act(Action::Go(Place::Settings));
+    control.act(Action::Configuration("build-1".into()));
+    let copy = Action::CopyPatch("build-1".into());
+    assert!(offered(&control.state).contains(&copy));
+    let copied = control.act(copy);
+    assert!(
+        matches!(&copied, Some(crate::control::Effect::Copy(text)) if text == "--target=es2016")
+    );
+
+    // There is nothing to add to what they have.
+    control.act(Action::Configuration("build-0".into()));
+    let copy = Action::CopyPatch("build-0".into());
+    assert!(!offered(&control.state).contains(&copy));
+}

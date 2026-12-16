@@ -165,7 +165,7 @@ pub fn map(ui: &Ui, s: &AppState, view: Size<Pixels>) -> Div {
                 .child(div().min_w_0().truncate().text_color(c.quiet).child(s.lens.key())),
         )
         .child(div().flex().flex_1().min_h_0().gap(px(8.)).children(columns))
-        .child(legend(ui, s.lens, hidden))
+        .child(legend(ui, s.lens, &groups, hidden))
         .children(note.map(|note| div().flex_none().text_color(c.warn).child(note)))
 }
 
@@ -225,11 +225,11 @@ fn tile(
         })
 }
 
-fn legend(ui: &Ui, lens: Lens, hidden: usize) -> Div {
+fn legend(ui: &Ui, lens: Lens, groups: &[(Owner, u64, Vec<&Cell>)], hidden: usize) -> Div {
     let c = ui.c;
     let solid = gpui_kit::solid_background;
     let entries: Vec<(gpui_kit::Background, &'static str)> = match lens {
-        Lens::Size => Owner::ALL.iter().map(|owner| (c.owner(*owner).0, owner.label())).collect(),
+        Lens::Size => groups.iter().map(|(owner, ..)| (c.owner(*owner).0, owner.label())).collect(),
         Lens::Time => vec![
             (solid(c.heat[0]), "None seen"),
             (solid(c.heat[2]), "Some"),
@@ -268,7 +268,7 @@ fn empty(ui: &Ui, s: &AppState) -> Div {
         .gap(px(10.))
         .child(heading(ui, "There is no map yet").text_size(px(21.)))
         .child(div().text_color(ui.c.quiet).child(match here {
-            true => Question::Size.price(),
+            true => Question::Size.price(&s.capabilities()),
             false => "This program's file cannot be read for sizes.",
         }))
         .when(here && s.progress.is_none(), |d| {
@@ -297,7 +297,7 @@ pub fn about(ui: &Ui, s: &AppState) -> Div {
             (owner, name.to_string())
         }
     };
-    let facts = details(region, &readings).into_iter().map(|detail| {
+    let facts = details(region, &readings, &s.capabilities()).into_iter().map(|detail| {
         row()
             .py(px(8.))
             .border_t_1()
@@ -354,6 +354,21 @@ pub fn about(ui: &Ui, s: &AppState) -> Div {
             )
         });
 
+    let chain = region
+        .and_then(|name| readings.attribution?.regions.iter().find(|region| region.name == name))
+        .filter(|region| region.brought_in_by.len() > 1)
+        .map(|region| {
+            let steps = region.brought_in_by.iter().enumerate().map(|(index, file)| {
+                let word = if index == 0 { "starts at" } else { "imports" };
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(div().flex_none().w(px(58.)).text_color(c.quiet).child(word))
+                    .child(mono(file.clone()).min_w_0())
+            });
+            card(ui).mt(px(20.)).gap(px(6.)).child(heading(ui, "Why it is here")).children(steps)
+        });
+
     // Of the whole program only: no area is divided this way.
     let kinds =
         readings.attribution.filter(|a| region.is_none() && !a.drivers.is_empty()).map(|a| {
@@ -396,6 +411,7 @@ pub fn about(ui: &Ui, s: &AppState) -> Div {
         .when(!asked.is_empty(), |d| {
             d.child(heading(ui, "Worth asking").mt(px(20.)).mb(px(8.))).children(asks)
         })
+        .children(chain)
         .children(largest)
         .children(kinds);
     panel(ui).flex_none().w(px(ABOUT)).child(content)

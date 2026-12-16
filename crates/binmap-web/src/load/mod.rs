@@ -2,6 +2,7 @@
 
 pub mod chrome;
 pub mod serve;
+pub(crate) use serve::decoded;
 pub mod trace;
 
 use binmap_core::error::{Error, Result};

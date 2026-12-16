@@ -15,8 +15,8 @@ use std::path::PathBuf;
 pub(super) fn target(config: &ProjectConfig) -> Option<Target> {
     let capabilities: Capabilities = [Capability::LoadTime].into_iter().collect();
     if config.root.join("package.json").is_file() {
-        // Only what this engine does for it, and not all that could be done.
         let project = binmap_web::project::discover(&config.root).ok()?;
+        let capabilities = super::web::capabilities(config, &project);
         return Some(Target { capabilities, ..project.target() });
     }
     config.load.folder.as_ref().map(|folder| {
@@ -138,9 +138,24 @@ mod tests {
         assert!(config.target_directory.ends_with("node_modules/.binmap"));
         let target = target(&config).unwrap();
         assert_eq!(target.name, "shop");
-        assert_eq!(target.capabilities.iter().collect::<Vec<_>>(), [Capability::LoadTime]);
+        for asked in [Capability::ConfigurationSweep, Capability::PerformanceAttribution] {
+            assert!(!target.capabilities.has(asked), "nothing here says how: {asked}");
+        }
         let error = folder(&config).unwrap_err().to_string();
         assert!(error.contains("not been built"), "{error}");
+    }
+
+    #[test]
+    fn a_page_is_offered_a_sweep_and_a_profile_where_the_project_says_how() {
+        let root = tempfile::tempdir().unwrap();
+        let package = r#"{ "name": "shop",
+            "scripts": { "build": "esbuild src/a.ts --bundle --outdir=dist" } }"#;
+        std::fs::write(root.path().join("package.json"), package).unwrap();
+        let mut config = ProjectConfig::new(root.path());
+        config.perf.arguments = vec!["bench.js".into()];
+        let target = target(&config).unwrap();
+        assert!(target.capabilities.has(Capability::ConfigurationSweep));
+        assert!(target.capabilities.has(Capability::PerformanceAttribution));
     }
 
     #[test]

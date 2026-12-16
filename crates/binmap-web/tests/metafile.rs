@@ -440,3 +440,22 @@ fn how_much_a_module_shrank_on_the_way_in_is_available() {
 
     assert!(attribution.shrinkage("src/never-existed.ts").is_none());
 }
+
+#[test]
+fn the_style_sheet_of_an_entry_is_waited_for() {
+    // No output imports it. esbuild names it on the script it was made beside.
+    let metafile = json!({
+        "inputs": {
+            "src/a.ts": {"bytes": 10, "imports": [{"path": "src/a.css", "kind": "import-statement"}]},
+            "src/a.css": {"bytes": 10, "imports": []},
+        },
+        "outputs": {
+            "dist/a.js": {"bytes": 50, "entryPoint": "src/a.ts", "cssBundle": "dist/a.css",
+                "imports": [], "inputs": {"src/a.ts": {"bytesInOutput": 50}}},
+            "dist/a.css": {"bytes": 70, "imports": [], "inputs": {"src/a.css": {"bytesInOutput": 70}}},
+        }
+    });
+    let attribution = attribute(metafile.to_string().as_bytes()).unwrap();
+    assert_eq!(attribution.initial_load_bytes(), 120);
+    assert_eq!(attribution.imported_by()["src/a.css"], Some("src/a.ts"));
+}

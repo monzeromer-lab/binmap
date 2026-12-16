@@ -115,7 +115,7 @@ fn unchecked(ui: &Ui, s: &AppState, question: Question) -> Div {
                 .flex_col()
                 .min_w_0()
                 .child(heading(ui, question.title()))
-                .child(div().text_color(ui.c.quiet).child(question.price())),
+                .child(div().text_color(ui.c.quiet).child(question.price(&s.capabilities()))),
         )
         .child(match s.progress {
             // One thing at a time, and the strip says which.

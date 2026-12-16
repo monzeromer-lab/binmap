@@ -20,7 +20,12 @@ fn writing(
 }
 
 fn plan<'a>(root: &'a Path, matrix: WebMatrix) -> WebSweepPlan<'a> {
-    WebSweepPlan { root, entry: "src/index.ts", matrix, settings: CompressionSettings::default() }
+    WebSweepPlan {
+        root,
+        baseline: WebConfiguration::default(),
+        matrix,
+        settings: CompressionSettings::default(),
+    }
 }
 
 #[test]
@@ -292,4 +297,20 @@ fn tree_shaking_is_only_mentioned_when_it_is_turned_off() {
     let off = WebConfiguration { tree_shaking: false, ..WebConfiguration::default() };
     assert!(!on.flags().iter().any(|f| f.contains("tree-shaking")));
     assert!(off.flags().iter().any(|f| f == "--tree-shaking=false"));
+}
+
+#[test]
+fn of_builds_as_small_as_each_other_the_one_that_changes_least_is_picked() {
+    // Seen on `corpus/web`: splitting did all the work, and an older target
+    // was recommended along with it.
+    let scratch = tempfile::tempdir().unwrap();
+    let sweep = plan(scratch.path(), WebMatrix::default())
+        .run(|configuration, _, directory| {
+            let size = if configuration.splitting { 10 } else { 500 };
+            std::fs::write(directory.join("index.js"), "x".repeat(size)).unwrap();
+            Ok(())
+        })
+        .unwrap();
+    let wanted = WebConfiguration { splitting: true, ..WebConfiguration::default() };
+    assert_eq!(sweep.smallest().unwrap().configuration, wanted);
 }

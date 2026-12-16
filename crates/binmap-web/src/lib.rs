@@ -12,11 +12,13 @@
 //! target simply does not offer `Disassembly`, and the interface says so
 //! instead of offering a button that fails.
 
+pub mod command;
 pub mod configuration;
 pub mod findings;
 pub mod load;
 pub mod metafile;
 pub mod project;
+pub mod report;
 pub mod size;
 pub mod sourcemap;
 pub mod sweep;

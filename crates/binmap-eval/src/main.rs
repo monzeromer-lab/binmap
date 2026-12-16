@@ -302,9 +302,10 @@ struct CrashOptions {
 struct WebSweepOptions {
     /// The project to open.
     root: PathBuf,
-    /// The entry point, relative to the root.
-    #[arg(long, default_value = "src/index.ts")]
-    entry: String,
+    /// The entry point, relative to the root. Without one, the project's own
+    /// build script says, and is what the rest is compared with.
+    #[arg(long)]
+    entry: Option<String>,
     /// Sweep only the target axis — the one nobody measures on their own code.
     #[arg(long)]
     targets_only: bool,
@@ -503,20 +504,15 @@ fn size(options: &Options) -> Result<bool, String> {
             })?,
     };
 
-    let events = Arc::new(Printer::new());
-    let (_, _) = engine
-        .start(Request::AttributeSize { target: target.id.clone() }, events.clone())
-        .map_err(|error| error.to_string())?;
-    events.wait();
-
-    let Some(attribution) = engine.attribution(&target.id) else {
-        // Exiting nonzero with nothing on stderr leaves the reader guessing.
-        // If the run failed, that reason is the answer; if it somehow did not,
-        // say that instead of printing an empty report.
-        return Err(events
-            .failure()
-            .unwrap_or_else(|| "the attribution finished without producing a result".to_string()));
-    };
+    // Asked of the run and not of what the engine holds: an earlier session's
+    // sizes are still there when this one fails.
+    run_to_end(&engine, Request::AttributeSize { target: target.id.clone() })?;
+    let attribution = engine
+        .attribution(&target.id)
+        .ok_or("the attribution finished without producing a result")?;
+    if let Some(sent) = &attribution.delivered {
+        return page_size(&attribution, sent);
+    }
 
     println!();
     println!("by category:");
@@ -600,6 +596,21 @@ fn choose(
             }
         }
     })
+}
+
+/// What a page's build is made of. It has packages, and no generics.
+fn page_size(
+    attribution: &binmap_core::attribution::Attribution,
+    sent: &binmap_core::attribution::Delivered,
+) -> Result<bool, String> {
+    println!("\npackages:");
+    for group in attribution.crates.iter().take(12) {
+        println!("  {:<30} {:>12}  ({} files)", group.key, group.bytes, group.symbols);
+    }
+    println!("\n{} bytes attributed", attribution.attributed_bytes);
+    println!("{} compressed for a first visit, {} for later", sent.first, sent.later);
+    println!("compression: {}", sent.compression);
+    Ok(true)
 }
 
 /// Start a request and wait for its terminal event.
@@ -976,7 +987,7 @@ fn todo(options: &TodoOptions) -> Result<bool, String> {
         println!("\nNot checked yet");
     }
     for question in &list.unchecked {
-        println!("  {:<32} {}", question.title(), question.price());
+        println!("  {:<32} {}", question.title(), question.price(&target.capabilities));
     }
 
     if options.log {
@@ -1033,7 +1044,7 @@ fn map(options: &MapOptions) -> Result<bool, String> {
     }
     let list = engine.worklist(&target.id);
     if let Some(area) = &options.area {
-        for detail in details(Some(area), &readings) {
+        for detail in details(Some(area), &readings, &target.capabilities) {
             println!("  {:<20} {}", detail.label, detail.value);
         }
         for asked in questions(Some(area), &list, &readings) {
@@ -1046,6 +1057,9 @@ fn map(options: &MapOptions) -> Result<bool, String> {
     let cells = cells(lens, &readings);
     for owner in Owner::ALL {
         let mine: Vec<_> = cells.iter().filter(|cell| cell.owner == owner).collect();
+        if mine.is_empty() {
+            continue;
+        }
         let total: u64 = mine.iter().map(|cell| cell.bytes).sum();
         println!("\n{} {}", owner.label(), binmap_core::worklist::bytes(total));
         for cell in mine.iter().take(12) {
@@ -1213,6 +1227,15 @@ fn run_sweep(engine: &BinmapEngine, options: &Options) -> Result<(SweepState, St
 
 fn sweep(options: &Options) -> Result<bool, String> {
     let engine = open(options)?;
+    let page = engine
+        .targets()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|target| options.target.as_ref().is_none_or(|wanted| target.id == *wanted))
+        .filter(|target| target.capabilities.is_a_page());
+    if let Some(page) = page {
+        return page_sweep(&engine, options, &page);
+    }
     let (state, target_id) = run_sweep(&engine, options)?;
 
     println!("\nfrontier, smallest first:");
@@ -1240,6 +1263,31 @@ fn sweep(options: &Options) -> Result<bool, String> {
         println!("\nexported to {} — {}", path.display(), report.describe());
     }
 
+    Ok(true)
+}
+
+fn page_sweep(
+    engine: &BinmapEngine,
+    options: &Options,
+    page: &binmap_core::Target,
+) -> Result<bool, String> {
+    run_to_end(engine, Request::Sweep { target: page.id.clone() })?;
+    let mut summary = engine
+        .sweeps()
+        .into_iter()
+        .find(|sweep| sweep.target == page.id)
+        .ok_or("the sweep finished and left no result")?;
+    summary.measured.sort_by_key(|build| build.size_bytes.unwrap_or(u64::MAX));
+    println!("\nfirst download, compressed, smallest first:");
+    for build in &summary.measured {
+        let size = build.size_bytes.map_or("does not build".into(), |size| format!("{size} bytes"));
+        let flags = if build.flags.is_empty() { "your own settings" } else { &build.flags };
+        println!("  {size:>16}  {flags}");
+    }
+    if let Some(path) = &options.export {
+        let described = engine.export(page, path).map_err(|error| error.to_string())?;
+        println!("\nexported to {} — {described}", path.display());
+    }
     Ok(true)
 }
 
@@ -1677,34 +1725,45 @@ fn web_sweep(options: &WebSweepOptions) -> Result<bool, String> {
         if options.targets_only { WebMatrix::targets_only() } else { WebMatrix::default() };
 
     println!("{}", project.describe());
-    println!("sweeping {} configurations of {}", matrix.cardinality(), options.entry);
+    let command = match &options.entry {
+        Some(entry) => binmap_web::command::BuildCommand {
+            script: "--entry".into(),
+            entries: vec![entry.clone()],
+            configuration: Default::default(),
+            own_target: None,
+            passed_on: vec!["--format=esm".into()],
+        },
+        None => binmap_web::command::BuildCommand::read(&project.scripts)
+            .map_err(|error| format!("{error}. Name a file to start from with --entry"))?,
+    };
+    println!(
+        "sweeping {} configurations of {}",
+        matrix.cardinality(),
+        command.entries.join(" and ")
+    );
 
     let settings = binmap_web::CompressionSettings::default();
     let plan = binmap_web::sweep::WebSweepPlan {
         root: &options.root,
-        entry: &options.entry,
+        baseline: command.configuration,
         matrix,
         settings,
     };
 
     let root = options.root.clone();
-    let entry = options.entry.clone();
     let sweep = plan
-        .run(|configuration, flags, directory| {
-            let mut command = std::process::Command::new("npx");
-            command
+        .run(|configuration, _, directory| {
+            let mut esbuild = std::process::Command::new("npx");
+            esbuild
                 .current_dir(&root)
                 .arg("--no-install")
                 .arg("esbuild")
-                .arg(&entry)
-                .arg("--bundle")
-                .arg("--format=esm")
+                .args(command.arguments(configuration))
                 .arg("--sourcemap")
                 .arg("--metafile=".to_string() + &directory.join("meta.json").display().to_string())
-                .arg("--outdir=".to_string() + &directory.display().to_string())
-                .args(flags);
+                .arg("--outdir=".to_string() + &directory.display().to_string());
 
-            let output = command.output().map_err(|error| {
+            let output = esbuild.output().map_err(|error| {
                 binmap_core::Error::Other(format!("could not run esbuild: {error}"))
             })?;
             if !output.status.success() {
@@ -1731,7 +1790,7 @@ fn web_sweep(options: &WebSweepOptions) -> Result<bool, String> {
 
     println!("\nsmallest first, by transfer size:");
     let mut ranked: Vec<_> = sweep.measured.iter().collect();
-    ranked.sort_by_key(|m| m.size.transfer());
+    ranked.sort_by_key(|m| m.download());
     for measured in ranked.iter().take(12) {
         println!(
             "  {:<34} {:>8} raw  {:>8} transfer{}{}",
@@ -2209,37 +2268,9 @@ fn v8(options: &V8Options) -> Result<bool, String> {
     let mut profile = binmap_web::v8::read(&raw).map_err(|error| error.to_string())?;
     println!("{}", profile.describe());
 
-    // Map through whichever source map covers each frame. The maps are loaded
-    // once and looked up per frame, rather than once per frame.
     if let Some(project) = &options.project {
-        let discovered =
-            binmap_web::project::discover(project).map_err(|error| error.to_string())?;
-        let mut maps: Vec<(String, binmap_web::sourcemap::SourceAttribution)> = Vec::new();
-        let mut lookups: std::collections::BTreeMap<String, sourcemap::SourceMap> =
-            Default::default();
-
-        for asset in &discovered.assets {
-            let Some(map_path) = &asset.map else { continue };
-            let Ok(bytes) = std::fs::read(map_path) else { continue };
-            let Ok(map) = sourcemap::SourceMap::from_reader(&bytes[..]) else { continue };
-            let name = asset
-                .path
-                .file_name()
-                .map(|name| name.to_string_lossy().to_string())
-                .unwrap_or_default();
-            lookups.insert(name, map);
-        }
-        let _ = &mut maps;
-
-        println!("{} source maps loaded", lookups.len());
-        binmap_web::v8::map_through(&mut profile, |url, line, column| {
-            // V8 reports a url; a map is keyed by the asset's file name, which
-            // is the last path segment of that url.
-            let name = url.rsplit('/').next()?;
-            let map = lookups.get(name)?;
-            let token = map.lookup_token(line, column)?;
-            Some((token.get_source()?.to_string(), token.get_src_line() + 1))
-        });
+        let found = binmap_web::v8::map_through_files(&mut profile, project);
+        println!("{found} source maps loaded");
     }
 
     let shown: Vec<&binmap_web::v8::Hot> =

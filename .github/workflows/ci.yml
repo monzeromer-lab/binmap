@@ -277,6 +277,19 @@ jobs:
             echo "$output" | grep -q "$rule" || { echo "::error::$rule did not fire"; exit 1; }
           done
 
+      # What the application does, and not the crate under it: every question
+      # it can answer about a page, through the engine.
+      - name: The engine measures a page
+        run: |
+          cargo build --release -p binmap-eval
+          printf '[perf]\narguments = ["bench.js"]\nseconds = 60\n' > corpus/web/binmap.toml
+          ./target/release/binmap-eval size corpus/web-heavy
+          ./target/release/binmap-eval sweep corpus/web | tee /tmp/sweep.out
+          grep -q "your own settings" /tmp/sweep.out
+          ./target/release/binmap-eval profile corpus/web | tee /tmp/profile.out
+          grep -q "src/analysis.ts::analyse" /tmp/profile.out
+          rm corpus/web/binmap.toml
+
   replay:
     name: Phase 4, following a crash back
     runs-on: ubuntu-latest

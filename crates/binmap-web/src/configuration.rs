@@ -116,6 +116,20 @@ impl WebConfiguration {
         flags
     }
 
+    /// How many settings two configurations do not share.
+    pub fn differences(&self, other: &Self) -> usize {
+        [
+            self.target != other.target,
+            self.minify != other.minify,
+            self.tree_shaking != other.tree_shaking,
+            self.splitting != other.splitting,
+            self.production != other.production,
+        ]
+        .into_iter()
+        .filter(|differs| *differs)
+        .count()
+    }
+
     /// A stable, readable name.
     ///
     /// Used as a directory name and a session key, so it has to be filesystem

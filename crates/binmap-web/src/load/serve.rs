@@ -99,7 +99,7 @@ fn file(folder: &Path, path: &str) -> Option<PathBuf> {
     (wanted.starts_with(folder) && wanted.is_file()).then_some(wanted)
 }
 
-fn decoded(path: &str) -> Option<String> {
+pub(crate) fn decoded(path: &str) -> Option<String> {
     let mut bytes = Vec::with_capacity(path.len());
     let mut rest = path.bytes();
     while let Some(byte) = rest.next() {
