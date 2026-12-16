@@ -15,7 +15,7 @@
 //! - **Register order.** See `registers.rs`; nothing here indexes a register
 //!   array directly.
 
-use crate::registers::Registers;
+use crate::registers::{Registers, Vectors};
 use binmap_core::error::{Error, Result};
 use object::Endianness;
 use object::elf;
@@ -50,6 +50,8 @@ pub struct Thread {
     /// The signal that stopped it, where the note recorded one.
     pub signal: i32,
     pub registers: Registers,
+    /// Its floating-point registers, where the core has them.
+    pub vectors: Option<Vectors>,
     /// The address the signal was about, where it was about one.
     pub fault: Option<u64>,
 }
@@ -148,6 +150,11 @@ impl CoreDump {
                             x if x == elf::NT_SIGINFO.0 => {
                                 if let Some(thread) = dump.threads.last_mut() {
                                     thread.fault = parse_fault(note.desc());
+                                }
+                            }
+                            x if x == elf::NT_PRFPREG.0 => {
+                                if let Some(thread) = dump.threads.last_mut() {
+                                    thread.vectors = Vectors::from_fpregset(note.desc());
                                 }
                             }
                             x if x == elf::NT_PRPSINFO.0 => {
@@ -267,7 +274,7 @@ fn parse_prstatus(descriptor: &[u8]) -> Option<Thread> {
         .get(32..36)
         .map(|bytes| i32::from_le_bytes(bytes.try_into().expect("4 bytes")))?;
     let registers = Registers::from_prstatus(descriptor)?;
-    Some(Thread { pid, signal, registers, fault: None })
+    Some(Thread { pid, signal, registers, vectors: None, fault: None })
 }
 
 /// What an `NT_SIGINFO` note says about the address that faulted.

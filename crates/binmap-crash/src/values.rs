@@ -379,8 +379,7 @@ impl<'a> Reader<'a> {
             }
             let rest = size.saturating_sub(bytes.len());
             let wanted = piece.size_in_bits.map_or(rest, |bits| (bits / 8) as usize).min(rest);
-            let word = |value: u64| -> Result<Vec<u8>, Held> {
-                let bytes = value.to_le_bytes();
+            let first = |bytes: &[u8]| -> Result<Vec<u8>, Held> {
                 let kept = bytes.get(..wanted);
                 Ok(kept.ok_or(Held::Unreadable("it is wider than a register".into()))?.to_vec())
             };
@@ -389,7 +388,12 @@ impl<'a> Reader<'a> {
                     bytes.extend(std::iter::repeat_n(None, wanted));
                     continue;
                 }
-                Location::Register { register } => word(register_in(frame, register)?)?,
+                Location::Register { register } if DwarfRegister(register.0).vector().is_some() => {
+                    first(vector_in(frame, DwarfRegister(register.0))?)?
+                }
+                Location::Register { register } => {
+                    first(&register_in(frame, register)?.to_le_bytes())?
+                }
                 Location::Address { address } => read(frame.memory, address, wanted)?,
                 Location::Value { value } => {
                     let value = value.to_u64(u64::MAX).map_err(malformed)?;
@@ -805,8 +809,14 @@ fn register_in(frame: &Frame<'_>, register: gimli::Register) -> Result<u64, Held
     frame.registers.get(register).ok_or_else(|| {
         Held::NotSaved(match register.ptrace_slot() {
             Some(_) => format!("it was in {}, which a later call reused", register.name()),
-            None => "it was in a floating-point register".into(),
+            None => format!("it was in {}, which is not read", register.name()),
         })
+    })
+}
+
+fn vector_in<'f>(frame: &Frame<'f>, register: DwarfRegister) -> Result<&'f [u8; 16], Held> {
+    frame.registers.vector(register).ok_or_else(|| {
+        Held::NotSaved(format!("it was in {}, which any later call may reuse", register.name()))
     })
 }
 

@@ -71,6 +71,18 @@ fn a_register_the_core_does_not_record_is_absent_rather_than_guessed() {
 }
 
 #[test]
+fn a_floating_point_register_comes_from_its_own_note() {
+    let mut note = vec![0; 512];
+    note[160 + 3 * 16..][..8].copy_from_slice(&1.5f64.to_le_bytes());
+    let vectors = binmap_crash::Vectors::from_fpregset(&note).unwrap();
+    let held = vectors.get(DwarfRegister(20)).unwrap();
+    assert_eq!(f64::from_le_bytes(held[..8].try_into().unwrap()), 1.5);
+    assert_eq!(DwarfRegister(20).name(), "xmm3");
+    assert!(vectors.get(DwarfRegister(16)).is_none() && vectors.get(DwarfRegister(33)).is_none());
+    assert!(binmap_crash::Vectors::from_fpregset(&note[..400]).is_none());
+}
+
+#[test]
 fn slots_that_are_not_dwarf_registers_say_so() {
     // `orig_rax`, the segment registers and `eflags` are in
     // `user_regs_struct` and have no DWARF number.

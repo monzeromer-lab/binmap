@@ -49,7 +49,20 @@ impl DwarfRegister {
             "rax", "rdx", "rcx", "rbx", "rsi", "rdi", "rbp", "rsp", "r8", "r9", "r10", "r11",
             "r12", "r13", "r14", "r15", "rip",
         ];
-        NAMES.get(self.0 as usize).copied().unwrap_or("unknown")
+        const VECTORS: [&str; 16] = [
+            "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9",
+            "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
+        ];
+        NAMES
+            .get(self.0 as usize)
+            .copied()
+            .or_else(|| VECTORS.get(self.vector()?).copied())
+            .unwrap_or("unknown")
+    }
+
+    /// Which of xmm0 to xmm15 this is. DWARF numbers them from 17.
+    pub fn vector(self) -> Option<usize> {
+        usize::from(self.0).checked_sub(17).filter(|index| *index < 16)
     }
 }
 
@@ -98,9 +111,9 @@ impl DwarfRegister {
     ///
     /// `None` for a DWARF register this table does not cover — the xmm and
     /// floating-point registers, which live in a different note entirely.
-    /// Returning `None` rather than guessing is the point: a variable in
-    /// `xmm0` is a variable we cannot read, and saying so beats reading
-    /// whatever `user_regs_struct` happens to hold at that index.
+    /// Returning `None` rather than guessing is the point: `xmm0` is read from
+    /// [`Vectors`], and not from whatever `user_regs_struct` happens to hold
+    /// at that index.
     pub fn ptrace_slot(self) -> Option<PtraceSlot> {
         DWARF_TO_PTRACE.get(self.0 as usize).copied().map(PtraceSlot)
     }
@@ -162,8 +175,8 @@ impl Registers {
 
     /// The value of a DWARF register.
     ///
-    /// `None` when the register is not one the core recorded, which is the
-    /// honest answer for the floating-point and vector registers.
+    /// `None` when the register is not one of these. xmm0 to xmm15 are in
+    /// [`Vectors`].
     pub fn get(&self, register: DwarfRegister) -> Option<u64> {
         let slot = register.ptrace_slot()?;
         self.slots.get(slot.0).copied()
@@ -188,5 +201,24 @@ impl Registers {
             .map(DwarfRegister)
             .filter_map(|register| self.get(register).map(|value| (register, value)))
             .collect()
+    }
+}
+
+/// xmm0 to xmm15 of one thread, which hold its floating-point values.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Vectors([[u8; 16]; 16]);
+
+impl Vectors {
+    /// Read an `NT_PRFPREG` note, which is what `fxsave` stores.
+    pub fn from_fpregset(descriptor: &[u8]) -> Option<Self> {
+        /// Past the control words and the eight x87 registers.
+        const XMM_OFFSET: usize = 160;
+
+        let registers = descriptor.get(XMM_OFFSET..XMM_OFFSET + 256)?.as_chunks::<16>().0;
+        Some(Self(registers.try_into().ok()?))
+    }
+
+    pub fn get(&self, register: DwarfRegister) -> Option<&[u8; 16]> {
+        self.0.get(register.vector()?)
     }
 }

@@ -64,6 +64,20 @@ fn every_kind_of_value_is_read_back_as_it_was() {
 }
 
 #[test]
+fn a_value_in_a_floating_point_register_is_read() {
+    for build in ["debug", "release"] {
+        let Some(report) = report(build, "floats") else { return };
+        let weigh = variables(&report, "weigh");
+        assert_held(build, weigh, "price", "2.5");
+        assert_held(build, weigh, "rate", "0.5");
+        assert_held(build, weigh, "cost", "7.5");
+        assert_held(build, weigh, "half", "0.25");
+        let read = weigh.iter().filter(|variable| matches!(variable.held, Held::Value(_)));
+        assert!(read.count() >= 3, "{build}: {weigh:#?}");
+    }
+}
+
+#[test]
 fn what_the_compiler_dropped_is_said_to_be_dropped() {
     // Kept in a build without optimisation, and not needed after its last use
     // in one with it.

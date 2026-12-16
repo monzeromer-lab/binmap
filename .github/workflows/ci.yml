@@ -170,6 +170,12 @@ jobs:
           # The load it stopped at, and the null it loaded from.
           grep -Eq "→ .*\[r" crash.txt
           grep -Eq "^ +r[a-z0-9]+ = 0x0$" crash.txt
+          # Both are in floating-point registers and nowhere else.
+          cargo run --release -p binmap-eval -- crash \
+            corpus/holder/cores/release/floats.core corpus/holder/cores/release/holder \
+            > crash.txt
+          grep -q "cost: f64 = 7.5" crash.txt
+          grep -q "half: f32 = 0.25" crash.txt
           # Rust catches an overflow and aborts, and the core says SIGABRT.
           cargo run --release -p binmap-eval -- crash \
             corpus/holder/cores/release/overflow-caught.core corpus/holder/cores/release/holder \

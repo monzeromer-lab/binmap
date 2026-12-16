@@ -67,7 +67,8 @@ pub fn analyse(core: &[u8], binary: &[u8], binary_path: &Path) -> Result<Analysi
     let mut registers = Vec::new();
     let stack =
         unwind::walk_with(&memory.core, &modules, &thread.registers, &mut |current, known| {
-            registers.push(Recovered::new(current, known));
+            let vectors = registers.is_empty().then(|| thread.vectors.clone()).flatten();
+            registers.push(Recovered::new(current, known).with_vectors(vectors));
         })?;
 
     // One reader per file, over every frame that landed in it.

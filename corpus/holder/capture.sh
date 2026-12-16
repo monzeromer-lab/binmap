@@ -14,7 +14,7 @@ cargo build --release
 for build in debug release; do
   mkdir -p "cores/$build"
   cp "target/$build/holder" "cores/$build/holder"
-  for how in values overflow literal formatted index expect silent number; do
+  for how in values floats overflow literal formatted index expect silent number; do
     core="cores/$build/$how.core"
     rm -f "$core"
     gdb -nx --batch -ex run -ex "generate-core-file $core" \

@@ -31,4 +31,4 @@ pub use analysis::{Analysis, analyse};
 pub use bias::{Derivation, LoadBias};
 pub use correspondence::Correspondence;
 pub use dump::{CoreDump, Mapping, Segment, Thread};
-pub use registers::{DwarfRegister, PtraceSlot, Registers};
+pub use registers::{DwarfRegister, PtraceSlot, Registers, Vectors};

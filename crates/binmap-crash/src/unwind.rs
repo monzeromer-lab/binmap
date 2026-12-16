@@ -20,7 +20,7 @@
 
 use crate::memory::Memory;
 use crate::modules::Modules;
-use crate::registers::{DwarfRegister, Registers};
+use crate::registers::{DwarfRegister, Registers, Vectors};
 use binmap_core::error::Result;
 use gimli::{
     BaseAddresses, CfaRule, EhFrame, LittleEndian, RegisterRule, UnwindContext, UnwindSection,
@@ -191,11 +191,22 @@ pub fn walk(memory: &dyn Memory, modules: &Modules, registers: &Registers) -> Re
 pub struct Recovered {
     registers: Registers,
     known: [bool; 17],
+    vectors: Option<Vectors>,
 }
 
 impl Recovered {
     pub fn new(registers: &Registers, known: &[bool; 17]) -> Self {
-        Self { registers: registers.clone(), known: *known }
+        Self { registers: registers.clone(), known: *known, vectors: None }
+    }
+
+    /// Add the floating-point registers. Only for where the thread stopped:
+    /// every call may overwrite all of them, and nothing says where they went.
+    pub fn with_vectors(self, vectors: Option<Vectors>) -> Self {
+        Self { vectors, ..self }
+    }
+
+    pub fn vector(&self, register: DwarfRegister) -> Option<&[u8; 16]> {
+        self.vectors.as_ref()?.get(register)
     }
 
     pub fn get(&self, register: DwarfRegister) -> Option<u64> {

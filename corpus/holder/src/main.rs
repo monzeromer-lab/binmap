@@ -81,6 +81,14 @@ fn index(items: &[u32], at: usize) -> u32 {
     items[black_box(at)]
 }
 
+/// Faults while two values are only in floating-point registers.
+#[inline(never)]
+fn weigh(price: f64, rate: f32, at: *const f64) -> f64 {
+    let cost = price * 3.0;
+    let half = rate / 2.0;
+    unsafe { at.read_volatile() + cost + f64::from(half) }
+}
+
 /// Runs out of stack. The frame is large enough to notice and small enough
 /// to need many of them.
 #[allow(unconditional_recursion)]
@@ -94,6 +102,9 @@ fn main() {
     let how = std::env::args().nth(1).unwrap_or_default();
     match how.as_str() {
         "values" => values(),
+        "floats" => {
+            black_box(weigh(black_box(2.5), black_box(0.5), black_box(std::ptr::null())));
+        }
         "overflow" => {
             black_box(forever(0));
         }
@@ -116,7 +127,7 @@ fn main() {
         // Carries a number and no text.
         "number" => std::panic::panic_any(black_box(5u32)),
         _ => {
-            eprintln!("values, overflow, literal, formatted, index, expect, silent or number");
+            eprintln!("values, floats, overflow, literal, formatted, index, expect, silent or number");
             std::process::exit(2)
         }
     }
