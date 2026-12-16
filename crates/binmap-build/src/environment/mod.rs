@@ -390,14 +390,14 @@ mod tests {
     }
 
     #[test]
-    fn re_checking_is_cheap_enough_to_be_a_button() {
-        let started = std::time::Instant::now();
+    fn checking_again_gives_the_same_answer() {
+        // Not how long it takes: that is the machine's, and the window does not
+        // wait for it.
         let first = probes();
         let second = probes();
         assert_eq!(
             first.iter().map(|p| p.status).collect::<Vec<_>>(),
             second.iter().map(|p| p.status).collect::<Vec<_>>()
         );
-        assert!(started.elapsed().as_secs() < 30, "probing twice is too slow to be a button");
     }
 }
