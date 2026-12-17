@@ -138,3 +138,28 @@ fn a_corpus_binary_maps_its_own_functions_to_its_own_source() {
         }
     }
 }
+
+#[test]
+fn debug_info_that_was_compressed_says_the_same() {
+    let path = our_own_binary();
+    let folder = tempfile::tempdir().unwrap();
+    let packed = folder.path().join("packed");
+    let done = std::process::Command::new("objcopy")
+        .arg("--compress-debug-sections")
+        .args([&path, &packed])
+        .status();
+    if !done.is_ok_and(|done| done.success()) {
+        eprintln!("no objcopy here");
+        return;
+    }
+    let table = SymbolTable::read(&path).unwrap();
+    let sample: Vec<_> = table.symbols.iter().take(200).cloned().collect();
+    let (plain, packed) = (
+        SourceMap::resolve(&path, &sample).unwrap(),
+        SourceMap::resolve(&packed, &sample).unwrap(),
+    );
+    assert_eq!(plain.has_debug_info, packed.has_debug_info);
+    for symbol in &sample {
+        assert_eq!(plain.of(symbol), packed.of(symbol), "{}", symbol.name);
+    }
+}

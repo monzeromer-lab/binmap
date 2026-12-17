@@ -289,6 +289,11 @@ fn cores(ui: &Ui, s: &AppState, chosen: usize) -> Stateful<Div> {
                  much larger:",
             ))
             .child(mono("DOTNET_DbgMiniDumpType=4").text_color(c.ink))
+            .child(div().mt(px(6.)).child(
+                "One that was compiled to a native program is saved by Linux. Run this first, in \
+                 the same terminal:",
+            ))
+            .child(mono("ulimit -c unlimited").text_color(c.ink))
         })
         .child(
             div().flex().mt(px(8.)).child(

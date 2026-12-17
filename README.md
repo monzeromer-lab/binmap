@@ -112,7 +112,13 @@ The plan asks for these and they are not here.
   the error, the errors around it and every call, but not what the variables
   held. That needs .NET 10. A program that carries .NET inside its one file needs
   `DOTNET_DbgMiniDumpType=4` as well, because .NET writes no smaller dump of it, and
-  none at all when it ran out of stack.
+  none at all when it ran out of stack. A native program is read from the core dump
+  Linux saves after `ulimit -c unlimited`, with the `.dbg` file beside it that
+  publishing puts there. It writes down its own error, in 8 KB: with more than that,
+  only the first ten calls of each are there. After a stack overflow or
+  `Environment.FailFast` the calls have the names the compiler gave them. Where that
+  wrote no line down, which is so for failed checks of an index, there is none, and
+  the report says where to look.
   Native programs for Windows and macOS are refused.
 - **Web builds by anything but esbuild, Vite and webpack.** Sizes are read from
   an esbuild metafile or from source maps, whoever wrote them. Trying other

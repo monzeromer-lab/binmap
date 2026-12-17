@@ -42,6 +42,8 @@ pub struct Module {
     /// the start, and a profile of a program with fifty thousand functions
     /// managed two samples a second.
     index: std::sync::OnceLock<Vec<(u64, u64, usize)>>,
+    /// The sections that are compressed in the file, as they are when not.
+    unpacked: std::sync::OnceLock<BTreeMap<String, Vec<u8>>>,
 }
 
 impl Module {
@@ -72,6 +74,31 @@ impl Module {
         })?;
         let start = (address - section.address()) as usize;
         section.data().ok()?.get(start..start.checked_add(length)?).map(<[u8]>::to_vec)
+    }
+
+    /// What is in a section, whether or not it is compressed in the file.
+    /// Nothing, where there is no such section.
+    pub fn section(&self, name: &str) -> &[u8] {
+        use object::{Object, ObjectSection};
+        let unpacked = self.unpacked.get_or_init(|| {
+            let Ok(file) = object::File::parse(&*self.data) else { return BTreeMap::new() };
+            let packed = file.sections().filter(|section| {
+                use object::CompressionFormat::None as Plain;
+                section.compressed_file_range().is_ok_and(|range| range.format != Plain)
+            });
+            packed
+                .filter_map(|section| {
+                    let data = binmap_binary::source::contents(&section)?.into_owned();
+                    Some((section.name().ok()?.to_string(), data))
+                })
+                .collect()
+        });
+        if let Some(data) = unpacked.get(name) {
+            return data;
+        }
+        let file = object::File::parse(&*self.data).ok();
+        let section = file.as_ref().and_then(|file| file.section_by_name(name));
+        section.and_then(|section| section.data().ok()).unwrap_or_default()
     }
 
     /// The offset in `.eh_frame` of the entry covering a link-time address.
@@ -135,6 +162,7 @@ impl Module {
             eh_frame_address: 0,
             end: 0,
             index: std::sync::OnceLock::new(),
+            unpacked: std::sync::OnceLock::new(),
         }
     }
 }
@@ -341,6 +369,7 @@ impl Modules {
             eh_frame_address,
             end,
             index: std::sync::OnceLock::new(),
+            unpacked: std::sync::OnceLock::new(),
         })
     }
 

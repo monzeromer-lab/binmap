@@ -19,7 +19,7 @@ use binmap_dotnet::bundle::{self, Inside};
 use binmap_dotnet::compiled::Compiled;
 use binmap_dotnet::pdb::{self, Lines};
 use binmap_dotnet::project::discover;
-use binmap_dotnet::published::runs;
+use binmap_dotnet::published::{native, runs};
 use binmap_dotnet::runtime::{Member, Runtime, Thrown};
 use binmap_perf::managed::{Code, undo};
 use std::cell::Cell;
@@ -45,6 +45,9 @@ impl Inner {
             .into_iter()
             .find(|project| absolute(&target.manifest).is_ok_and(|it| project.manifest == it))
             .ok_or_else(|| Error::Other(format!("{} is no longer here", target.name)))?;
+        if let Some(program) = native(&project) {
+            return super::dotnet_native_crash::read(&program, &root, core, dump);
+        }
         let started = runs(&project)?;
         let first = |file: &str| {
             let mut first = dump.mappings.iter().filter(|mapping| mapping.file_offset == 0);
@@ -450,43 +453,72 @@ impl Source<'_> {
         entries
     }
 
-    /// What it stopped on, and what to ask about it. The first error is what
-    /// went wrong, and those around it say what was being done.
-    fn say(&mut self, error: &Thrown) -> (String, String) {
-        let first = error.deepest();
-        let kind = self.name(&first.kind);
-        let title = match &first.message {
-            Some(message) => format!("{}: {message}", kind.rsplit('.').next().unwrap_or(&kind)),
-            None => kind.clone(),
-        };
-        let mut look = match kind.as_str() {
-            "System.NullReferenceException" => {
-                "Something on that line was null and was used. Which of them, .NET does not say."
-            }
-            "System.ArgumentOutOfRangeException" | "System.IndexOutOfRangeException" => {
-                "An index was past the end. Look at where it came from, and how long the list was."
-            }
-            "System.Collections.Generic.KeyNotFoundException" => {
-                "Something was looked up that was never put in."
-            }
-            "System.InvalidCastException" => "Something was of another type than the code says.",
-            _ => "Nothing caught this error. Look at the first call of yours below.",
+    /// An error and those it was made from, by name.
+    fn told(&mut self, error: &Thrown) -> Told {
+        Told {
+            kind: self.name(&error.kind),
+            message: error.message.clone(),
+            cause: error.cause.as_deref().map(|cause| Box::new(self.told(cause))),
         }
-        .to_string();
-        let mut around = Vec::new();
-        let mut next = Some(error);
-        while let Some(one) = next.filter(|one| one.cause.is_some()) {
-            let kind = self.name(&one.kind);
-            let kind = kind.rsplit('.').next().unwrap_or(&kind).to_string();
-            around.push(match &one.message {
-                Some(message) => format!("{kind}: {}", message.trim_end_matches('.')),
-                None => kind,
-            });
-            next = one.cause.as_deref();
-        }
-        if !around.is_empty() {
-            look.push_str(&format!(" It was passed on inside {}.", around.join(", inside ")));
-        }
-        (title, look)
     }
+
+    fn say(&mut self, error: &Thrown) -> (String, String) {
+        say(&self.told(error))
+    }
+}
+
+/// An error, as it was printed.
+pub(super) struct Told {
+    pub kind: String,
+    pub message: Option<String>,
+    pub cause: Option<Box<Told>>,
+}
+
+/// As much of what an error said as a title has room for.
+pub(super) fn short(message: &str) -> String {
+    const MOST: usize = 300;
+    match message.char_indices().nth(MOST) {
+        Some((end, _)) => format!("{}…", message[..end].trim_end_matches('…')),
+        None => message.into(),
+    }
+}
+
+/// What it stopped on, and what to ask about it. The first error is what went
+/// wrong, and those around it say what was being done.
+pub(super) fn say(error: &Told) -> (String, String) {
+    let mut around = Vec::new();
+    let mut first = error;
+    while let Some(cause) = &first.cause {
+        let kind = first.kind.rsplit('.').next().unwrap_or(&first.kind).to_string();
+        around.push(match &first.message {
+            Some(message) => format!("{kind}: {}", short(message).trim_end_matches('.')),
+            None => kind,
+        });
+        first = cause;
+    }
+    let kind = &first.kind;
+    let title = match &first.message {
+        Some(message) => {
+            format!("{}: {}", kind.rsplit('.').next().unwrap_or(kind), short(message))
+        }
+        None => kind.clone(),
+    };
+    let mut look = match kind.as_str() {
+        "System.NullReferenceException" => {
+            "Something on that line was null and was used. Which of them, .NET does not say."
+        }
+        "System.ArgumentOutOfRangeException" | "System.IndexOutOfRangeException" => {
+            "An index was past the end. Look at where it came from, and how long the list was."
+        }
+        "System.Collections.Generic.KeyNotFoundException" => {
+            "Something was looked up that was never put in."
+        }
+        "System.InvalidCastException" => "Something was of another type than the code says.",
+        _ => "Nothing caught this error. Look at the first call of yours below.",
+    }
+    .to_string();
+    if !around.is_empty() {
+        look.push_str(&format!(" It was passed on inside {}.", around.join(", inside ")));
+    }
+    (title, look)
 }

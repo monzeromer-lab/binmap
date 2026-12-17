@@ -392,7 +392,7 @@ jobs:
             | tee /tmp/cs/crash.txt
           grep -q "^→ #0   Fall.Desk.Letters  Program.cs:34" /tmp/cs/crash.txt
           BINMAP_FALL=/tmp/cs/fall/App cargo test --release -p binmap-build \
-            --test dotnet_crash -- --ignored --test-threads=1
+            --test dotnet_crash -- --ignored --test-threads=1 --skip a_native_program
 
       # Where the code came from is in the program's files then, and .NET says
       # nothing of it. Without tiers it is not compiled again as it runs.
@@ -405,7 +405,7 @@ jobs:
               -p:PublishReadyToRun=true --no-self-contained
           done
           BINMAP_FALL=/tmp/cs/before/fall/App cargo test --release -p binmap-build \
-            --test dotnet_crash -- --ignored --test-threads=1
+            --test dotnet_crash -- --ignored --test-threads=1 --skip a_native_program
           DOTNET_TieredCompilation=0 BINMAP_BUSY=/tmp/cs/before/busy/App \
             cargo test --release -p binmap-build --test dotnet_speed -- \
             --ignored --test-threads=1
@@ -419,11 +419,24 @@ jobs:
             dotnet publish /tmp/cs/one/$1/App -c Release -r linux-x64 \
               -p:PublishSingleFile=true "${@:2}"
             BINMAP_FALL=/tmp/cs/one/$1/App cargo test --release -p binmap-build \
-              --test dotnet_crash -- --ignored --test-threads=1
+              --test dotnet_crash -- --ignored --test-threads=1 --skip a_native_program
           }
           one shared --no-self-contained
           one whole --self-contained
           one packed --self-contained -p:EnableCompressionInSingleFile=true
+
+      # Nothing of .NET is there to write a dump, so it is the system's. The
+      # error is what the program wrote down itself.
+      - name: What a native C# program crashed on
+        run: |
+          sudo sysctl -w kernel.core_pattern=core
+          mkdir /tmp/cs/native-crash
+          cp -r corpus/dotnet/fall/App corpus/dotnet/fall/Far /tmp/cs/native-crash/
+          dotnet publish /tmp/cs/native-crash/App -c Release -r linux-x64 -p:PublishAot=true
+          dotnet publish /tmp/cs/native-crash/Far -c Release -r linux-x64
+          BINMAP_FALL=/tmp/cs/native-crash/App BINMAP_FAR=/tmp/cs/native-crash/Far \
+            cargo test --release -p binmap-build --test dotnet_crash -- \
+            --ignored --test-threads=1
 
       - name: C# backend tests
         run: cargo test --release -p binmap-dotnet

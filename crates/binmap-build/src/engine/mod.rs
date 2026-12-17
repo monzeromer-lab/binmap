@@ -10,6 +10,7 @@
 
 mod dotnet;
 mod dotnet_crash;
+mod dotnet_native_crash;
 mod dotnet_speed;
 mod kept;
 mod load;

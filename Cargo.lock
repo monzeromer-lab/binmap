@@ -744,6 +744,7 @@ version = "0.1.0"
 dependencies = [
  "addr2line 0.26.1",
  "binmap-core",
+ "flate2",
  "object 0.40.0",
  "proptest",
  "rustc-demangle",

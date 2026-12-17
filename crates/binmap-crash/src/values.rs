@@ -19,7 +19,6 @@ use gimli::{
     AttributeValue, Dwarf, EndianSlice, EvaluationResult, LittleEndian, Location, Reader as _,
     Unit, UnitOffset, constants as dw,
 };
-use object::{Object, ObjectSection};
 use std::borrow::Cow;
 use std::cell::RefCell;
 
@@ -97,10 +96,8 @@ struct Call {
 impl<'a> Reader<'a> {
     /// `None` when the file has no debug information to read.
     pub fn new(module: &'a Module) -> Option<Self> {
-        let file = object::File::parse(&*module.data).ok()?;
         let dwarf = Dwarf::load(|id| {
-            let data = file.section_by_name(id.name()).and_then(|section| section.data().ok());
-            Ok::<_, gimli::Error>(EndianSlice::new(data.unwrap_or(&[]), LittleEndian))
+            Ok::<_, gimli::Error>(EndianSlice::new(module.section(id.name()), LittleEndian))
         })
         .ok()?;
         let mut units = Vec::new();

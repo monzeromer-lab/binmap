@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 binmap-core = { workspace = true }
 addr2line = { workspace = true }
+flate2 = { workspace = true }
 object = { workspace = true }
 rustc-demangle = { workspace = true }
 serde = { workspace = true }

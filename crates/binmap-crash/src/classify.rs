@@ -212,6 +212,17 @@ fn classify_segfault(dump: &CoreDump, thread: &Thread) -> Crash {
     if instruction_pointer.is_some_and(|pointer| pointer < FIRST_PAGE) {
         return Crash::NullDereference;
     }
+    // A handler that has nowhere to run is not run, and then the signal is the
+    // kernel's, with no address. The stack ends where the next thing goes on
+    // it, or a page before: the one that guards a thread's is not told apart
+    // from it in a core.
+    let has_no_room = thread.registers.stack_pointer().is_some_and(|pointer| {
+        let mut stacks = dump.segments.iter().filter(|segment| segment.contains(pointer));
+        stacks.any(|stack| pointer - stack.virtual_address <= FIRST_PAGE)
+    });
+    if thread.fault.is_none() && has_no_room {
+        return Crash::StackOverflow;
+    }
     let Some(address) = thread.fault else {
         return Crash::InvalidMemoryAccess { address: None };
     };

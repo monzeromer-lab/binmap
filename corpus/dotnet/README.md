@@ -51,6 +51,8 @@ In `native`:
   `reference/native.tsv` is what .NET's own reader finds in it.
 - `Shop.codegen.dgml.xml` is cut from the graph, which is 12 MB: the shortest
   way to everything from `Prices` and `Phrases`, as it was written.
+- What `fall/App` and `fall/Far` crash on as native programs is tested where they are
+  published, and not kept. `Far` stops in ways that one has trouble writing down.
 - `each-place.log` and `one-for-a-package.log` are what publishing `odd` prints,
   with `-p:TrimmerSingleWarn=false` and without. `odd` looks types up by name, and
   so does the package it uses. It works on .NET, and stops when it is trimmed or

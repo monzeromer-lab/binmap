@@ -115,6 +115,12 @@ pub struct Runs {
     pub yours: BTreeSet<String>,
 }
 
+/// The program, where it was published as a native one.
+pub fn native(project: &Project) -> Option<PathBuf> {
+    let program = project.published.as_ref()?.join(&project.assembly);
+    native::managed(&std::fs::read(&program).ok()?).map(|_| program)
+}
+
 /// How a published program is started, where .NET is what runs it.
 pub fn runs(project: &Project) -> Result<Runs> {
     let folder = project.published.as_ref().ok_or_else(|| {

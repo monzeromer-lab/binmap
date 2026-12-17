@@ -22,7 +22,8 @@
 //! when it is asked ([`ask`]), and [`pdb`] has the lines.
 //!
 //! What it crashed on is in its core dump, in .NET's own memory, and
-//! [`runtime`] reads that by the description .NET carries of it.
+//! [`runtime`] reads that by the description .NET carries of it. A native program
+//! writes it down itself, for [`recorded`].
 //!
 //! `TOOLING-DOTNET §2`'s central instruction shapes both: **do not
 //! reverse-engineer NativeAOT's symbol mangling.** The compiler emits
@@ -39,6 +40,7 @@ pub mod pdb;
 pub mod project;
 pub mod publish;
 pub mod published;
+pub mod recorded;
 pub mod runtime;
 pub mod trace;
 pub mod warnings;
