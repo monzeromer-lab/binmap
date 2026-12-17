@@ -133,8 +133,8 @@ pub fn runs(project: &Project) -> Result<Runs> {
         let data = read(&program)?;
         let inside = bundle::read(&data).ok_or_else(|| {
             Error::Other(format!(
-                "{} was published as a native program, and Binmap times C# only where .NET runs \
-                 it. Publish it without PublishAot, and then look again",
+                "{} was published as a native program, and Binmap follows C# only where .NET \
+                 runs it. Publish it without PublishAot, and then look again",
                 project.name
             ))
         })?;

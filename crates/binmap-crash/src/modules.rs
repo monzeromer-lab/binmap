@@ -145,6 +145,36 @@ mod tests {
     use object::{Object, ObjectSection};
 
     #[test]
+    fn parts_of_a_program_that_are_mapped_elsewhere_do_not_say_where_it_is() {
+        use crate::dump::Mapping;
+        let data = std::fs::read(std::env::current_exe().unwrap()).unwrap();
+        let mapping = |start: u64, length: u64, file_offset| Mapping {
+            path: "/program".into(),
+            start,
+            end: start + length,
+            file_offset,
+        };
+        let dump = CoreDump {
+            threads: Vec::new(),
+            mappings: vec![
+                // Two files behind it, and the first page of the program again.
+                mapping(0x1000_0000, 0x2000, 0x22_7a00),
+                mapping(0x2000_0000, 0x1000, 0),
+                mapping(0x7000_0000, 0x1000, 0),
+                mapping(0x7000_1000, 0x3000, 0x1000),
+                mapping(0xf000_0000_0000, 0x2000, 0x30_0000),
+            ],
+            segments: Vec::new(),
+            executable: None,
+            arguments: Vec::new(),
+            auxv_phdr: None,
+            auxv_entry: None,
+        };
+        assert_eq!(as_a_program(&data, "/program", &dump), Some((0x7000_0000, 0x7000_4000)));
+        assert_eq!(as_a_program(&data, "/another", &dump), None);
+    }
+
+    #[test]
     fn what_could_be_written_to_is_not_read_from_the_file() {
         let data = std::fs::read(std::env::current_exe().unwrap()).unwrap();
         let place = |name: &str| {
@@ -181,6 +211,27 @@ pub struct Unavailable {
     pub path: String,
     pub base: u64,
     pub because: String,
+}
+
+/// Where a file was mapped to be run, when other parts of it were mapped too.
+///
+/// A program can carry files behind its own end and map each of them from
+/// itself, as a C# program published in one file does. Those may well be below
+/// it. The beginning with the most of its parts around it is the one that runs.
+fn as_a_program(data: &[u8], path: &str, dump: &CoreDump) -> Option<(u64, u64)> {
+    use object::{Object, ObjectSegment};
+
+    let all: Vec<_> = dump.mappings.iter().filter(|mapping| mapping.path == path).collect();
+    let file = object::File::parse(data).ok()?;
+    let length = file.segments().map(|one| one.address() + one.size()).max()?;
+    let first = file.segments().map(|one| one.address()).min()?;
+    let within = |start: u64| {
+        let end = start + (length - first);
+        all.iter().filter(move |mapping| (start..end).contains(&mapping.start))
+    };
+    let begins = all.iter().filter(|mapping| mapping.file_offset == 0);
+    let begin = begins.max_by_key(|mapping| within(mapping.start).count())?;
+    Some((begin.start, within(begin.start).map(|mapping| mapping.end).max()?))
 }
 
 /// Everything mapped, loaded where possible.
@@ -235,6 +286,7 @@ impl Modules {
                 },
             };
 
+            let (base, end) = as_a_program(&data, path, dump).unwrap_or((base, end));
             match Self::describe(path, base, end, data) {
                 Ok(module) => modules.loaded.push(module),
                 Err(because) => {

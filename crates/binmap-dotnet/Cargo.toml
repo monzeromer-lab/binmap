@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+flate2 = { workspace = true }
 binmap-core = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -15,6 +16,5 @@ object = { workspace = true }
 quick-xml = { workspace = true }
 
 [dev-dependencies]
-flate2 = { workspace = true }
 proptest = { workspace = true }
 tempfile = { workspace = true }

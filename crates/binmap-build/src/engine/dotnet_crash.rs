@@ -15,6 +15,7 @@ use binmap_crash::modules::Modules;
 use binmap_crash::registers::{PtraceSlot, Registers};
 use binmap_crash::unwind::{StoppedBecause, walk};
 use binmap_dotnet::assembly::Names;
+use binmap_dotnet::bundle::{self, Inside};
 use binmap_dotnet::compiled::Compiled;
 use binmap_dotnet::pdb::{self, Lines};
 use binmap_dotnet::project::discover;
@@ -49,44 +50,37 @@ impl Inner {
             let mut first = dump.mappings.iter().filter(|mapping| mapping.file_offset == 0);
             first.find(|mapping| mapping.path.rsplit('/').next() == Some(file))
         };
-        let runtime = first(RUNTIME).ok_or_else(|| {
-            Error::Other(
-                "There is no .NET in this core dump. A native program is not read yet, nor one \
-                 that has .NET inside its own file"
-                    .into(),
-            )
-        })?;
 
         // Before anything is read from it: is this the program in this folder?
         let own = format!("{}.dll", project.assembly);
-        let mapped = first(&own).ok_or_else(|| {
-            let ran = dump.executable.as_deref().unwrap_or("another program");
-            Error::Other(match ran == project.assembly {
-                true => format!(
-                    "{ran} was published as a single file, and a crash is read only from a \
-                     program that ships as a folder. Publish it without PublishSingleFile and \
-                     let that one crash"
-                ),
-                false => format!("This core dump is of {ran}, and {own} is not in it"),
-            })
-        })?;
-        let folder = match started.arguments.first() {
-            Some(assembly) => Path::new(assembly).parent(),
-            None => started.program.parent(),
-        };
-        let beside = folder.unwrap_or(Path::new("")).join(&own);
-        let here = [PathBuf::from(&mapped.path), beside].into_iter().filter_map(|path| {
-            let same = is_the_one(&std::fs::read(&path).ok()?, &mapped.path, core, dump);
-            (same != Some(false)).then_some((path, same.is_some()))
-        });
-        let (file, proven) = here.max_by_key(|(_, proven)| *proven).ok_or_else(|| {
+        let (files, proven) = match first(&own) {
+            Some(mapped) => {
+                let folder = match started.arguments.first() {
+                    Some(assembly) => Path::new(assembly).parent(),
+                    None => started.program.parent(),
+                };
+                let beside = folder.unwrap_or(Path::new("")).join(&own);
+                Files::folder(&[PathBuf::from(&mapped.path), beside], &mapped.path, core, dump)
+            }
+            None => {
+                let mapped = first(&project.assembly).ok_or_else(|| {
+                    let ran = dump.executable.as_deref().unwrap_or("another program");
+                    Error::Other(format!("This core dump is of {ran}, and {own} is not in it"))
+                })?;
+                let both = [PathBuf::from(&mapped.path), started.program.clone()];
+                Files::one(&both, &own, core)
+            }
+        }
+        .ok_or_else(|| {
             Error::Other(format!(
-                "{own} is not the build that crashed. Binmap would name the wrong lines, so \
-                     it reads nothing. Put the build that crashed back, or let this one crash"
+                "{own} is not the build that crashed. Binmap would name the wrong lines, so it \
+                 reads nothing. Put the build that crashed back, or let this one crash"
             ))
         })?;
-        let folder = file.parent().unwrap_or(Path::new("")).to_path_buf();
 
+        let runtime = first(RUNTIME).or_else(|| first(&project.assembly)).ok_or_else(|| {
+            Error::Other("There is no .NET in this core dump, so it says nothing of C#".into())
+        })?;
         let library = std::fs::read(&runtime.path)
             .map_err(|source| Error::io(Path::new(&runtime.path), source))?;
         let saved = |address, length| dump.read(core, address, length).map(<[u8]>::to_vec);
@@ -95,10 +89,10 @@ impl Inner {
 
         let mut source = Source {
             root: &root,
-            folder,
+            files,
             yours: &started.yours,
             runtime: &runtime,
-            files: BTreeMap::new(),
+            read: BTreeMap::new(),
             no_lines: None,
         };
         let thread = dump
@@ -209,6 +203,55 @@ impl Inner {
     }
 }
 
+/// The files of the program that crashed.
+struct Files {
+    folder: PathBuf,
+    /// A program that has the others in it, and which those are.
+    one: Option<(Vec<u8>, Vec<Inside>)>,
+}
+
+impl Files {
+    /// Those of a program that ships as a folder, and whether the dump says
+    /// that it is the same build. One that it says is another is none.
+    fn folder(all: &[PathBuf], mapped: &str, core: &[u8], dump: &CoreDump) -> Option<(Self, bool)> {
+        let here = all.iter().filter_map(|path| {
+            let same = is_the_one(&std::fs::read(path).ok()?, mapped, core, dump);
+            (same != Some(false)).then_some((path, same.is_some()))
+        });
+        let (file, proven) = here.max_by_key(|(_, proven)| *proven)?;
+        Some((Self { folder: file.parent()?.to_path_buf(), one: None }, proven))
+    }
+
+    /// Those in a program that ships as one file. What names the build was in
+    /// memory somewhere, whether or not it is compressed in the file.
+    fn one(all: &[PathBuf], own: &str, core: &[u8]) -> Option<(Self, bool)> {
+        all.iter().find_map(|path| {
+            let data = std::fs::read(path).ok()?;
+            let inside = bundle::read(&data)?;
+            let program = inside.iter().find(|file| file.path == own)?.open(&data)?;
+            let build = Names::read(&program)?.build;
+            let build = program.get(build..build + 16)?;
+            core.windows(16).any(|bytes| bytes == build).then_some(())?;
+            Some((Self { folder: path.parent()?.to_path_buf(), one: Some((data, inside)) }, true))
+        })
+    }
+
+    /// An assembly, and what says which lines it was made from.
+    fn read(&self, name: &str, path: &str) -> (Vec<u8>, Option<Vec<u8>>) {
+        // Those beside it were checked by what they are beside.
+        let beside = self.folder.join(name);
+        let path = if beside.is_file() { beside.clone() } else { path.into() };
+        let lines = |path: &Path| std::fs::read(path.with_extension("pdb")).ok();
+        if let Some((program, inside)) = &self.one
+            && let Some(file) = inside.iter().find(|file| file.path == name)
+        {
+            let data = file.open(program).map(|data| data.into_owned()).unwrap_or_default();
+            return (data, lines(&beside));
+        }
+        (std::fs::read(&path).unwrap_or_default(), lines(&path))
+    }
+}
+
 /// Whether a file is the one that was mapped, where the dump can say. Every
 /// build has 16 bytes of its own. A file is mapped more than once, and not all
 /// of those are saved.
@@ -316,10 +359,10 @@ impl Memory for Walked<'_> {
 /// What the methods and types in a dump are called, and where they are from.
 struct Source<'a> {
     root: &'a Path,
-    folder: PathBuf,
+    files: Files,
     yours: &'a std::collections::BTreeSet<String>,
     runtime: &'a Runtime<'a>,
-    files: BTreeMap<String, (Vec<u8>, Option<Lines>)>,
+    read: BTreeMap<String, (Vec<u8>, Option<Lines>)>,
     /// Why a call of the reader's own has no line.
     no_lines: Option<String>,
 }
@@ -327,14 +370,12 @@ struct Source<'a> {
 impl Source<'_> {
     fn file<'m>(&'m mut self, member: &'m Member) -> (&'m str, &'m (Vec<u8>, Option<Lines>)) {
         let name = member.assembly.rsplit(['/', '\\']).next().unwrap_or_default();
-        let files = self.files.entry(member.assembly.clone()).or_insert_with(|| {
-            // Those beside it were checked by what they are beside.
-            let beside = self.folder.join(name);
-            let path = if beside.is_file() { beside } else { member.assembly.clone().into() };
-            let lines = std::fs::read(path.with_extension("pdb")).ok();
-            (std::fs::read(&path).unwrap_or_default(), lines.and_then(|lines| pdb::read(&lines)))
+        let Self { files, read, .. } = self;
+        let read = read.entry(member.assembly.clone()).or_insert_with(|| {
+            let (data, lines) = files.read(name, &member.assembly);
+            (data, lines.and_then(|lines| pdb::read(&lines)))
         });
-        (name, files)
+        (name, read)
     }
 
     fn name(&mut self, member: &Member) -> String {

@@ -251,8 +251,15 @@ impl<'a> Runtime<'a> {
             .collect()
     }
 
+    /// One that is in the program's own file has a name and no path.
     fn file_of_module(&self, module: u64) -> Option<String> {
-        let mut at = self.follow(module, "Module", "Path").filter(|path| *path != 0)?;
+        ["Path", "FileName"].into_iter().find_map(|field| {
+            let at = self.follow(module, "Module", field).filter(|text| *text != 0)?;
+            self.text(at).filter(|text| !text.is_empty())
+        })
+    }
+
+    fn text(&self, mut at: u64) -> Option<String> {
         let mut units = Vec::new();
         while units.len() < LONGEST_TEXT {
             match self.short(at)? {

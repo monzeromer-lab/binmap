@@ -42,7 +42,8 @@ time goes is held against its own clock: five kinds of work, each within five
 points of the share the program says it took. Where one crashed is held against
 what .NET prints as it happens, on the same lines in the same order for six
 kinds of crash, with a stack overflow and one that stops itself besides. Both are
-done again with programs that were compiled before they ran. It was all done with
+done again with programs that were compiled before they ran, and the crashes with
+three kinds of single file. It was all done with
 SDK 10.0.405 on Linux, and no other version of the native compiler has been
 tried.
 
@@ -109,8 +110,10 @@ The plan asks for these and they are not here.
   name nothing, and a method that was put inside its caller is counted there. A
   crash is read from the core dump .NET writes with `DOTNET_DbgEnableMiniDump=1`:
   the error, the errors around it and every call, but not what the variables
-  held. That needs .NET 10, and a program that does not have .NET inside its one
-  file. Native programs for Windows and macOS are refused.
+  held. That needs .NET 10. A program that carries .NET inside its one file needs
+  `DOTNET_DbgMiniDumpType=4` as well, because .NET writes no smaller dump of it, and
+  none at all when it ran out of stack.
+  Native programs for Windows and macOS are refused.
 - **Web builds by anything but esbuild, Vite and webpack.** Sizes are read from
   an esbuild metafile or from source maps, whoever wrote them. Trying other
   settings needs a build script that calls one of the three directly; a
@@ -150,7 +153,7 @@ The plan asks for these and they are not here.
   17.1 does not record a few instructions, so a value that passed through one,
   such as `popcnt` or `bsf`, can be lost on the way back.
 - **In a profile:** no hardware counters, so no cache or branch misses.
-- **Pictures of every state.** `scripts/pictures.sh` draws twenty-four
+- **Pictures of every state.** `scripts/pictures.sh` draws twenty-seven
   pages with made-up results and compares each with the picture kept of it: a
   few of them failing, running or empty, and five in the smallest window.
   Hovering, scrolling and larger windows are not compared.

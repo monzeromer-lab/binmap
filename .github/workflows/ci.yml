@@ -410,6 +410,21 @@ jobs:
             cargo test --release -p binmap-build --test dotnet_speed -- \
             --ignored --test-threads=1
 
+      # With .NET beside it, with .NET inside it, and with all of it compressed.
+      - name: What a C# program in one file crashed on
+        run: |
+          mkdir /tmp/cs/one
+          one() {
+            cp -r corpus/dotnet/fall /tmp/cs/one/$1
+            dotnet publish /tmp/cs/one/$1/App -c Release -r linux-x64 \
+              -p:PublishSingleFile=true "${@:2}"
+            BINMAP_FALL=/tmp/cs/one/$1/App cargo test --release -p binmap-build \
+              --test dotnet_crash -- --ignored --test-threads=1
+          }
+          one shared --no-self-contained
+          one whole --self-contained
+          one packed --self-contained -p:EnableCompressionInSingleFile=true
+
       - name: C# backend tests
         run: cargo test --release -p binmap-dotnet
 

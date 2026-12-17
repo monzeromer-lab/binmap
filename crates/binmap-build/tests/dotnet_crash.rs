@@ -2,7 +2,7 @@
 //!
 //! These need a program that was published, so they are run by name, with
 //! `BINMAP_FALL` as a folder that has `corpus/dotnet/fall/App` published in it,
-//! either way: compiled as it runs, or before.
+//! any way: compiled as it runs or before, and as a folder or as one file.
 
 use binmap_build::BinmapEngine;
 use binmap_core::config::ProjectConfig;
@@ -31,21 +31,41 @@ fn fall() -> PathBuf {
 fn published(project: &Path) -> PathBuf {
     let release = project.join("bin/Release/net10.0");
     let mut both = [release.join("publish"), release.join("linux-x64/publish")].into_iter();
-    both.find(|folder| folder.join("Fall.dll").is_file()).expect("it was published")
+    both.find(|folder| {
+        folder.join("Fall.runtimeconfig.json").is_file() || folder.join("Fall").is_file()
+    })
+    .expect("it was published")
+}
+
+/// Whether it has .NET inside its one file.
+fn alone() -> bool {
+    const SMALLEST: u64 = 10 << 20;
+    std::fs::metadata(published(&fall()).join("Fall")).unwrap().len() > SMALLEST
 }
 
 /// Let it crash, and give what it printed and where .NET put the dump, which
 /// is of the smallest kind it writes.
 fn crash(how: &str, folder: &Path) -> (String, PathBuf) {
     let core = folder.join(format!("{how}.core"));
-    let ended = Command::new(published(&fall()).join("Fall"))
-        .arg(how)
-        .env("DOTNET_DbgEnableMiniDump", "1")
-        .env("DOTNET_DbgMiniDumpType", "1")
-        .env("DOTNET_DbgMiniDumpName", &core)
-        .output()
-        .unwrap();
-    assert!(!ended.status.success() && core.is_file(), "{how}: {ended:?}");
+    let let_it = |kind: &str| {
+        let ended = Command::new(published(&fall()).join("Fall"))
+            .arg(how)
+            .env("DOTNET_DbgEnableMiniDump", "1")
+            .env("DOTNET_DbgMiniDumpType", kind)
+            .env("DOTNET_DbgMiniDumpName", &core)
+            .output()
+            .unwrap();
+        assert!(!ended.status.success(), "{how}: {ended:?}");
+        ended
+    };
+    let mut ended = let_it("1");
+    // It writes none but the largest of a program that has .NET inside it.
+    if !core.is_file() {
+        ended = let_it("4");
+    }
+    // .NET itself runs out of stack as it writes that of one it is inside.
+    let cannot = how == "deep" && ended.stderr.starts_with(b"Stack overflow.") && alone();
+    assert!(core.is_file() || cannot, "{how}: {ended:?}");
     (String::from_utf8(ended.stderr).unwrap(), core)
 }
 
@@ -113,10 +133,12 @@ fn one_with_no_error_to_read_is_walked() {
         named.count()
     };
     let (_, core) = crash("deep", folder.path());
-    let report = read(&fall(), core).unwrap();
-    assert_eq!(report.title, "Stack overflow");
-    assert_eq!(named(&report, "Fall.Desk.Deep"), report.entries.len());
-    assert!(report.entries.len() > 400 && report.provenance.incomplete_because.is_some());
+    if core.is_file() {
+        let report = read(&fall(), core).unwrap();
+        assert_eq!(report.title, "Stack overflow");
+        assert_eq!(named(&report, "Fall.Desk.Deep"), report.entries.len());
+        assert!(report.entries.len() > 400 && report.provenance.incomplete_because.is_some());
+    }
 
     // Where .NET itself walks the stack to print it. Each call is there.
     let (said, core) = crash("quit", folder.path());
@@ -137,13 +159,27 @@ fn a_dump_of_another_build_is_refused() {
     let project = folder.path().join("App");
     let copied = Command::new("cp").arg("-r").arg(fall()).arg(&project).status().unwrap();
     assert!(copied.success());
-    let program = published(&fall()).join("Fall.dll");
-    let aside = folder.path().join("Fall.dll");
+    let within = |folder: PathBuf| {
+        let assembly = folder.join("Fall.dll");
+        if assembly.is_file() { assembly } else { folder.join("Fall") }
+    };
+    let program = within(published(&fall()));
+    let aside = folder.path().join("aside");
     let theirs = std::fs::read(&program).unwrap();
     let mut other = theirs.clone();
-    let build = binmap_dotnet::assembly::Names::read(&theirs).unwrap().build;
+    let build = match binmap_dotnet::bundle::read(&theirs) {
+        Some(files) => {
+            let own = files.iter().find(|file| file.path == "Fall.dll").unwrap();
+            let assembly = own.open(&theirs).unwrap();
+            let build = binmap_dotnet::assembly::Names::read(&assembly).unwrap().build;
+            // Any other byte of a compressed one makes it unreadable, which
+            // is refused as well.
+            own.place.start + if own.compressed { 40 } else { build }
+        }
+        None => binmap_dotnet::assembly::Names::read(&theirs).unwrap().build,
+    };
     other[build] ^= 1;
-    std::fs::write(published(&project).join("Fall.dll"), &other).unwrap();
+    std::fs::write(within(published(&project)), &other).unwrap();
     std::fs::rename(&program, &aside).unwrap();
     let refused = read(&project, core);
     std::fs::copy(&aside, &program).unwrap();

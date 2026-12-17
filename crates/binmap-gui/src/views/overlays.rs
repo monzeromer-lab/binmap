@@ -284,6 +284,11 @@ fn cores(ui: &Ui, s: &AppState, chosen: usize) -> Stateful<Div> {
                 mono("DOTNET_DbgEnableMiniDump=1 DOTNET_DbgMiniDumpName=coredump.%p")
                     .text_color(c.ink),
             )
+            .child(div().mt(px(6.)).child(
+                "One that carries .NET inside its own file needs a third, and its core dump is \
+                 much larger:",
+            ))
+            .child(mono("DOTNET_DbgMiniDumpType=4").text_color(c.ink))
         })
         .child(
             div().flex().mt(px(8.)).child(

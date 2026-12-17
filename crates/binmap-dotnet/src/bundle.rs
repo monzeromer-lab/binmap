@@ -1,6 +1,8 @@
 //! A program published as a single file: the .NET host, with the files it would
 //! otherwise ship beside it put behind it, and a list of them at the end.
 
+use std::borrow::Cow;
+use std::io::Read;
 use std::ops::Range;
 
 /// Comes right after the place of the list, in every host.
@@ -15,6 +17,22 @@ pub struct Inside {
     pub path: String,
     pub place: Range<usize>,
     pub compressed: bool,
+    /// How long it is when it is not compressed.
+    pub size: usize,
+}
+
+impl Inside {
+    /// What is in it, out of the program it is in.
+    pub fn open<'a>(&self, program: &'a [u8]) -> Option<Cow<'a, [u8]>> {
+        let data = program.get(self.place.clone())?;
+        if !self.compressed {
+            return Some(Cow::Borrowed(data));
+        }
+        let mut whole = Vec::new();
+        let most = self.size as u64 + 1;
+        flate2::read::DeflateDecoder::new(data).take(most).read_to_end(&mut whole).ok()?;
+        (whole.len() == self.size).then_some(Cow::Owned(whole))
+    }
 }
 
 /// Whether this is the .NET host, which only starts something else.
@@ -46,7 +64,7 @@ pub fn read(program: &[u8]) -> Option<Vec<Inside>> {
         let path = list.text()?.replace('\\', "/");
         let place = start..start.checked_add(if packed > 0 { packed } else { size })?;
         program.get(place.clone())?;
-        files.push(Inside { path, place, compressed: packed > 0 });
+        files.push(Inside { path, place, compressed: packed > 0, size });
     }
     // Every byte is in one of them at most.
     let mut places: Vec<_> = files.iter().map(|file| file.place.clone()).collect();
@@ -106,7 +124,10 @@ mod tests {
     #[test]
     fn the_files_in_a_program_are_found() {
         let found = read(&program(5)).unwrap();
-        assert_eq!(found, [Inside { path: "a.dll".into(), place: 4..9, compressed: false }]);
+        assert_eq!(
+            found,
+            [Inside { path: "a.dll".into(), place: 4..9, compressed: false, size: 5 }]
+        );
     }
 
     #[test]

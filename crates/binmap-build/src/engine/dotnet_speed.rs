@@ -124,14 +124,13 @@ impl Inner {
                 ),
             });
         }
-        if names.unplaced > 0 {
+        if !names.unplaced.is_empty() {
             report.unmeasured.push(Unmeasured {
                 metric: "Lines of some methods".into(),
                 because: format!(
-                    "Nothing Binmap reads says where the code of {} of your methods came from, so \
-                     their time is by method only. It was compiled when the program was published, \
-                     or made while it ran.",
-                    names.unplaced
+                    "Nothing Binmap reads says where some of the code came from in {}. The time \
+                     in it is by method only.",
+                    names.unplaced.iter().cloned().collect::<Vec<_>>().join(", ")
                 ),
             });
         }
@@ -147,8 +146,8 @@ struct Names {
     yours: BTreeSet<String>,
     /// How many of the user's assemblies nothing gives lines for.
     no_lines: usize,
-    /// How many methods in the others.
-    unplaced: usize,
+    /// The methods in the others with code that nothing gives lines for.
+    unplaced: BTreeSet<String>,
 }
 
 impl Names {
@@ -164,12 +163,15 @@ impl Names {
             None => started.program.parent(),
         };
         let program = started.program.file_name().and_then(|name| name.to_str()).unwrap_or("");
-        let mut names =
-            Self { known: BTreeMap::new(), yours: BTreeSet::new(), no_lines: 0, unplaced: 0 };
+        let mut names = Self {
+            known: BTreeMap::new(),
+            yours: BTreeSet::new(),
+            no_lines: 0,
+            unplaced: BTreeSet::new(),
+        };
         let mut lines: BTreeMap<String, Option<Lines>> = BTreeMap::new();
         let mut places: BTreeMap<String, String> = BTreeMap::new();
         let mut before: BTreeMap<String, Option<Before>> = BTreeMap::new();
-        let mut unplaced = BTreeSet::new();
         let addresses: BTreeSet<u64> =
             profile.stacks.keys().flat_map(|stack| &stack.addresses).copied().collect();
         for address in addresses {
@@ -182,7 +184,7 @@ impl Names {
             let mut location =
                 Location { function: Some(name.clone()), file: None, line: None, inlined: false };
             if let Some(file) = file.filter(|file| started.yours.contains(*file)) {
-                names.yours.insert(name);
+                names.yours.insert(name.clone());
                 let lines = lines.entry(file.to_string()).or_insert_with(|| {
                     let file = beside?.join(file).with_extension("pdb");
                     pdb::read(&std::fs::read(file).ok()?)
@@ -199,7 +201,7 @@ impl Names {
                     before.as_ref()?.origin(method, address)
                 });
                 if lines.is_some() && origin.is_none() {
-                    unplaced.insert(method.start);
+                    names.unplaced.insert(name);
                 }
                 let place = lines.as_ref().and_then(|lines| lines.at(method.token, origin?));
                 if let Some((file, line)) = place {
@@ -211,7 +213,6 @@ impl Names {
             names.known.insert(address, Resolved { locations: vec![location] });
         }
         names.no_lines = lines.values().filter(|lines| lines.is_none()).count();
-        names.unplaced = unplaced.len();
         names
     }
 

@@ -65,16 +65,15 @@ impl Method {
 }
 
 pub(crate) fn origin(places: &[(u32, i32)], offset: u32) -> Option<u32> {
-    let before = places.partition_point(|(code, _)| *code <= offset);
-    let mut known = places[..before].iter().rev();
-    match known.next()? {
-        // Setting up is nobody's line, so it is the first one's.
-        (_, -2) => Some(0),
-        // Nor is cleaning up, or a check the compiler put in. It belongs to
-        // what is before it.
-        (_, -3 | -1) => known.find_map(|(_, from)| u32::try_from(*from).ok()),
-        (_, from) => u32::try_from(*from).ok(),
-    }
+    /// Setting up, which is done once for what comes after it.
+    const SETUP: i32 = -2;
+    let (before, after) = places.split_at(places.partition_point(|(code, _)| *code <= offset));
+    let known = |(_, from): &(u32, i32)| u32::try_from(*from).ok();
+    let nearest = before.iter().rposition(|(_, from)| *from == SETUP || *from >= 0)?;
+    // Cleaning up, or a check the compiler put in, belongs to what is before
+    // it. Where that is only the setup, it is a part of that. One with nothing
+    // but setup is all on its first line.
+    known(&before[nearest]).or_else(|| after.iter().find_map(known)).or(Some(0))
 }
 
 impl Trace {
@@ -416,6 +415,19 @@ pub(crate) fn readable(space: &str, method: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setting_up_is_on_the_line_of_what_comes_after() {
+        // A version of `Main` in `corpus/dotnet/busy` that took over in a loop.
+        let places = [(0, -2), (80, -1), (91, 364), (101, 387), (169, -1), (1523, -3)];
+        let on = |offset| origin(&places, offset);
+        assert_eq!([on(0), on(90), on(95)], [Some(364); 3]);
+        assert_eq!([on(101), on(170), on(2000)], [Some(387); 3]);
+        // A `catch` has a setup of its own.
+        assert_eq!(origin(&[(0, 0), (20, -3), (24, -2), (30, 12)], 25), Some(12));
+        assert_eq!(origin(&[(0, -2), (137, -3)], 140), Some(0));
+        assert_eq!(origin(&[], 4), None);
+    }
 
     #[test]
     fn what_the_compiler_made_is_named_after_what_somebody_wrote() {
