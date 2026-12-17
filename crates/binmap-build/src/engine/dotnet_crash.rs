@@ -1,0 +1,388 @@
+//! What a C# program stopped on, out of its core dump.
+//!
+//! Orchestration only: the dump and the native half of the stack are
+//! `binmap-crash`'s, .NET's memory and its names are `binmap-dotnet`'s, and
+//! stepping over what .NET compiled is `binmap-perf`'s.
+
+use super::Inner;
+use super::dotnet_speed::here;
+use binmap_core::crash::{CrashReport, FrameConfidence, Grounding, StackEntry};
+use binmap_core::error::{Error, Result};
+use binmap_core::traits::Target;
+use binmap_crash::dump::CoreDump;
+use binmap_crash::memory::{CoreAndFiles, CoreMemory, Memory, Undone};
+use binmap_crash::modules::Modules;
+use binmap_crash::registers::Registers;
+use binmap_crash::unwind::{StoppedBecause, walk};
+use binmap_dotnet::assembly::Names;
+use binmap_dotnet::pdb::{self, Lines};
+use binmap_dotnet::project::discover;
+use binmap_dotnet::published::runs;
+use binmap_dotnet::runtime::{Member, Runtime, Thrown};
+use binmap_perf::managed::{Code, undo};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+const RUNTIME: &str = "libcoreclr.so";
+/// What .NET leaves behind with a thread that has no room left.
+const NO_ROOM: &str = "System.StackOverflowException";
+const ITSELF: &str = "System.Environment.FailFast";
+
+impl Inner {
+    pub(super) fn published_crash(
+        &self,
+        target: &Target,
+        core: &[u8],
+        dump: &CoreDump,
+    ) -> Result<CrashReport> {
+        let root = self.config.read().expect("config poisoned").root.clone();
+        let absolute = |path: &Path| path.canonicalize().map_err(|source| Error::io(path, source));
+        let root = absolute(&root)?;
+        let project = discover(&root)
+            .into_iter()
+            .find(|project| absolute(&target.manifest).is_ok_and(|it| project.manifest == it))
+            .ok_or_else(|| Error::Other(format!("{} is no longer here", target.name)))?;
+        let started = runs(&project)?;
+        let first = |file: &str| {
+            let mut first = dump.mappings.iter().filter(|mapping| mapping.file_offset == 0);
+            first.find(|mapping| mapping.path.rsplit('/').next() == Some(file))
+        };
+        let runtime = first(RUNTIME).ok_or_else(|| {
+            Error::Other(
+                "There is no .NET in this core dump. A native program is not read yet, nor one \
+                 that has .NET inside its own file"
+                    .into(),
+            )
+        })?;
+
+        // Before anything is read from it: is this the program in this folder?
+        let own = format!("{}.dll", project.assembly);
+        let mapped = first(&own).ok_or_else(|| {
+            let ran = dump.executable.as_deref().unwrap_or("another program");
+            Error::Other(match ran == project.assembly {
+                true => format!(
+                    "{ran} was published as a single file, and a crash is read only from a \
+                     program that ships as a folder. Publish it without PublishSingleFile and \
+                     let that one crash"
+                ),
+                false => format!("This core dump is of {ran}, and {own} is not in it"),
+            })
+        })?;
+        let folder = match started.arguments.first() {
+            Some(assembly) => Path::new(assembly).parent(),
+            None => started.program.parent(),
+        };
+        let beside = folder.unwrap_or(Path::new("")).join(&own);
+        let here = [PathBuf::from(&mapped.path), beside].into_iter().filter_map(|path| {
+            let same = is_the_one(&std::fs::read(&path).ok()?, &mapped.path, core, dump);
+            (same != Some(false)).then_some((path, same.is_some()))
+        });
+        let (file, proven) = here.max_by_key(|(_, proven)| *proven).ok_or_else(|| {
+            Error::Other(format!(
+                "{own} is not the build that crashed. Binmap would name the wrong lines, so \
+                     it reads nothing. Put the build that crashed back, or let this one crash"
+            ))
+        })?;
+        let folder = file.parent().unwrap_or(Path::new("")).to_path_buf();
+
+        let library = std::fs::read(&runtime.path)
+            .map_err(|source| Error::io(Path::new(&runtime.path), source))?;
+        let saved = |address, length| dump.read(core, address, length).map(<[u8]>::to_vec);
+        let runtime = Runtime::open(&saved, &library, runtime.start)
+            .map_err(|why| Error::Other(format!("The memory of .NET cannot be read: {why}")))?;
+
+        let mut source = Source {
+            root: &root,
+            folder,
+            yours: &started.yours,
+            runtime: &runtime,
+            files: BTreeMap::new(),
+            no_lines: None,
+        };
+        let thread = dump
+            .threads
+            .iter()
+            .find(|thread| thread.signal != 0)
+            .unwrap_or_else(|| dump.crashing_thread());
+        let thrown = runtime.thrown(thread.pid as u32);
+
+        let (title, look, entries, stopped) = match thrown {
+            Some((error, true)) if !error.deepest().calls.is_empty() => {
+                let (title, look) = source.say(&error);
+                (title, look, source.calls(&error), None)
+            }
+            left => {
+                let modules = Modules::load(dump, None);
+                let memory = Walked {
+                    files: CoreAndFiles {
+                        core: CoreMemory { dump, data: core },
+                        modules: &modules,
+                    },
+                    runtime: &runtime,
+                    modules: &modules,
+                };
+                let stack = walk(&memory, &modules, &thread.registers)?;
+                let mut entries = Vec::new();
+                for frame in &stack.frames {
+                    let address = frame.runtime_address;
+                    let inside = address.saturating_sub(u64::from(!entries.is_empty()));
+                    // .NET's own library names nothing, and it is how the
+                    // program was stopped and not why.
+                    if let Some((_, method)) = runtime.at(inside) {
+                        entries.push(source.entry(entries.len(), inside, &method));
+                    }
+                }
+                let on_its_way = left.as_ref().filter(|(_, looking)| *looking);
+                let on_its_way = on_its_way.map(|(error, _)| source.say(error));
+                let left = left.map(|(error, _)| source.name(&error.kind));
+                let (title, look) = match entries.first().and_then(|one| one.function.as_deref()) {
+                    // Its own list of calls was not in the dump.
+                    _ if on_its_way.is_some() => on_its_way.unwrap_or_default(),
+                    _ if left.as_deref() == Some(NO_ROOM) => (
+                        "Stack overflow".into(),
+                        "Something calls itself and does not stop. Look at which calls repeat \
+                         below, and at what was meant to end them."
+                            .into(),
+                    ),
+                    Some(ITSELF) => (
+                        "The program stopped itself, with Environment.FailFast".into(),
+                        "The message it gave is in what the program printed. Look at the call \
+                         below that asked for it."
+                            .into(),
+                    ),
+                    Some(_) => (
+                        format!("Stopped by signal {}", thread.signal),
+                        "No error of .NET's was on its way, so the stack is all there is.".into(),
+                    ),
+                    None => {
+                        return Err(Error::Other(format!(
+                            "The thread that stopped with signal {} was not running C#, and no \
+                             error of .NET's was on its way",
+                            thread.signal
+                        )));
+                    }
+                };
+                let stopped = (!matches!(stack.stopped_because, StoppedBecause::ReachedTheBottom))
+                    .then(|| stack.stopped_because.describe());
+                (title, look, entries, stopped)
+            }
+        };
+
+        let of_yours = |entry: &&StackEntry| entry.yours == Some(true);
+        Ok(CrashReport {
+            title,
+            what_to_look_at: look,
+            provenance: Grounding {
+                binary_matches: proven,
+                correspondence: match proven {
+                    true => format!(
+                        "{own} is the build that crashed: what names it, and no other build, is \
+                         in the core dump"
+                    ),
+                    false => format!(
+                        "The core dump does not say which build of {own} crashed. If this is \
+                         another, the lines are wrong"
+                    ),
+                },
+                bias_corroborated: true,
+                // Those of .NET's own are not anybody's to look up.
+                resolved: entries.iter().filter(of_yours).filter(|one| one.line.is_some()).count(),
+                total: entries.iter().filter(of_yours).count(),
+                incomplete_because: stopped,
+                no_lines_because: source.no_lines.take(),
+            },
+            entries,
+            pid: thread.pid,
+            signal: thread.signal,
+            ran: dump.arguments.clone(),
+            said: None,
+            records_variables: None,
+            code: Vec::new(),
+            no_code: None,
+        })
+    }
+}
+
+/// Whether a file is the one that was mapped, where the dump can say. Every
+/// build has 16 bytes of its own. A file is mapped more than once, and not all
+/// of those are saved.
+fn is_the_one(file: &[u8], path: &str, core: &[u8], dump: &CoreDump) -> Option<bool> {
+    let Some(names) = Names::read(file) else { return Some(false) };
+    let (at, own) = (names.build as u64, file.get(names.build..names.build + 16)?);
+    let saved = dump.mappings.iter().filter(|mapping| mapping.path == path).filter_map(|mapping| {
+        let address = mapping.start + at.checked_sub(mapping.file_offset)?;
+        let there = mapping.contains(address).then(|| dump.read(core, address, 16));
+        there.flatten()
+    });
+    saved.map(|saved| saved == own).reduce(|one, other| one || other)
+}
+
+/// Memory with .NET's methods in it.
+struct Walked<'a> {
+    files: CoreAndFiles<'a>,
+    runtime: &'a Runtime<'a>,
+    modules: &'a Modules,
+}
+
+impl Walked<'_> {
+    /// Code is not saved where it is in a file as well.
+    fn code(&self, address: u64, length: usize) -> Vec<u8> {
+        let saved = (1..=length).rev().find_map(|length| self.files.read(address, length));
+        saved.or_else(|| self.in_its_file(address, length)).unwrap_or_default()
+    }
+
+    fn in_its_file(&self, address: u64, length: usize) -> Option<Vec<u8>> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mapping = self.files.core.dump.mappings.iter().find(|one| one.contains(address))?;
+        let mut file = std::fs::File::open(&mapping.path).ok()?;
+        file.seek(SeekFrom::Start(address - mapping.start + mapping.file_offset)).ok()?;
+        let mut code = Vec::new();
+        file.take(length as u64).read_to_end(&mut code).ok()?;
+        Some(code)
+    }
+}
+
+impl Memory for Walked<'_> {
+    fn read(&self, address: u64, length: usize) -> Option<Vec<u8>> {
+        self.files.read(address, length)
+    }
+
+    fn is_mapped(&self, address: u64) -> bool {
+        self.files.is_mapped(address)
+    }
+
+    fn undo(&self, registers: &Registers, interrupted: bool) -> Option<Undone> {
+        let code = Code {
+            read: &|address, length| self.code(address, length),
+            method: &|address| Some((self.runtime.at(address)?.0, u32::MAX)),
+            made: &|address| self.is_mapped(address) && self.modules.containing(address).is_none(),
+        };
+        undo(self, &code, registers, interrupted)
+    }
+}
+
+/// What the methods and types in a dump are called, and where they are from.
+struct Source<'a> {
+    root: &'a Path,
+    folder: PathBuf,
+    yours: &'a std::collections::BTreeSet<String>,
+    runtime: &'a Runtime<'a>,
+    files: BTreeMap<String, (Vec<u8>, Option<Lines>)>,
+    /// Why a call of the reader's own has no line.
+    no_lines: Option<String>,
+}
+
+impl Source<'_> {
+    fn file<'m>(&'m mut self, member: &'m Member) -> (&'m str, &'m (Vec<u8>, Option<Lines>)) {
+        let name = member.assembly.rsplit(['/', '\\']).next().unwrap_or_default();
+        let files = self.files.entry(member.assembly.clone()).or_insert_with(|| {
+            // Those beside it were checked by what they are beside.
+            let beside = self.folder.join(name);
+            let path = if beside.is_file() { beside } else { member.assembly.clone().into() };
+            let lines = std::fs::read(path.with_extension("pdb")).ok();
+            (std::fs::read(&path).unwrap_or_default(), lines.and_then(|lines| pdb::read(&lines)))
+        });
+        (name, files)
+    }
+
+    fn name(&mut self, member: &Member) -> String {
+        let (file, (data, _)) = self.file(member);
+        if member.token == 0 {
+            return format!("code made while running, for {file}");
+        }
+        let name = Names::read(data).and_then(|names| names.of(member.token));
+        name.unwrap_or_else(|| format!("unnamed code [{file}]"))
+    }
+
+    fn entry(&mut self, frame: usize, address: u64, method: &Member) -> StackEntry {
+        let function = self.name(method);
+        let (runtime, root) = (self.runtime, self.root);
+        let (file, (_, lines)) = self.file(method);
+        let module = file.to_string();
+        let place = lines.as_ref().and_then(|lines| {
+            let (file, line) = lines.at(method.token, runtime.origin(address)?)?;
+            Some((here(file, root), line))
+        });
+        // With the lines of the rest of it there, one with none is what the
+        // compiler wrote around the reader's own.
+        let (told, known) = (lines.is_some(), runtime.origin(address).is_some());
+        let yours = self.yours.contains(&module) && (place.is_some() || !told || !known);
+        if yours && place.is_none() {
+            self.no_lines = Some(match told {
+                false => {
+                    format!("Some calls have no line, because {module} has no .pdb beside it.")
+                }
+                true => "Some calls have no line. They were compiled when the program was \
+                         published, or the dump left out where they are from, and Binmap reads \
+                         lines only of what was compiled while it ran."
+                    .into(),
+            });
+        }
+        let (file, line) = place.filter(|_| yours).unzip();
+        StackEntry {
+            frame,
+            function: Some(function),
+            file,
+            line,
+            inlined: false,
+            confidence: FrameConfidence::Certain,
+            module: Some(module),
+            address,
+            yours: Some(yours),
+            variables: Vec::new(),
+        }
+    }
+
+    /// From the first error out to the last: each was made where the one
+    /// before it was caught.
+    fn calls(&mut self, error: &Thrown) -> Vec<StackEntry> {
+        let mut entries = match &error.cause {
+            Some(cause) => self.calls(cause),
+            None => Vec::new(),
+        };
+        for call in &error.calls {
+            entries.push(self.entry(entries.len(), call.address, &call.method));
+        }
+        entries
+    }
+
+    /// What it stopped on, and what to ask about it. The first error is what
+    /// went wrong, and those around it say what was being done.
+    fn say(&mut self, error: &Thrown) -> (String, String) {
+        let first = error.deepest();
+        let kind = self.name(&first.kind);
+        let title = match &first.message {
+            Some(message) => format!("{}: {message}", kind.rsplit('.').next().unwrap_or(&kind)),
+            None => kind.clone(),
+        };
+        let mut look = match kind.as_str() {
+            "System.NullReferenceException" => {
+                "Something on that line was null and was used. Which of them, .NET does not say."
+            }
+            "System.ArgumentOutOfRangeException" | "System.IndexOutOfRangeException" => {
+                "An index was past the end. Look at where it came from, and how long the list was."
+            }
+            "System.Collections.Generic.KeyNotFoundException" => {
+                "Something was looked up that was never put in."
+            }
+            "System.InvalidCastException" => "Something was of another type than the code says.",
+            _ => "Nothing caught this error. Look at the first call of yours below.",
+        }
+        .to_string();
+        let mut around = Vec::new();
+        let mut next = Some(error);
+        while let Some(one) = next.filter(|one| one.cause.is_some()) {
+            let kind = self.name(&one.kind);
+            let kind = kind.rsplit('.').next().unwrap_or(&kind).to_string();
+            around.push(match &one.message {
+                Some(message) => format!("{kind}: {}", message.trim_end_matches('.')),
+                None => kind,
+            });
+            next = one.cause.as_deref();
+        }
+        if !around.is_empty() {
+            look.push_str(&format!(" It was passed on inside {}.", around.join(", inside ")));
+        }
+        (title, look)
+    }
+}

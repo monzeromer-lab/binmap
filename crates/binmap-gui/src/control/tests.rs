@@ -27,6 +27,7 @@ fn open(engine: ScriptedEngine) -> (Control, Arc<ScriptedEngine>) {
 
 fn a_crash() -> binmap_core::crash::CrashReport {
     crash(vec![StackEntry {
+        yours: None,
         frame: 0,
         address: 0x1000,
         variables: Vec::new(),

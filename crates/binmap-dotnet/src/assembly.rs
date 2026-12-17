@@ -43,6 +43,47 @@ pub fn read(data: &[u8]) -> Result<Option<Assembly>, String> {
     }
 }
 
+/// What the members of an assembly are called, and which build it is.
+pub struct Names<'a> {
+    tables: Tables<'a>,
+    /// Where in the file the 16 bytes are that no other build has.
+    pub build: usize,
+}
+
+impl<'a> Names<'a> {
+    pub fn read(file: &'a [u8]) -> Option<Self> {
+        let tables = Image::read(file)?.tables()?;
+        // The only row of the first table: its third cell is a number in a
+        // list of such 16 bytes, counted from one.
+        let index = tables.cell(0, 0, 2)?.checked_sub(1)? as usize;
+        let id = tables.ids.get(index * 16..index * 16 + 16)?;
+        let build = id.as_ptr() as usize - file.as_ptr() as usize;
+        Some(Self { tables, build })
+    }
+
+    /// The readable name of a method or a type.
+    pub fn of(&self, token: u32) -> Option<String> {
+        let row = (token & 0xff_ffff).checked_sub(1)?;
+        match (token >> 24) as usize {
+            TYPE => Some(self.tables.path(row)?.replace('+', ".")),
+            METHOD => {
+                let method = self.tables.string(self.tables.cell(METHOD, row, 3)?)?;
+                // The last type whose methods begin at this one or before.
+                let (mut low, mut high) = (0, self.tables.rows[TYPE]);
+                while high - low > 1 {
+                    let middle = low + (high - low) / 2;
+                    match self.tables.cell(TYPE, middle, 5)? <= row + 1 {
+                        true => low = middle,
+                        false => high = middle,
+                    }
+                }
+                Some(crate::trace::readable(&self.tables.path(low)?, &method))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// The file, and how addresses in it map to places.
 pub(crate) struct Image<'a> {
     data: &'a [u8],
@@ -308,6 +349,7 @@ pub(crate) struct Tables<'a> {
     data: &'a [u8],
     strings: &'a [u8],
     blobs: &'a [u8],
+    ids: &'a [u8],
     /// Which of the three heaps need four bytes to point into.
     wide: u8,
     rows: [u32; 64],
@@ -324,7 +366,7 @@ impl<'a> Tables<'a> {
         let mut at = 16 + u32_at(metadata, 12)? as usize;
         let count = u16_at(metadata, at.checked_add(2)?)?;
         at += 4;
-        let (mut data, mut strings, mut blobs) = (None, &[][..], &[][..]);
+        let (mut data, mut strings, mut blobs, mut ids) = (None, &[][..], &[][..], &[][..]);
         for _ in 0..count {
             let (start, size) =
                 (u32_at(metadata, at)? as usize, u32_at(metadata, at + 4)? as usize);
@@ -335,6 +377,7 @@ impl<'a> Tables<'a> {
                 b"#~" | b"#-" => data = Some(stream),
                 b"#Strings" => strings = stream,
                 b"#Blob" => blobs = stream,
+                b"#GUID" => ids = stream,
                 _ => {}
             }
             at += 8 + (name.len() + 1).next_multiple_of(4);
@@ -354,8 +397,16 @@ impl<'a> Tables<'a> {
         if wide & 0x40 != 0 {
             at += 4;
         }
-        let mut tables =
-            Self { data, strings, blobs, wide, rows, starts: [0; 44], inside: BTreeMap::new() };
+        let mut tables = Self {
+            data,
+            strings,
+            blobs,
+            ids,
+            wide,
+            rows,
+            starts: [0; 44],
+            inside: BTreeMap::new(),
+        };
         for table in 0..COLUMNS.len() {
             tables.starts[table] = at;
             at = at.checked_add(tables.width(table).checked_mul(rows[table] as usize)?)?;
@@ -406,6 +457,21 @@ impl<'a> Tables<'a> {
         let text = self.strings.get(at as usize..)?;
         let end = text.iter().position(|byte| *byte == 0)?;
         Some(String::from_utf8_lossy(&text[..end]).into_owned())
+    }
+
+    /// A type with every one it is inside of, as .NET writes it: `A.B+C`.
+    fn path(&self, mut index: u32) -> Option<String> {
+        let mut path = String::new();
+        for _ in 0..64 {
+            let name = self.string(self.cell(TYPE, index, 1)?)?;
+            path = if path.is_empty() { name } else { format!("{name}+{path}") };
+            let Some(outer) = self.inside.get(&index) else {
+                let space = self.string(self.cell(TYPE, index, 2)?)?;
+                return Some(if space.is_empty() { path } else { format!("{space}.{path}") });
+            };
+            index = *outer;
+        }
+        None
     }
 
     /// The methods of a type: from its first to the first of the next.

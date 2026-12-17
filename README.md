@@ -19,7 +19,7 @@ by the harness. Parts of the plan are not built, and
 | Phase 1.5 | JS/TS | Source maps, bundler metadata, three-number size, per-chunk initial load |
 | Phase 2 | Rust | Core dumps, CFI unwinding across modules, crash classification; an MCP server |
 | Phase 2.5 | C# | What a native program is made of, why an item is in it, and trim and AOT warnings. The last two from the harness only |
-| Phase 3.5 | C# | Partly: what a published program is made of, what each other way to publish it would save and cost, and where its time goes |
+| Phase 3.5 | C# | Partly: what a published program is made of, what each other way to publish it would save and cost, where its time goes, and what it crashed on |
 | Phase 3 | all | Sampling, flamegraphs, differential profiling, V8 profiles |
 | Phase 4 | Rust | Records a crash in gdb and follows the bad value back to the line that set it |
 | Beyond the plan | any built page | How long it takes to load in Chrome, and what on |
@@ -39,7 +39,9 @@ gives the same size for every type in the SDK's assemblies, and for every type
 in what the native compiler says it made. The size it gives each function fits
 the program's own symbols, for all 15,585 in two programs. Where a C# program's
 time goes is held against its own clock: five kinds of work, each within five
-points of the share the program says it took. It was all done with
+points of the share the program says it took. Where one crashed is held against
+what .NET prints as it happens, on the same lines in the same order for six
+kinds of crash, with a stack overflow and one that stops itself besides. It was all done with
 SDK 10.0.405 on Linux, and no other version of the native compiler has been
 tried.
 
@@ -103,9 +105,11 @@ The plan asks for these and they are not here.
   program, and a build log's warnings, are read from the harness only. Where the
   time goes is for a program that .NET runs, as you published it; a native one is
   refused. Time that .NET spends on itself is one line, because its libraries
-  name nothing, and a method that was put inside its caller is counted there.
-  There is no crash analysis, and native programs for Windows and macOS are
-  refused.
+  name nothing, and a method that was put inside its caller is counted there. A
+  crash is read from the core dump .NET writes with `DOTNET_DbgEnableMiniDump=1`:
+  the error, the errors around it and every call, but not what the variables
+  held. That needs .NET 10, and a program that does not have .NET inside its one
+  file. Native programs for Windows and macOS are refused.
 - **Web builds by anything but esbuild, Vite and webpack.** Sizes are read from
   an esbuild metafile or from source maps, whoever wrote them. Trying other
   settings needs a build script that calls one of the three directly; a

@@ -56,6 +56,10 @@ pub struct StackEntry {
     /// The mapped file it is in, short form.
     pub module: Option<String>,
     pub address: u64,
+    /// Whether it is the reader's own code, where that is known and not
+    /// guessed from its name.
+    #[serde(default)]
+    pub yours: Option<bool>,
     /// What it was holding when it stopped, its arguments first.
     #[serde(default)]
     pub variables: Vec<Variable>,
@@ -116,6 +120,9 @@ impl StackEntry {
     /// `std::rt` around one frame of yours is the normal shape, and the one
     /// that matters is yours.
     pub fn is_probably_yours(&self, own: &[String]) -> bool {
+        if let Some(yours) = self.yours {
+            return yours;
+        }
         let Some(function) = &self.function else { return false };
         crate::profile::belongs_to(function, own)
     }
@@ -156,6 +163,9 @@ pub struct Grounding {
     pub total: usize,
     /// Why the walk stopped, when it did not reach the bottom.
     pub incomplete_because: Option<String>,
+    /// Why some calls have no line, where that is known.
+    #[serde(default)]
+    pub no_lines_because: Option<String>,
 }
 
 impl Grounding {
@@ -190,7 +200,9 @@ impl Grounding {
         if let Some(reason) = &self.incomplete_because {
             caveats.push(format!("The stack is incomplete: {reason}"));
         }
-        if self.coverage() < 0.5 && self.total > 0 {
+        if let Some(reason) = &self.no_lines_because {
+            caveats.push(reason.clone());
+        } else if self.coverage() < 0.5 && self.total > 0 {
             caveats.push(format!(
                 "Only {:.0}% of these frames resolved to a source line — this binary was \
                  probably built without full debug information.",
@@ -287,7 +299,10 @@ impl CrashReport {
         if self.inlined_count() > 0 {
             line.push_str(&format!(", {} of them inlined", self.inlined_count()));
         }
-        line.push_str(&format!(", {:.0}% resolved to a line", self.provenance.coverage() * 100.0));
+        // Where only the reader's own calls are looked up, it says so.
+        let of = if self.provenance.total < self.entries.len() { " of yours" } else { "" };
+        let covered = self.provenance.coverage() * 100.0;
+        line.push_str(&format!(", {covered:.0}%{of} resolved to a line"));
         line
     }
 }

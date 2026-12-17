@@ -242,7 +242,7 @@ fn once_each(profile: &Profile, methods: &Trace, names: &Names) -> Profile {
 
 /// A source file as it is called in this project. Builds that are the same
 /// wherever they are made write down a folder that does not exist.
-fn here(file: &str, root: &Path) -> String {
+pub(super) fn here(file: &str, root: &Path) -> String {
     let path = PathBuf::from(file.replace('\\', "/"));
     if let Ok(inside) = path.strip_prefix(root) {
         return inside.display().to_string();

@@ -17,7 +17,7 @@ use binmap_gui::testing::{ScriptedEngine, Way, crash, load, replay, tried};
 use std::process::ExitCode;
 use std::sync::Arc;
 
-const PAGES: [&str; 26] = [
+const PAGES: [&str; 27] = [
     "summary",
     "map",
     "settings",
@@ -39,6 +39,7 @@ const PAGES: [&str; 26] = [
     "csharp-case",
     "csharp-settings",
     "csharp-list",
+    "csharp-crash",
     "small-summary",
     "small-map",
     "small-settings",
@@ -58,6 +59,7 @@ const EVERYTHING: &[Capability] = &[
 
 fn call(function: &str, file: &str, line: u32, confidence: FrameConfidence) -> StackEntry {
     StackEntry {
+        yours: None,
         frame: 0,
         address: 0x1000,
         variables: Vec::new(),
@@ -118,6 +120,7 @@ fn measured() -> Control {
         .with_core("/app/core.7")
         .finding_crash(crash(vec![
             StackEntry {
+                yours: None,
                 variables: holding(),
                 ..call("app::parse", "src/parse.rs", 4, FrameConfidence::Certain)
             },
@@ -173,6 +176,7 @@ fn csharp() -> Control {
         Capability::SizeAttribution,
         Capability::DeploymentSize,
         Capability::PerformanceAttribution,
+        Capability::CrashAnalysis,
     ];
     let engine = ScriptedEngine::new()
         .with_target("Shop.csproj::Shop", "C# program", &can)
@@ -275,7 +279,7 @@ fn settle(control: &mut Control) {
 fn page(name: &str) -> Control {
     let mut control = match name {
         "bundle" => bundle(),
-        "csharp" | "csharp-case" => csharp(),
+        "csharp" | "csharp-case" | "csharp-crash" => csharp(),
         "csharp-settings" | "csharp-list" => ways(),
         "empty" => empty(),
         _ => measured(),
@@ -283,6 +287,7 @@ fn page(name: &str) -> Control {
     let go = |control: &mut Control, place| drop(control.act(Action::Go(place)));
     match name {
         "csharp-case" => go(&mut control, Place::Case("weight-debug-files".into())),
+        "csharp-crash" => drop(control.act(Action::Check(Question::Crash))),
         "map" => go(&mut control, Place::Map),
         "settings" | "csharp-settings" => go(&mut control, Place::Settings),
         "change" => {

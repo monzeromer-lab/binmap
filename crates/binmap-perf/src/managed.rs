@@ -191,66 +191,12 @@ impl Memory for Then<'_> {
     }
 
     fn undo(&self, registers: &Registers, interrupted: bool) -> Option<Undone> {
-        let at = registers.instruction_pointer()?;
-        let (stack, frame) = (registers.stack_pointer()?, registers.frame_pointer()?);
-        // Where the return address is, and the caller's frame pointer.
-        let back = |slot: u64, frame: u64| {
-            Some(Undone {
-                return_address: self.read_u64(slot)?,
-                stack_pointer: slot.wrapping_add(8),
-                frame_pointer: frame,
-            })
+        let code = Code {
+            read: &|address, length| self.looks.code_at(address, length),
+            method: &|address| self.method(address),
+            made: &|address| within(&self.looks.made, address).is_some(),
         };
-        let by_frame = || {
-            (frame >= stack && frame.is_multiple_of(8)).then_some(())?;
-            back(frame.wrapping_add(8), self.read_u64(frame)?)
-        };
-
-        let lookup = at.wrapping_sub(u64::from(!interrupted));
-        let Some(opening) = self.opening(lookup) else {
-            within(&self.looks.made, lookup)?;
-            // A few instructions that .NET put between two methods. They set
-            // up no frame, so who called is on top.
-            return match self.read_u64(stack).filter(|_| interrupted) {
-                Some(caller) if self.method(caller.wrapping_sub(1)).is_some() => back(stack, frame),
-                _ => by_frame(),
-            };
-        };
-        let (start, _) = self.method(lookup)?;
-        let offset = (lookup - start) as usize;
-
-        if interrupted {
-            if let Some((up, saved)) = closing(&self.looks.code_at(at, 48)) {
-                let saved = match saved {
-                    Some(at) => self.read_u64(stack.wrapping_add(at))?,
-                    None => frame,
-                };
-                return back(stack.wrapping_add(up), saved);
-            }
-            if opening.framed.is_none_or(|framed| offset < framed) {
-                // The version this took over from is whole, and its frame
-                // pointer is the one that is still set.
-                return match opening.took_over {
-                    true => by_frame(),
-                    false => back(stack.wrapping_add(opening.depth_at(offset)), frame),
-                };
-            }
-        } else if opening.framed.is_none() && !opening.unclear {
-            return back(stack.wrapping_add(opening.depth()), frame);
-        }
-
-        if opening.took_over {
-            // Above this frame is an address nothing returns to, and above
-            // that the frame of the version it took over from.
-            let before = self.read_u64(frame.wrapping_add(8))?;
-            if let Some(opening) = self.opening(before.wrapping_sub(1))
-                && !opening.unclear
-            {
-                let slot = frame.wrapping_add(16).wrapping_add(opening.depth());
-                return back(slot, self.read_u64(frame)?);
-            }
-        }
-        by_frame()
+        undo(self, &code, registers, interrupted)
     }
 }
 
@@ -260,11 +206,92 @@ impl Then<'_> {
         let (start, size) = *self.methods[..after].last()?;
         (address - start < u64::from(size)).then_some((start, size))
     }
+}
 
+/// What .NET compiled, for walking over it.
+pub struct Code<'a> {
+    /// As much of so many bytes as there is.
+    pub read: &'a dyn Fn(u64, usize) -> Vec<u8>,
+    /// The method an address is in.
+    pub method: &'a dyn Fn(u64) -> Option<Range>,
+    /// Whether an address is in memory that no library is in.
+    pub made: &'a dyn Fn(u64) -> bool,
+}
+
+impl Code<'_> {
     fn opening(&self, address: u64) -> Option<Opening> {
-        let (start, size) = self.method(address)?;
-        Some(Opening::read(&self.looks.code_at(start, size.min(128) as usize)))
+        let (start, size) = (self.method)(address)?;
+        Some(Opening::read(&(self.read)(start, size.min(128) as usize)))
     }
+}
+
+/// Undo one frame of a method.
+pub fn undo(
+    memory: &dyn Memory,
+    code: &Code,
+    registers: &Registers,
+    interrupted: bool,
+) -> Option<Undone> {
+    let at = registers.instruction_pointer()?;
+    let (stack, frame) = (registers.stack_pointer()?, registers.frame_pointer()?);
+    // Where the return address is, and the caller's frame pointer.
+    let back = |slot: u64, frame: u64| {
+        Some(Undone {
+            return_address: memory.read_u64(slot)?,
+            stack_pointer: slot.wrapping_add(8),
+            frame_pointer: frame,
+        })
+    };
+    let by_frame = || {
+        (frame >= stack && frame.is_multiple_of(8)).then_some(())?;
+        back(frame.wrapping_add(8), memory.read_u64(frame)?)
+    };
+
+    let lookup = at.wrapping_sub(u64::from(!interrupted));
+    let Some(opening) = code.opening(lookup) else {
+        (code.made)(lookup).then_some(())?;
+        // A few instructions that .NET put between two methods. They set
+        // up no frame, so who called is on top.
+        return match memory.read_u64(stack).filter(|_| interrupted) {
+            Some(caller) if (code.method)(caller.wrapping_sub(1)).is_some() => back(stack, frame),
+            _ => by_frame(),
+        };
+    };
+    let (start, _) = (code.method)(lookup)?;
+    let offset = (lookup - start) as usize;
+
+    if interrupted {
+        if let Some((up, saved)) = closing(&(code.read)(at, 48)) {
+            let saved = match saved {
+                Some(at) => memory.read_u64(stack.wrapping_add(at))?,
+                None => frame,
+            };
+            return back(stack.wrapping_add(up), saved);
+        }
+        if opening.framed.is_none_or(|framed| offset < framed) {
+            // The version this took over from is whole, and its frame
+            // pointer is the one that is still set.
+            return match opening.took_over {
+                true => by_frame(),
+                false => back(stack.wrapping_add(opening.depth_at(offset)), frame),
+            };
+        }
+    } else if opening.framed.is_none() && !opening.unclear {
+        return back(stack.wrapping_add(opening.depth()), frame);
+    }
+
+    if opening.took_over {
+        // Above this frame is an address nothing returns to, and above
+        // that the frame of the version it took over from.
+        let before = memory.read_u64(frame.wrapping_add(8))?;
+        if let Some(opening) = code.opening(before.wrapping_sub(1))
+            && !opening.unclear
+        {
+            let slot = frame.wrapping_add(16).wrapping_add(opening.depth());
+            return back(slot, memory.read_u64(frame)?);
+        }
+    }
+    by_frame()
 }
 
 /// How a method begins.

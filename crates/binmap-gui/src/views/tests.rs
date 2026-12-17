@@ -27,6 +27,7 @@ const EVERYTHING: &[Capability] = &[
 
 fn control() -> Control {
     let entry = StackEntry {
+        yours: None,
         frame: 0,
         address: 0x1000,
         variables: Vec::new(),

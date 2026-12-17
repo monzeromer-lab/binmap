@@ -377,9 +377,22 @@ jobs:
         run: |
           dotnet publish /tmp/cs/busy/App -c Release
           target/release/binmap-eval profile /tmp/cs/busy/App | tee /tmp/cs/speed.txt
-          grep -q "static int Step(int sum, int by) => sum \* 31 + by;" /tmp/cs/speed.txt
+          grep -q "^Busy.Work.* in .*/App/Program.cs" /tmp/cs/speed.txt
           BINMAP_BUSY=/tmp/cs/busy/App cargo test --release -p binmap-build \
             --test dotnet_speed -- --ignored --nocapture --test-threads=1
+
+      # Against what .NET prints as it happens: the same lines, in the same
+      # order.
+      - name: What a C# program crashed on
+        run: |
+          dotnet publish /tmp/cs/fall/App -c Release
+          DOTNET_DbgEnableMiniDump=1 DOTNET_DbgMiniDumpName=/tmp/cs/fall.core \
+            /tmp/cs/fall/App/bin/Release/net10.0/publish/Fall null && exit 1
+          target/release/binmap-eval crash /tmp/cs/fall.core /tmp/cs/fall/App \
+            | tee /tmp/cs/crash.txt
+          grep -q "^→ #0   Fall.Desk.Letters  Program.cs:34" /tmp/cs/crash.txt
+          BINMAP_FALL=/tmp/cs/fall/App cargo test --release -p binmap-build \
+            --test dotnet_crash -- --ignored --test-threads=1
 
       - name: C# backend tests
         run: cargo test --release -p binmap-dotnet

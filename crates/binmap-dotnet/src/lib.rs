@@ -21,6 +21,9 @@
 //! that was made while running is. .NET says so itself, in a file ([`trace`]) or
 //! when it is asked ([`ask`]), and [`pdb`] has the lines.
 //!
+//! What it crashed on is in its core dump, in .NET's own memory, and
+//! [`runtime`] reads that by the description .NET carries of it.
+//!
 //! `TOOLING-DOTNET §2`'s central instruction shapes both: **do not
 //! reverse-engineer NativeAOT's symbol mangling.** The compiler emits
 //! structured accounting already, and the mangling is not a stable interface.
@@ -35,6 +38,7 @@ pub mod pdb;
 pub mod project;
 pub mod publish;
 pub mod published;
+pub mod runtime;
 pub mod trace;
 pub mod warnings;
 

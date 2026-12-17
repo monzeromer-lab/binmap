@@ -30,6 +30,7 @@ pub fn assemble(analysis: &Analysis) -> CrashReport {
             // would silently renumber everything below and make the stack
             // shorter than it was.
             entries.push(StackEntry {
+                yours: None,
                 frame: index,
                 function: None,
                 file: None,
@@ -46,6 +47,7 @@ pub fn assemble(analysis: &Analysis) -> CrashReport {
         let held = analysis.variables.get(index);
         for (depth, location) in locations.locations.iter().enumerate() {
             entries.push(StackEntry {
+                yours: None,
                 frame: index,
                 function: location.function.clone(),
                 file: location.file.clone(),
@@ -68,6 +70,7 @@ pub fn assemble(analysis: &Analysis) -> CrashReport {
         total: entries.len(),
         // Only recorded when the walk did *not* reach the bottom: a complete
         // stack has no caveat to make.
+        no_lines_because: None,
         incomplete_because: (!stack.stopped_because.is_complete())
             .then(|| stack.stopped_because.describe()),
     };

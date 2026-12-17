@@ -321,7 +321,7 @@ struct McpOptions {
 struct CrashOptions {
     /// The core dump.
     core: PathBuf,
-    /// The binary that produced it.
+    /// The binary that produced it, or the folder of a C# program.
     binary: PathBuf,
     /// Show every frame rather than the first twenty.
     #[arg(long)]
@@ -2061,7 +2061,46 @@ fn web_sweep(options: &WebSweepOptions) -> Result<bool, String> {
 /// that did not produce this core, or a load bias whose two derivations
 /// disagree, would both yield a stack of real-looking symbols at real-looking
 /// lines, every one of them wrong.
+/// The same, of a project: what the application shows.
+fn crash_of_project(options: &CrashOptions) -> Result<bool, String> {
+    let engine = open(&Options {
+        root: options.binary.clone(),
+        target: None,
+        jobs: None,
+        export: None,
+        reduction: 0.0,
+    })?;
+    let target = choose(&engine, None, binmap_core::Capability::CrashAnalysis)?;
+    let core = options.core.clone();
+    run_to_end(&engine, Request::AnalyseCrash { target: target.id.clone(), core })?;
+    let crash = engine.crash(&target.id).ok_or("it was read, and nothing was kept of it")?;
+
+    println!("\n{}\n  {}\n", crash.title, crash.what_to_look_at);
+    println!("{}", crash.provenance.correspondence);
+    for caveat in crash.provenance.caveats() {
+        println!("  ! {caveat}");
+    }
+    println!("{}\n", crash.describe());
+    let limit = if options.full { crash.entries.len() } else { 20 };
+    for (index, entry) in crash.entries.iter().enumerate().take(limit) {
+        let mark = if entry.is_probably_yours(&[]) { "→" } else { " " };
+        let module = entry.module.as_deref().unwrap_or("unknown");
+        let place = match (&entry.file, entry.line) {
+            (Some(file), Some(line)) => format!("{file}:{line}"),
+            _ => module.to_string(),
+        };
+        println!("{mark} #{index:<3} {}  {place}", entry.function.as_deref().unwrap_or("?"));
+    }
+    if crash.entries.len() > limit {
+        println!("  … {} more. --full shows them", crash.entries.len() - limit);
+    }
+    Ok(true)
+}
+
 fn crash(options: &CrashOptions) -> Result<bool, String> {
+    if options.binary.is_dir() {
+        return crash_of_project(options);
+    }
     let core_data = std::fs::read(&options.core)
         .map_err(|error| format!("could not read {}: {error}", options.core.display()))?;
     let binary = std::fs::read(&options.binary)

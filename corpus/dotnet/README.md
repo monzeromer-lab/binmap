@@ -22,6 +22,16 @@ in `busy/App`, then `DOTNET_EnableEventPipe=1` with the other settings that
 `trace::environment` lists. The folders in it were given other names of the same
 length.
 
+`fall` crashes in the way it is told to, which is its only argument: `null`,
+`wrapped`, `later`, `task`, `generic`, `thread`, `deep` or `quit`. A dump is tens
+of megabytes, so none is kept here, and the tests let it crash again:
+
+```bash
+dotnet publish fall/App -c Release
+DOTNET_DbgEnableMiniDump=1 DOTNET_DbgMiniDumpName=fall.core fall/App/bin/Release/net10.0/publish/Fall null
+cargo run -p binmap-eval -- crash fall.core fall/App
+```
+
 ## Compiled to a native program
 
 These need packages that the SDK does not come with. With nuget.org added to

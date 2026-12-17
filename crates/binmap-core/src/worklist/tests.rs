@@ -130,6 +130,7 @@ fn crash() -> CrashReport {
             bias_corroborated: true,
             resolved: 0,
             total: 0,
+            no_lines_because: None,
             incomplete_because: None,
         },
         pid: 7,
@@ -222,6 +223,7 @@ fn a_panic_is_listed_by_what_it_said_and_a_long_one_is_cut() {
 fn a_recording_adds_its_answer_and_says_when_it_is_of_another_crash() {
     let mut crash = crash();
     crash.entries.push(StackEntry {
+        yours: None,
         frame: 0,
         address: 0x1000,
         variables: Vec::new(),

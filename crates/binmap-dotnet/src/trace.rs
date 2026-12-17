@@ -60,16 +60,20 @@ impl Method {
 
     /// The offset in what it was compiled from, for an offset in the code.
     pub fn origin(&self, offset: u32) -> Option<u32> {
-        let before = self.places.partition_point(|(code, _)| *code <= offset);
-        let mut known = self.places[..before].iter().rev();
-        match known.next()? {
-            // Setting up is nobody's line, so it is the first one's.
-            (_, -2) => Some(0),
-            // Nor is cleaning up, or a check the compiler put in. It belongs
-            // to what is before it.
-            (_, -3 | -1) => known.find_map(|(_, from)| u32::try_from(*from).ok()),
-            (_, from) => u32::try_from(*from).ok(),
-        }
+        origin(&self.places, offset)
+    }
+}
+
+pub(crate) fn origin(places: &[(u32, i32)], offset: u32) -> Option<u32> {
+    let before = places.partition_point(|(code, _)| *code <= offset);
+    let mut known = places[..before].iter().rev();
+    match known.next()? {
+        // Setting up is nobody's line, so it is the first one's.
+        (_, -2) => Some(0),
+        // Nor is cleaning up, or a check the compiler put in. It belongs to
+        // what is before it.
+        (_, -3 | -1) => known.find_map(|(_, from)| u32::try_from(*from).ok()),
+        (_, from) => u32::try_from(*from).ok(),
     }
 }
 
@@ -361,7 +365,7 @@ impl<'a> Input<'a> {
 
 /// `Shop.Work+<>c__DisplayClass3_0` and `<Sorted>b__0` as `Shop.Work.Sorted
 /// (lambda)`. What the compiler made is named after what it was made from.
-fn readable(space: &str, method: &str) -> String {
+pub(crate) fn readable(space: &str, method: &str) -> String {
     // What a generic one was made for is left out: it is one function to
     // whoever wrote it.
     let space = space.split('[').next().unwrap_or(space);
@@ -387,7 +391,8 @@ fn readable(space: &str, method: &str) -> String {
     let made = inner(method);
     let made = made.as_ref().map(|(from, rest)| (from.as_str(), rest.as_str()));
     let (method, note) = match made {
-        Some((from, "$")) => (from, String::new()),
+        // `<Main>` is what .NET starts, where `Main` is async.
+        Some((from, "$" | "")) => (from, String::new()),
         Some((from, rest)) => {
             match rest.strip_prefix("g__").and_then(|rest| rest.split('|').next()) {
                 Some(name) => (from, format!(".{name}")),

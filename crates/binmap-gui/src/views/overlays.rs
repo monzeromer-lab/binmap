@@ -5,6 +5,7 @@ use crate::dispatch::Ui;
 use crate::state::{Action, AppState, AtKeys, Overlay, permission};
 use crate::theme::MONO;
 use crate::widgets::{button, heading, mono, primary, quiet_button, row};
+use binmap_core::Capability;
 use binmap_core::config::TrustTier;
 use binmap_core::reasoner::{ProviderKey, Secret};
 use gpui_kit::prelude::*;
@@ -273,6 +274,16 @@ fn cores(ui: &Ui, s: &AppState, chosen: usize) -> Stateful<Div> {
         .child(found)
         .when(s.cores.is_empty(), |d| {
             d.child(div().text_color(c.quiet).child("None were found beside this project."))
+        })
+        .when(s.capabilities().has(Capability::DeploymentSize), |d| {
+            d.child(div().mt(px(6.)).child(
+                "To have .NET write one, start the program from this project's folder with these \
+                 set, and let it crash:",
+            ))
+            .child(
+                mono("DOTNET_DbgEnableMiniDump=1 DOTNET_DbgMiniDumpName=coredump.%p")
+                    .text_color(c.ink),
+            )
         })
         .child(
             div().flex().mt(px(8.)).child(

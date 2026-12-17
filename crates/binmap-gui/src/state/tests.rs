@@ -12,6 +12,7 @@ fn progress(completed: usize) -> EngineEvent {
 
 fn entry(function: &str, file: Option<&str>) -> StackEntry {
     StackEntry {
+        yours: None,
         frame: 0,
         address: 0x1000,
         variables: Vec::new(),

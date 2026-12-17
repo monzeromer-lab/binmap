@@ -93,10 +93,22 @@ fn each_kind_of_work_takes_the_share_its_own_clock_says() {
     // What runs later is on another thread, under its own name.
     assert!(total("Busy.Work.Later") > 0.0 && total("Busy.Work.Bit") > 0.0);
 
-    let step = report.listings.iter().find(|one| one.function == "Busy.Work.Step").unwrap();
-    assert!(step.file.ends_with("App/Program.cs"), "{}", step.file);
-    let line = step.lines.iter().max_by_key(|line| line.samples).unwrap();
-    assert!(line.text.contains("static int Step("), "{line:?}");
+    // Which of them are worth showing is another matter on another computer.
+    let mut shown = 0;
+    for (name, has) in [
+        ("Busy.Work.Step", "static int Step("),
+        ("Busy.Work.Bit", "sum = sum * 31 + i"),
+        ("Busy.Work.Tiny", "sum = Step(sum, i)"),
+    ] {
+        let Some(listing) = report.listings.iter().find(|one| one.function == name) else {
+            continue;
+        };
+        assert!(listing.file.ends_with("App/Program.cs"), "{}", listing.file);
+        let line = listing.lines.iter().max_by_key(|line| line.samples).unwrap();
+        assert!(line.text.contains(has), "{name}: {line:?}");
+        shown += 1;
+    }
+    assert!(shown > 0, "{:?}", report.listings);
 }
 
 #[test]

@@ -425,6 +425,7 @@ pub fn crash(entries: Vec<binmap_core::crash::StackEntry>) -> CrashReport {
             bias_corroborated: true,
             resolved: entries.len(),
             total: entries.len(),
+            no_lines_because: None,
             incomplete_because: None,
         },
         entries,

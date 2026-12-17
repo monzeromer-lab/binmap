@@ -182,6 +182,9 @@ impl Question {
             Question::Size => "Builds it once, in Binmap's own folder.",
             Question::Speed => "Builds it, then runs your program.",
             Question::Settings => "Builds it many times, in Binmap's own folder.",
+            Question::Crash if can.has(Capability::DeploymentSize) => {
+                "Needs a core dump, which .NET can write."
+            }
             Question::Crash => "Needs a core dump.",
             Question::Load => "Opens what you built in Chrome, several times.",
         }

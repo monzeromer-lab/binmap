@@ -9,6 +9,7 @@
 //! Nothing here blocks a caller, and nothing here paints.
 
 mod dotnet;
+mod dotnet_crash;
 mod dotnet_speed;
 mod kept;
 mod load;
@@ -670,6 +671,9 @@ impl Inner {
 
         let core_data = std::fs::read(core).map_err(|source| Error::io(core, source))?;
         let dump = CoreDump::parse(&core_data)?;
+        if target.capabilities.is_read_as_built() {
+            return self.published_crash(target, &core_data, &dump);
+        }
 
         let artifact = match self.binary_that_crashed(target, &dump, &core_data) {
             Some(found) => found,
@@ -1698,8 +1702,12 @@ impl Engine for BinmapEngine {
                         let name = path.file_name().unwrap_or_default().to_string_lossy();
                         // `core`, `core.1234`, and anything ending `.core`,
                         // which covers what the kernel writes and what gdb's
-                        // `generate-core-file` produces.
-                        name == "core" || name.starts_with("core.") || name.ends_with(".core")
+                        // `generate-core-file` produces. .NET calls its own
+                        // `coredump.1234`.
+                        name.starts_with("coredump.")
+                            || name == "core"
+                            || name.starts_with("core.")
+                            || name.ends_with(".core")
                     }),
             );
         }
