@@ -394,6 +394,22 @@ jobs:
           BINMAP_FALL=/tmp/cs/fall/App cargo test --release -p binmap-build \
             --test dotnet_crash -- --ignored --test-threads=1
 
+      # Where the code came from is in the program's files then, and .NET says
+      # nothing of it. Without tiers it is not compiled again as it runs.
+      - name: The same of programs that were compiled before they ran
+        run: |
+          mkdir /tmp/cs/before
+          for one in busy fall; do
+            cp -r corpus/dotnet/$one /tmp/cs/before/
+            dotnet publish /tmp/cs/before/$one/App -c Release -r linux-x64 \
+              -p:PublishReadyToRun=true --no-self-contained
+          done
+          BINMAP_FALL=/tmp/cs/before/fall/App cargo test --release -p binmap-build \
+            --test dotnet_crash -- --ignored --test-threads=1
+          DOTNET_TieredCompilation=0 BINMAP_BUSY=/tmp/cs/before/busy/App \
+            cargo test --release -p binmap-build --test dotnet_speed -- \
+            --ignored --test-threads=1
+
       - name: C# backend tests
         run: cargo test --release -p binmap-dotnet
 

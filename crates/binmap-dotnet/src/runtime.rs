@@ -447,6 +447,18 @@ impl<'a> Runtime<'a> {
         None
     }
 
+    /// For code that was compiled when its assembly was made: the file that
+    /// has it, where in that the method begins and where the address is.
+    pub fn in_its_file(&self, address: u64) -> Option<(String, u32, u32)> {
+        let section = self.section(address)?;
+        let module =
+            self.follow(section, "RangeSection", "R2RModule").filter(|module| *module != 0)?;
+        let base = self.follow(section, "RangeSection", "RangeBegin")?;
+        let (start, _) = self.compiled_before(section, address)?;
+        let inside = |address: u64| u32::try_from(address.checked_sub(base)?).ok();
+        Some((self.file_of_module(module)?, inside(start)?, inside(address)?))
+    }
+
     /// The offset in what a method was compiled from, for an address in it.
     /// Only for one compiled while the program ran.
     pub fn origin(&self, address: u64) -> Option<u32> {
@@ -481,7 +493,7 @@ impl<'a> Runtime<'a> {
 }
 
 /// Which instruction came from what, as .NET 10 packs it.
-fn places(bytes: &[u8]) -> Option<Vec<(u32, i32)>> {
+pub(crate) fn places(bytes: &[u8]) -> Option<Vec<(u32, i32)>> {
     let mut halves = Halves { bytes, at: 0 };
     let length = halves.number()? as usize;
     let _variables = halves.number()?;

@@ -12,14 +12,16 @@ use binmap_core::traits::Target;
 use binmap_crash::dump::CoreDump;
 use binmap_crash::memory::{CoreAndFiles, CoreMemory, Memory, Undone};
 use binmap_crash::modules::Modules;
-use binmap_crash::registers::Registers;
+use binmap_crash::registers::{PtraceSlot, Registers};
 use binmap_crash::unwind::{StoppedBecause, walk};
 use binmap_dotnet::assembly::Names;
+use binmap_dotnet::compiled::Compiled;
 use binmap_dotnet::pdb::{self, Lines};
 use binmap_dotnet::project::discover;
 use binmap_dotnet::published::runs;
 use binmap_dotnet::runtime::{Member, Runtime, Thrown};
 use binmap_perf::managed::{Code, undo};
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -120,12 +122,16 @@ impl Inner {
                     },
                     runtime: &runtime,
                     modules: &modules,
+                    stopped_at: Cell::new(None),
                 };
                 let stack = walk(&memory, &modules, &thread.registers)?;
                 let mut entries = Vec::new();
                 for frame in &stack.frames {
                     let address = frame.runtime_address;
-                    let inside = address.saturating_sub(u64::from(!entries.is_empty()));
+                    // What returns there is just before it. What stopped there
+                    // is it, and may be the first of its method.
+                    let returns = memory.stopped_at.get() != Some(address);
+                    let inside = address.saturating_sub(u64::from(returns));
                     // .NET's own library names nothing, and it is how the
                     // program was stopped and not why.
                     if let Some((_, method)) = runtime.at(inside) {
@@ -222,6 +228,8 @@ struct Walked<'a> {
     files: CoreAndFiles<'a>,
     runtime: &'a Runtime<'a>,
     modules: &'a Modules,
+    /// Where the program was when a signal came that .NET dealt with.
+    stopped_at: Cell<Option<u64>>,
 }
 
 impl Walked<'_> {
@@ -229,6 +237,42 @@ impl Walked<'_> {
     fn code(&self, address: u64, length: usize) -> Vec<u8> {
         let saved = (1..=length).rev().find_map(|length| self.files.read(address, length));
         saved.or_else(|| self.in_its_file(address, length)).unwrap_or_default()
+    }
+
+    /// The registers as they were when a signal came, if .NET dealt with it on
+    /// a stack of its own.
+    ///
+    /// It does with one that has no room left. The frame it makes there for
+    /// the program is right about where that was and its frame pointer, and
+    /// not about its stack. What was saved is near, in the order of Windows,
+    /// and is believed where it agrees on the two.
+    fn when_it_stopped(&self, registers: &Registers) -> Option<Registers> {
+        const MOST: usize = 1 << 20;
+        const PAGE: u64 = 4096;
+        let (at, stack, frame) = (
+            registers.instruction_pointer()?,
+            registers.stack_pointer()?,
+            registers.frame_pointer()?,
+        );
+        let core = &self.files.core;
+        let spare = core.dump.segments.iter().find(|segment| {
+            // The frame is the last thing on it, so this may be where it ends.
+            segment.contains(stack) || segment.contains(stack.wrapping_sub(PAGE))
+        })?;
+        let length = usize::try_from(spare.file_size).ok().filter(|length| *length <= MOST)?;
+        let saved = core.read(spare.virtual_address, length)?;
+        let words: Vec<u64> =
+            saved.as_chunks::<8>().0.iter().map(|word| u64::from_le_bytes(*word)).collect();
+        // rax, rcx, rdx, rbx, rsp, rbp, rsi, rdi, r8 to r15, rip
+        let stack = words.windows(17).find_map(|saved| {
+            let same = saved[16] == at && saved[5] == frame;
+            (same && !spare.contains(saved[4]) && self.is_mapped(saved[4])).then_some(saved[4])
+        })?;
+        let mut slots = vec![0; PtraceSlot::COUNT];
+        slots[PtraceSlot::RIP.0] = at;
+        slots[PtraceSlot::RSP.0] = stack;
+        slots[PtraceSlot::RBP.0] = frame;
+        Some(Registers::from_slots(slots))
     }
 
     fn in_its_file(&self, address: u64, length: usize) -> Option<Vec<u8>> {
@@ -257,6 +301,14 @@ impl Memory for Walked<'_> {
             method: &|address| Some((self.runtime.at(address)?.0, u32::MAX)),
             made: &|address| self.is_mapped(address) && self.modules.containing(address).is_none(),
         };
+        if !interrupted
+            && self.stopped_at.get().is_none()
+            && self.runtime.at(registers.instruction_pointer()?).is_some()
+            && let Some(registers) = self.when_it_stopped(registers)
+        {
+            self.stopped_at.set(registers.instruction_pointer());
+            return undo(self, &code, &registers, true);
+        }
         undo(self, &code, registers, interrupted)
     }
 }
@@ -294,27 +346,38 @@ impl Source<'_> {
         name.unwrap_or_else(|| format!("unnamed code [{file}]"))
     }
 
+    /// The offset in what it was compiled from, wherever that is written.
+    fn origin(&mut self, address: u64) -> Option<u32> {
+        let runtime = self.runtime;
+        runtime.origin(address).or_else(|| {
+            let (assembly, start, at) = runtime.in_its_file(address)?;
+            let member = Member { assembly, token: 0 };
+            let (_, (data, _)) = self.file(&member);
+            Compiled::read(data)?.origin(start, at)
+        })
+    }
+
     fn entry(&mut self, frame: usize, address: u64, method: &Member) -> StackEntry {
         let function = self.name(method);
-        let (runtime, root) = (self.runtime, self.root);
+        let origin = self.origin(address);
+        let root = self.root;
         let (file, (_, lines)) = self.file(method);
         let module = file.to_string();
         let place = lines.as_ref().and_then(|lines| {
-            let (file, line) = lines.at(method.token, runtime.origin(address)?)?;
+            let (file, line) = lines.at(method.token, origin?)?;
             Some((here(file, root), line))
         });
         // With the lines of the rest of it there, one with none is what the
         // compiler wrote around the reader's own.
-        let (told, known) = (lines.is_some(), runtime.origin(address).is_some());
+        let (told, known) = (lines.is_some(), origin.is_some());
         let yours = self.yours.contains(&module) && (place.is_some() || !told || !known);
         if yours && place.is_none() {
             self.no_lines = Some(match told {
                 false => {
                     format!("Some calls have no line, because {module} has no .pdb beside it.")
                 }
-                true => "Some calls have no line. They were compiled when the program was \
-                         published, or the dump left out where they are from, and Binmap reads \
-                         lines only of what was compiled while it ran."
+                true => "Some calls have no line, because neither the dump nor the program's \
+                         files say in a way Binmap reads where their code came from."
                     .into(),
             });
         }

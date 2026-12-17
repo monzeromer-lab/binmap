@@ -32,6 +32,10 @@ DOTNET_DbgEnableMiniDump=1 DOTNET_DbgMiniDumpName=fall.core fall/App/bin/Release
 cargo run -p binmap-eval -- crash fall.core fall/App
 ```
 
+`fall/compiled` is that program compiled before it runs, from
+`-r linux-x64 -p:PublishReadyToRun=true --no-self-contained "-p:PathMap=$PWD=/fall"`
+in `fall/App`.
+
 ## Compiled to a native program
 
 These need packages that the SDK does not come with. With nuget.org added to

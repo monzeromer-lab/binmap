@@ -91,7 +91,8 @@ pub(crate) struct Image<'a> {
     sections: Vec<(u32, u32, u32)>,
     metadata: (u32, u32),
     resources: (u32, u32),
-    precompiled: bool,
+    /// Where code that was compiled already is described, or 0.
+    pub(crate) native: u32,
 }
 
 pub(crate) fn u16_at(data: &[u8], at: usize) -> Option<u16> {
@@ -135,16 +136,18 @@ impl<'a> Image<'a> {
         if size == 0 {
             return None;
         }
-        let mut image =
-            Self { data, sections, metadata: (0, 0), resources: (0, 0), precompiled: false };
+        let mut image = Self { data, sections, metadata: (0, 0), resources: (0, 0), native: 0 };
         let at = image.place(runtime)?;
         image.metadata = pair(at + 8)?;
         image.resources = pair(at + 24)?;
-        image.precompiled = pair(at + 64)?.1 > 0;
+        image.native = match pair(at + 64)? {
+            (_, 0) => 0,
+            (native, _) => native,
+        };
         Some(image)
     }
 
-    fn place(&self, address: u32) -> Option<usize> {
+    pub(crate) fn place(&self, address: u32) -> Option<usize> {
         self.sections.iter().find_map(|(start, length, place)| {
             let inside = address.checked_sub(*start).filter(|offset| offset < length)?;
             Some(*place as usize + inside as usize)
@@ -217,7 +220,7 @@ impl<'a> Image<'a> {
             resources,
             metadata,
             rest: (self.data.len() as u64).saturating_sub(known),
-            precompiled: self.precompiled,
+            precompiled: self.native != 0,
         })
     }
 

@@ -93,6 +93,10 @@ fn each_kind_of_work_takes_the_share_its_own_clock_says() {
     // What runs later is on another thread, under its own name.
     assert!(total("Busy.Work.Later") > 0.0 && total("Busy.Work.Bit") > 0.0);
 
+    // Compiled before or as it ran, each says where it came from.
+    let lines = report.unmeasured.iter().find(|one| one.metric.starts_with("Lines"));
+    assert!(lines.is_none(), "{lines:?}");
+
     // Which of them are worth showing is another matter on another computer.
     let mut shown = 0;
     for (name, has) in [

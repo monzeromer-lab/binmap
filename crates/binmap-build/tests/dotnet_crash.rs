@@ -1,7 +1,8 @@
 //! What a C# program crashed on, against what .NET says about it.
 //!
 //! These need a program that was published, so they are run by name, with
-//! `BINMAP_FALL` as a folder that has `corpus/dotnet/fall/App` published in it.
+//! `BINMAP_FALL` as a folder that has `corpus/dotnet/fall/App` published in it,
+//! either way: compiled as it runs, or before.
 
 use binmap_build::BinmapEngine;
 use binmap_core::config::ProjectConfig;
@@ -26,11 +27,18 @@ fn fall() -> PathBuf {
     std::env::var_os("BINMAP_FALL").expect("BINMAP_FALL says where it is").into()
 }
 
+/// Where in a copy of the project it was published.
+fn published(project: &Path) -> PathBuf {
+    let release = project.join("bin/Release/net10.0");
+    let mut both = [release.join("publish"), release.join("linux-x64/publish")].into_iter();
+    both.find(|folder| folder.join("Fall.dll").is_file()).expect("it was published")
+}
+
 /// Let it crash, and give what it printed and where .NET put the dump, which
 /// is of the smallest kind it writes.
 fn crash(how: &str, folder: &Path) -> (String, PathBuf) {
     let core = folder.join(format!("{how}.core"));
-    let ended = Command::new(fall().join("bin/Release/net10.0/publish/Fall"))
+    let ended = Command::new(published(&fall()).join("Fall"))
         .arg(how)
         .env("DOTNET_DbgEnableMiniDump", "1")
         .env("DOTNET_DbgMiniDumpType", "1")
@@ -84,7 +92,11 @@ fn each_crash_is_on_the_lines_that_net_says_it_was_on() {
         let report = read(&fall(), core).unwrap_or_else(|error| panic!("{how}: {error}"));
         assert!(report.title.starts_with(title), "{how}: {}", report.title);
         let yours: Vec<_> = report.entries.iter().filter(|one| one.yours == Some(true)).collect();
-        assert_eq!(yours[0].function.as_deref(), Some(first), "{how}");
+        // Compiled before, the one that takes is put inside its caller, and
+        // .NET does not name it either.
+        if said.contains(first.rsplit('.').next().unwrap()) {
+            assert_eq!(yours[0].function.as_deref(), Some(first), "{how}");
+        }
         let ours: Vec<u32> = yours.iter().filter_map(|one| one.line).collect();
         assert!(!ours.is_empty());
         assert_eq!(ours, lines(&said), "{how}: {said}");
@@ -125,13 +137,13 @@ fn a_dump_of_another_build_is_refused() {
     let project = folder.path().join("App");
     let copied = Command::new("cp").arg("-r").arg(fall()).arg(&project).status().unwrap();
     assert!(copied.success());
-    let program = fall().join("bin/Release/net10.0/publish/Fall.dll");
+    let program = published(&fall()).join("Fall.dll");
     let aside = folder.path().join("Fall.dll");
     let theirs = std::fs::read(&program).unwrap();
     let mut other = theirs.clone();
     let build = binmap_dotnet::assembly::Names::read(&theirs).unwrap().build;
     other[build] ^= 1;
-    std::fs::write(project.join("bin/Release/net10.0/publish/Fall.dll"), &other).unwrap();
+    std::fs::write(published(&project).join("Fall.dll"), &other).unwrap();
     std::fs::rename(&program, &aside).unwrap();
     let refused = read(&project, core);
     std::fs::copy(&aside, &program).unwrap();

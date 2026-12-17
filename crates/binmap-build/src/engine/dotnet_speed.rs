@@ -13,6 +13,7 @@ use binmap_core::profile::{ProfileReport, Unmeasured};
 use binmap_core::traits::Target;
 use binmap_crash::symbolize::{Location, Resolved};
 use binmap_dotnet::ask;
+use binmap_dotnet::compiled::Compiled;
 use binmap_dotnet::pdb::{self, Lines};
 use binmap_dotnet::project::discover;
 use binmap_dotnet::published::{Runs, runs};
@@ -123,6 +124,17 @@ impl Inner {
                 ),
             });
         }
+        if names.unplaced > 0 {
+            report.unmeasured.push(Unmeasured {
+                metric: "Lines of some methods".into(),
+                because: format!(
+                    "Nothing Binmap reads says where the code of {} of your methods came from, so \
+                     their time is by method only. It was compiled when the program was published, \
+                     or made while it ran.",
+                    names.unplaced
+                ),
+            });
+        }
         let evidence = self.kept_if_seen(target, &report, pending)?;
         Ok((report, evidence))
     }
@@ -135,6 +147,8 @@ struct Names {
     yours: BTreeSet<String>,
     /// How many of the user's assemblies nothing gives lines for.
     no_lines: usize,
+    /// How many methods in the others.
+    unplaced: usize,
 }
 
 impl Names {
@@ -150,9 +164,12 @@ impl Names {
             None => started.program.parent(),
         };
         let program = started.program.file_name().and_then(|name| name.to_str()).unwrap_or("");
-        let mut names = Self { known: BTreeMap::new(), yours: BTreeSet::new(), no_lines: 0 };
+        let mut names =
+            Self { known: BTreeMap::new(), yours: BTreeSet::new(), no_lines: 0, unplaced: 0 };
         let mut lines: BTreeMap<String, Option<Lines>> = BTreeMap::new();
         let mut places: BTreeMap<String, String> = BTreeMap::new();
+        let mut before: BTreeMap<String, Option<Before>> = BTreeMap::new();
+        let mut unplaced = BTreeSet::new();
         let addresses: BTreeSet<u64> =
             profile.stacks.keys().flat_map(|stack| &stack.addresses).copied().collect();
         for address in addresses {
@@ -170,7 +187,21 @@ impl Names {
                     let file = beside?.join(file).with_extension("pdb");
                     pdb::read(&std::fs::read(file).ok()?)
                 });
-                let place = lines.as_ref().and_then(|lines| line(method, address, lines));
+                let origin = method.origin((address - method.start) as u32).or_else(|| {
+                    let before = before.entry(file.to_string()).or_insert_with(|| {
+                        Before::read(
+                            std::fs::read(beside?.join(file)).ok()?,
+                            file,
+                            methods,
+                            others.1,
+                        )
+                    });
+                    before.as_ref()?.origin(method, address)
+                });
+                if lines.is_some() && origin.is_none() {
+                    unplaced.insert(method.start);
+                }
+                let place = lines.as_ref().and_then(|lines| lines.at(method.token, origin?));
                 if let Some((file, line)) = place {
                     let file =
                         places.entry(file.to_string()).or_insert_with(|| here(file, root)).clone();
@@ -180,6 +211,7 @@ impl Names {
             names.known.insert(address, Resolved { locations: vec![location] });
         }
         names.no_lines = lines.values().filter(|lines| lines.is_none()).count();
+        names.unplaced = unplaced.len();
         names
     }
 
@@ -188,8 +220,34 @@ impl Names {
     }
 }
 
-fn line<'a>(method: &Method, address: u64, lines: &'a Lines) -> Option<(&'a str, u32)> {
-    lines.at(method.token, method.origin((address - method.start) as u32)?)
+/// An assembly with code that was compiled when it was made.
+struct Before {
+    data: Vec<u8>,
+    /// Where it was in memory.
+    base: u64,
+    /// Where its methods begin that were not compiled again.
+    used: BTreeSet<u64>,
+}
+
+impl Before {
+    fn read(data: Vec<u8>, name: &str, methods: &Trace, files: &Files) -> Option<Self> {
+        let compiled = Compiled::read(&data)?;
+        let used: Vec<&Method> =
+            methods.methods.iter().filter(|method| files.at(method.start) == Some(name)).collect();
+        let mut bases = used.iter().filter_map(|method| {
+            method.start.checked_sub(u64::from(compiled.method(method.token)?))
+        });
+        // Every method says the same, or this is another build of it.
+        let base = bases.next().filter(|base| bases.all(|other| other == *base))?;
+        let used = used.iter().map(|method| method.start).collect();
+        Some(Self { data, base, used })
+    }
+
+    fn origin(&self, method: &Method, address: u64) -> Option<u32> {
+        let inside = |address: u64| u32::try_from(address.checked_sub(self.base)?).ok();
+        let start = self.used.contains(&method.start).then(|| inside(method.start))??;
+        Compiled::read(&self.data)?.origin(start, inside(address)?)
+    }
 }
 
 /// What an address is that is in no method.

@@ -83,6 +83,11 @@ impl Looks {
 
     /// What is mapped now, from `/proc/PID/maps`.
     pub(crate) fn refresh(&mut self, maps: &str) {
+        // One that has just ended has nothing mapped. Where things were while
+        // it ran is still what the looks at it mean.
+        if maps.is_empty() {
+            return;
+        }
         self.mapped.clear();
         self.made.clear();
         self.files.0.clear();
@@ -415,6 +420,16 @@ fn closing(code: &[u8]) -> Option<(u64, Option<u64>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn where_the_files_were_is_kept_when_the_program_ends() {
+        let mut looks = Looks::default();
+        looks.refresh("7f0000000000-7f0000001000 r-xp 00000000 08:01 42   /net/libcoreclr.so\n");
+        // What Linux gives for one that has ended and was not waited for.
+        looks.refresh("");
+        assert_eq!(looks.files.at(0x7f00_0000_0010), Some("libcoreclr.so"));
+        assert!(looks.knows(0x7f00_0000_0010));
+    }
 
     /// What .NET 10.0.16 compiled, byte for byte.
     const FIRST: [u8; 10] = [0x55, 0x48, 0x83, 0xec, 0x50, 0x48, 0x8d, 0x6c, 0x24, 0x50];

@@ -31,6 +31,7 @@
 pub mod ask;
 pub mod assembly;
 pub mod bundle;
+pub mod compiled;
 pub mod configuration;
 pub mod dgml;
 pub mod native;

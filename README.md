@@ -41,7 +41,8 @@ the program's own symbols, for all 15,585 in two programs. Where a C# program's
 time goes is held against its own clock: five kinds of work, each within five
 points of the share the program says it took. Where one crashed is held against
 what .NET prints as it happens, on the same lines in the same order for six
-kinds of crash, with a stack overflow and one that stops itself besides. It was all done with
+kinds of crash, with a stack overflow and one that stops itself besides. Both are
+done again with programs that were compiled before they ran. It was all done with
 SDK 10.0.405 on Linux, and no other version of the native compiler has been
 tried.
 
