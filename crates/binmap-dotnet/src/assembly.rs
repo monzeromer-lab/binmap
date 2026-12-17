@@ -53,11 +53,11 @@ pub(crate) struct Image<'a> {
     precompiled: bool,
 }
 
-fn u16_at(data: &[u8], at: usize) -> Option<u16> {
+pub(crate) fn u16_at(data: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes(data.get(at..at.checked_add(2)?)?.try_into().ok()?))
 }
 
-fn u32_at(data: &[u8], at: usize) -> Option<u32> {
+pub(crate) fn u32_at(data: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes(data.get(at..at.checked_add(4)?)?.try_into().ok()?))
 }
 
@@ -224,7 +224,7 @@ const NESTED: usize = 41;
 const METHOD_MADE: usize = 43;
 
 /// A number written in as few bytes as it needs (II.23.2).
-fn compressed(data: &[u8]) -> Option<u32> {
+pub(crate) fn compressed(data: &[u8]) -> Option<u32> {
     Some(match data {
         [a, ..] if a & 0x80 == 0 => *a as u32,
         [a, b, ..] if a & 0xc0 == 0x80 => u32::from_be_bytes([0, 0, a & 0x3f, *b]),

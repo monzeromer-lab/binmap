@@ -29,6 +29,7 @@ impl Project {
             Capability::SizeAttribution,
             Capability::DeploymentSize,
             Capability::ConfigurationSweep,
+            Capability::PerformanceAttribution,
         ];
         let capabilities: Capabilities = can.into_iter().collect();
         Target {

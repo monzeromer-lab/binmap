@@ -283,6 +283,31 @@ pub fn walk_with(
             break StoppedBecause::ReachedTheLimit { limit: FRAME_LIMIT };
         }
 
+        if let Some(caller) = memory.undo(&current, interrupted) {
+            if caller.return_address == 0 {
+                break StoppedBecause::ReachedTheBottom;
+            }
+            if !memory.is_mapped(caller.return_address) {
+                break StoppedBecause::ImplausibleReturnAddress { value: caller.return_address };
+            }
+            if current.stack_pointer().is_none_or(|stack| caller.stack_pointer <= stack) {
+                break StoppedBecause::StackDidNotAdvance;
+            }
+            // Where it kept the others, nothing says.
+            known = [false; 17];
+            for (register, value) in [
+                (DwarfRegister::RBP, caller.frame_pointer),
+                (DwarfRegister::RSP, caller.stack_pointer),
+                (DwarfRegister::RETURN_ADDRESS, caller.return_address),
+            ] {
+                set(&mut current, register, value);
+                known[usize::from(register.0)] = true;
+            }
+            interrupted = false;
+            method = Method::FramePointer;
+            continue;
+        }
+
         let Some(module) = module else {
             break StoppedBecause::NoUnwindInformation { at: pc };
         };

@@ -10,6 +10,7 @@ use crate::sampler::{Capture, Plan};
 use binmap_core::profile::{
     FlameFrame, HotFunction, Listing, ProfileReport, SourceLine, Unmeasured, belongs_to,
 };
+use binmap_crash::symbolize::Resolved;
 use std::path::{Path, PathBuf};
 
 /// What the report says about itself that the capture cannot know.
@@ -38,9 +39,20 @@ const CONTEXT_LINES: u32 = 4;
 /// Assemble the report.
 pub fn assemble(capture: &Capture, plan: Plan, context: &Context) -> ProfileReport {
     let resolver = Resolver::for_profile(&capture.profile, &capture.modules);
-    let attributed = attribute::attribute(&capture.profile, |address| resolver.resolve(address));
-    let lines = attribute::lines(&capture.profile, |address| resolver.resolve(address));
-    let own = &context.own_crates;
+    let yours = |function: &str| belongs_to(function, &context.own_crates);
+    assemble_with(capture, plan, context, &|address| resolver.resolve(address), &yours)
+}
+
+/// Assemble one of a program that something else knows the functions of.
+pub fn assemble_with(
+    capture: &Capture,
+    plan: Plan,
+    context: &Context,
+    resolve: &dyn Fn(u64) -> Resolved,
+    own: &dyn Fn(&str) -> bool,
+) -> ProfileReport {
+    let attributed = attribute::attribute(&capture.profile, resolve);
+    let lines = attribute::lines(&capture.profile, resolve);
 
     let hot: Vec<HotFunction> = attributed
         .hot
@@ -51,7 +63,7 @@ pub fn assemble(capture: &Capture, plan: Plan, context: &Context) -> ProfileRepo
             // forty places is an arbitrary one.
             let hottest = hottest_line(&lines, &entry.function);
             HotFunction {
-                yours: belongs_to(&entry.function, own),
+                yours: own(&entry.function),
                 function: entry.function.clone(),
                 owner: entry.owner.clone(),
                 file: hottest.as_ref().map(|(file, _)| file.clone()).or(entry.file.clone()),
@@ -64,7 +76,7 @@ pub fn assemble(capture: &Capture, plan: Plan, context: &Context) -> ProfileRepo
         .collect();
 
     let graph = |logical| {
-        let built = flame::build(&capture.profile, logical, |address| resolver.resolve(address));
+        let built = flame::build(&capture.profile, logical, resolve);
         let mut frames = Vec::new();
         flatten(&built.root, 0, 0, own, &mut frames);
         frames
@@ -74,7 +86,7 @@ pub fn assemble(capture: &Capture, plan: Plan, context: &Context) -> ProfileRepo
     let listings = owners
         .iter()
         .map(|(name, _)| name)
-        .filter(|name| belongs_to(name, own))
+        .filter(|name| own(name))
         .take(LISTED)
         .filter_map(|name| listing(name, &lines, &context.root))
         .collect();
@@ -123,7 +135,13 @@ fn hottest_line(lines: &LineHits, function: &str) -> Option<(String, u32)> {
         .map(|(file, line, _)| (file.clone(), line))
 }
 
-fn flatten(node: &Node, depth: usize, start: u64, own: &[String], out: &mut Vec<FlameFrame>) {
+fn flatten(
+    node: &Node,
+    depth: usize,
+    start: u64,
+    own: &dyn Fn(&str) -> bool,
+    out: &mut Vec<FlameFrame>,
+) {
     out.push(FlameFrame {
         depth,
         start,
@@ -131,7 +149,7 @@ fn flatten(node: &Node, depth: usize, start: u64, own: &[String], out: &mut Vec<
         self_samples: node.self_samples,
         function: node.function.clone(),
         inlined: node.inlined,
-        yours: belongs_to(&node.function, own),
+        yours: own(&node.function),
         change: None,
     });
     let mut offset = start;

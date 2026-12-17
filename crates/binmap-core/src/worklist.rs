@@ -178,6 +178,7 @@ impl Question {
         match self {
             Question::Size if can.is_read_as_built() => "Reads what you built, and builds nothing.",
             Question::Speed if can.is_a_page() => "Runs your workload in Node.",
+            Question::Speed if can.is_read_as_built() => "Runs the program you published.",
             Question::Size => "Builds it once, in Binmap's own folder.",
             Question::Speed => "Builds it, then runs your program.",
             Question::Settings => "Builds it many times, in Binmap's own folder.",

@@ -15,6 +15,13 @@ dotnet publish shop/App -c Release "-p:PathMap=$PWD=/shop"
 `single` is the same program as one file that needs .NET installed, from
 `-r linux-x64 -p:PublishSingleFile=true --no-self-contained`.
 
+`busy` does six kinds of work in turn and times each by its own clock, which is
+what Binmap's profile is held against. In `busy/recorded` is what .NET said it
+compiled in a short run, from `dotnet publish -c Release "-p:PathMap=$PWD=/busy"`
+in `busy/App`, then `DOTNET_EnableEventPipe=1` with the other settings that
+`trace::environment` lists. The folders in it were given other names of the same
+length.
+
 ## Compiled to a native program
 
 These need packages that the SDK does not come with. With nuget.org added to

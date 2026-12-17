@@ -17,18 +17,25 @@
 //! byte of it is. That is checked against the SDK's own output. The graph and
 //! the warnings are not: see `corpus/dotnet/README.md`.
 //!
+//! Where its time goes is sampled by `binmap-perf`, which cannot know what code
+//! that was made while running is. .NET says so itself, in a file ([`trace`]) or
+//! when it is asked ([`ask`]), and [`pdb`] has the lines.
+//!
 //! `TOOLING-DOTNET §2`'s central instruction shapes both: **do not
 //! reverse-engineer NativeAOT's symbol mangling.** The compiler emits
 //! structured accounting already, and the mangling is not a stable interface.
 
+pub mod ask;
 pub mod assembly;
 pub mod bundle;
 pub mod configuration;
 pub mod dgml;
 pub mod native;
+pub mod pdb;
 pub mod project;
 pub mod publish;
 pub mod published;
+pub mod trace;
 pub mod warnings;
 
 pub use dgml::{Graph, Item, Reason};

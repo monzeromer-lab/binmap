@@ -105,6 +105,58 @@ fn last(path: &str, parts: usize) -> String {
     all[all.len().saturating_sub(parts)..].join("/")
 }
 
+/// How to start a published program, and which of its files are the user's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Runs {
+    pub program: PathBuf,
+    /// What has to come before the program's own arguments.
+    pub arguments: Vec<String>,
+    /// The assemblies made from the user's projects, by file name.
+    pub yours: BTreeSet<String>,
+}
+
+/// How a published program is started, where .NET is what runs it.
+pub fn runs(project: &Project) -> Result<Runs> {
+    let folder = project.published.as_ref().ok_or_else(|| {
+        Error::Other(format!(
+            "{} has not been published, so there is nothing to run. Run dotnet publish -c Release \
+             in {}, without -o, because only the folders it uses by itself are looked in",
+            project.name,
+            project.manifest.parent().unwrap_or(&project.manifest).display()
+        ))
+    })?;
+    let name = &project.assembly;
+    let (program, assembly) = (folder.join(name), folder.join(format!("{name}.dll")));
+    let owners = if assembly.is_file() {
+        owners(&read(&folder.join(format!("{name}.deps.json")))?)?
+    } else {
+        let data = read(&program)?;
+        let inside = bundle::read(&data).ok_or_else(|| {
+            Error::Other(format!(
+                "{} was published as a native program, and Binmap times C# only where .NET runs \
+                 it. Publish it without PublishAot, and then look again",
+                project.name
+            ))
+        })?;
+        Shipped::default().add_bundle(&data, &inside, name)?
+    };
+    let yours = owners.into_iter().filter(|(_, (_, owner))| *owner == Owner::Yours);
+    let runs = Runs {
+        program,
+        arguments: Vec::new(),
+        yours: yours.map(|(file, _)| file).chain([format!("{name}.dll")]).collect(),
+    };
+    Ok(match runs.program.is_file() {
+        true => runs,
+        // Its project asks for no program of its own.
+        false => Runs {
+            program: "dotnet".into(),
+            arguments: vec![assembly.display().to_string()],
+            ..runs
+        },
+    })
+}
+
 /// Where every byte of what a program ships as is.
 pub fn attribute(project: &Project) -> Result<Attribution> {
     let Some(folder) = &project.published else {

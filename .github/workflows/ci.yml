@@ -372,6 +372,15 @@ jobs:
           find shop odd -type f -not -path '*/obj/binmap/*' | sort | xargs sha256sum \
             | cmp - before.txt
 
+      # Against the program's own clock.
+      - name: Where a C# program spends its time
+        run: |
+          dotnet publish /tmp/cs/busy/App -c Release
+          target/release/binmap-eval profile /tmp/cs/busy/App | tee /tmp/cs/speed.txt
+          grep -q "static int Step(int sum, int by) => sum \* 31 + by;" /tmp/cs/speed.txt
+          BINMAP_BUSY=/tmp/cs/busy/App cargo test --release -p binmap-build \
+            --test dotnet_speed -- --ignored --nocapture --test-threads=1
+
       - name: C# backend tests
         run: cargo test --release -p binmap-dotnet
 

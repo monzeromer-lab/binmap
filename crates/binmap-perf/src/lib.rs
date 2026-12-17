@@ -14,6 +14,7 @@
 pub mod attribute;
 pub mod capture;
 pub mod flame;
+pub mod managed;
 pub mod report;
 pub mod resolve;
 pub mod sample;

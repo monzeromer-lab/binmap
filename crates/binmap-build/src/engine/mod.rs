@@ -9,6 +9,7 @@
 //! Nothing here blocks a caller, and nothing here paints.
 
 mod dotnet;
+mod dotnet_speed;
 mod kept;
 mod load;
 pub mod manifest;

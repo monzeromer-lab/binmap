@@ -19,6 +19,7 @@
 //! and a profile is an approximation anyway — but it is why the sampling rate
 //! here is conservative rather than the 999Hz a hardware profiler uses.
 
+use crate::managed::Looks;
 use crate::sample::{Profile, Source, Stack};
 use binmap_core::error::{Error, Result};
 use binmap_crash::memory::Memory;
@@ -126,6 +127,10 @@ pub struct Capture {
     /// Stacks of threads that were on a CPU.
     pub profile: Profile,
     pub modules: Modules,
+    /// What is still to be walked, where the program was a .NET one.
+    pub looks: Option<Looks>,
+    /// What it said when it was asked, just before it was ended.
+    pub said: Option<Vec<u8>>,
     /// Looks that found a thread waiting.
     ///
     /// Counted and kept out of the profile. A program whose main thread joins
@@ -184,6 +189,32 @@ pub fn capture(
     plan: Plan,
     observe: &mut dyn FnMut(Duration, u64) -> bool,
 ) -> Result<Capture> {
+    capture_with(workload, plan, None, observe)
+}
+
+/// Asks a running process for something, given its number.
+pub type Ask<'a> = &'a (dyn Fn(u32) -> Option<Vec<u8>> + Sync);
+
+/// Profile a program that .NET runs.
+///
+/// Its stacks are copied and not walked, and [`crate::managed::walk`] has to
+/// be given the methods there were. Where the program is still running at the
+/// end, `ask` is called before it is ended.
+pub fn capture_managed(
+    workload: &Workload,
+    plan: Plan,
+    ask: Ask,
+    observe: &mut dyn FnMut(Duration, u64) -> bool,
+) -> Result<Capture> {
+    capture_with(workload, plan, Some(ask), observe)
+}
+
+fn capture_with(
+    workload: &Workload,
+    plan: Plan,
+    ask: Option<Ask>,
+    observe: &mut dyn FnMut(Duration, u64) -> bool,
+) -> Result<Capture> {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
 
     let mut command = std::process::Command::new(&workload.program);
@@ -231,7 +262,7 @@ pub fn capture(
         reaped: false,
         status: None,
     };
-    let mut result = sample_loop(&mut traced, plan, observe);
+    let mut result = sample_loop(&mut traced, plan, ask, observe);
 
     // Whatever happened, do not leave a stopped process behind. Every traced
     // thread is reaped before the process: the kernel holds the leader's exit
@@ -242,6 +273,9 @@ pub fn capture(
     }
     for thread in traced.threads.iter().copied().filter(|thread| *thread != pid) {
         reap(thread);
+    }
+    while !traced.reaped && traced.reap_strangers() {
+        std::thread::sleep(Duration::from_millis(1));
     }
     let waited = child.wait().ok();
     // What it started itself, which would go on running after it.
@@ -264,9 +298,14 @@ pub fn capture(
 
 fn describe_failure(status: std::process::ExitStatus, said: Option<String>) -> String {
     // The last line is the error; what comes before it is usually progress.
-    let last = said.as_deref().unwrap_or_default().lines().rfind(|line| !line.trim().is_empty());
+    // .NET says what went wrong first, and where after it.
+    let said = said.as_deref().unwrap_or_default();
+    let last = said
+        .lines()
+        .rfind(|line| line.starts_with("Unhandled exception. "))
+        .or_else(|| said.lines().rfind(|line| !line.trim().is_empty()));
     match last {
-        Some(line) => format!("{status}: {}", line.trim()),
+        Some(line) => format!("{status}: {}", line.trim().trim_end_matches('.')),
         None => format!("{status}, and it printed no error"),
     }
 }
@@ -405,6 +444,26 @@ impl Traced {
                 }
             }
         }
+        if !self.exited && has_ended(self.pid, self.pid) {
+            self.reap_strangers();
+        }
+    }
+
+    /// Wait for the threads that ended before anybody said they were there.
+    ///
+    /// One that is started in the moment its process ends is traced, and the
+    /// event that names it never comes. The process does not count as ended
+    /// until it has been waited for. Returns whether there are others left.
+    fn reap_strangers(&mut self) -> bool {
+        let Ok(tasks) = std::fs::read_dir(format!("/proc/{}/task", self.pid)) else {
+            return false;
+        };
+        let tasks = tasks.flatten().filter_map(|task| task.file_name().to_str()?.parse().ok());
+        let mut left = false;
+        for thread in tasks.filter(|thread| *thread != self.pid && !self.threads.contains(thread)) {
+            left |= !has_ended(self.pid, thread) || wait(thread, WNOHANG).is_none();
+        }
+        left
     }
 
     fn stop(&mut self, thread: i32) -> Stopped {
@@ -413,7 +472,17 @@ impl Traced {
             return Stopped::Gone;
         }
         loop {
-            let Some(status) = wait(thread, 0) else {
+            // The process's first thread is not reported as ended before all
+            // the others were waited for, and that happens between looks.
+            if thread == self.pid && has_ended(self.pid, thread) {
+                return Stopped::Gone;
+            }
+            let options = if thread == self.pid { WNOHANG } else { 0 };
+            let Some(status) = wait(thread, options) else {
+                if options == WNOHANG && is_running(self.pid, thread).is_some() {
+                    std::thread::yield_now();
+                    continue;
+                }
                 self.lose(thread);
                 return Stopped::Gone;
             };
@@ -433,15 +502,30 @@ impl Traced {
 /// was doing. The state follows the command name in `stat`, and the name is in
 /// parentheses and may contain anything, including more parentheses.
 fn is_running(pid: i32, thread: i32) -> Option<bool> {
+    Some(state(pid, thread)? == 'R')
+}
+
+/// Whether a thread has ended and nobody has waited for it yet.
+fn has_ended(pid: i32, thread: i32) -> bool {
+    matches!(state(pid, thread), Some('Z' | 'X'))
+}
+
+fn state(pid: i32, thread: i32) -> Option<char> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/task/{thread}/stat")).ok()?;
-    let state = stat.rsplit_once(')')?.1.trim_start().chars().next()?;
-    Some(state == 'R')
+    stat.rsplit_once(')')?.1.trim_start().chars().next()
+}
+
+/// Whether .NET named a thread, which it does with those it starts itself.
+fn is_dotnets(pid: i32, thread: i32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/task/{thread}/comm"))
+        .is_ok_and(|name| name.starts_with(".NET "))
 }
 
 /// The sampling loop.
 fn sample_loop(
     traced: &mut Traced,
     plan: Plan,
+    ask: Option<Ask>,
     observe: &mut dyn FnMut(Duration, u64) -> bool,
 ) -> Result<Capture> {
     let pid = traced.pid;
@@ -462,6 +546,8 @@ fn sample_loop(
     let mut modules = modules_of(pid);
     let mut profile = Profile::new(Source::Internal, format!("binmap sample pid {pid}"));
     let mut waiting = 0u64;
+    let mut looks_taken = ask.map(|_| Looks::default());
+    let read_all = || std::fs::read_to_string(format!("/proc/{pid}/maps")).unwrap_or_default();
 
     if ptrace(PTRACE_CONT, pid, 0, 0) < 0 {
         return Err(Error::Other("could not resume the process to be profiled".into()));
@@ -471,6 +557,7 @@ fn sample_loop(
     let mut looks = 0u32;
     let mut next = jittered(plan.interval, 0);
     let mut last_observed = Duration::ZERO;
+    let mut stopped_by_user = false;
 
     while started.elapsed() < plan.duration && !traced.exited {
         // Attend to the process between samples, a millisecond at a time.
@@ -491,6 +578,9 @@ fn sample_loop(
         // files are only parsed again when the count says something changed.
         if looks <= 20 || looks.is_multiple_of(50) {
             memory.refresh(pid);
+            if let Some(taken) = &mut looks_taken {
+                taken.refresh(&read_all());
+            }
             let now = read_named_maps(pid).len();
             if now != mapped && now > 0 {
                 mapped = now;
@@ -503,7 +593,9 @@ fn sample_loop(
             match is_running(pid, thread) {
                 Some(true) => {}
                 Some(false) => {
-                    waiting += 1;
+                    // .NET keeps threads of its own that mostly wait. That
+                    // says nothing about the program.
+                    waiting += u64::from(ask.is_none() || !is_dotnets(pid, thread));
                     continue;
                 }
                 None => continue,
@@ -511,17 +603,18 @@ fn sample_loop(
             if matches!(traced.stop(thread), Stopped::Gone) {
                 continue;
             }
-            if let Some(stack) = read_registers(thread).and_then(|registers| {
+            let registers = read_registers(thread);
+            if let (Some(taken), Some(registers)) = (&mut looks_taken, &registers) {
+                // A thread just started has a stack that was not there yet.
+                let places = [registers.instruction_pointer(), registers.stack_pointer()];
+                if !places.into_iter().flatten().all(|place| taken.knows(place)) {
+                    taken.refresh(&read_all());
+                }
+                taken.take(registers.clone(), &memory);
+            } else if let Some(stack) = registers.and_then(|registers| {
                 binmap_crash::unwind::walk(&memory, &modules, &registers).ok()
             }) {
-                // Every frame but the innermost is a return address, and the
-                // line that matters is the call before it.
-                let addresses: Vec<u64> = stack
-                    .frames
-                    .iter()
-                    .enumerate()
-                    .map(|(index, frame)| frame.runtime_address - u64::from(index > 0))
-                    .collect();
+                let addresses = addresses(&stack);
                 if !addresses.is_empty() {
                     profile.record(Stack { addresses }, 1);
                 }
@@ -531,21 +624,44 @@ fn sample_loop(
 
         if started.elapsed() - last_observed >= Duration::from_millis(250) {
             last_observed = started.elapsed();
-            if !observe(last_observed, profile.total()) {
+            let so_far = looks_taken.as_ref().map_or(profile.total(), |taken| taken.len() as u64);
+            if !observe(last_observed, so_far) {
+                stopped_by_user = true;
                 break;
             }
         }
     }
+    let (elapsed, exited) = (started.elapsed(), traced.exited);
+    let said = ask.filter(|_| !exited && !stopped_by_user).and_then(|ask| {
+        std::thread::scope(|scope| {
+            let asking = scope.spawn(|| ask(pid as u32));
+            // It cannot answer while one of its threads is stopped.
+            while !asking.is_finished() {
+                std::thread::sleep(Duration::from_millis(1));
+                traced.service();
+            }
+            asking.join().ok().flatten()
+        })
+    });
 
     Ok(Capture {
         profile,
         modules,
+        looks: looks_taken,
+        said,
         waiting,
         threads: traced.seen,
-        elapsed: started.elapsed(),
-        exited: traced.exited,
+        elapsed,
+        exited,
         failure: None,
     })
+}
+
+/// Every address on a stack, innermost first. All but that one are return
+/// addresses, and the line that matters is the call before it.
+pub(crate) fn addresses(stack: &binmap_crash::unwind::Stack) -> Vec<u64> {
+    let frames = stack.frames.iter().enumerate();
+    frames.map(|(index, frame)| frame.runtime_address - u64::from(index > 0)).collect()
 }
 
 /// The interval, moved by up to a quarter either way.

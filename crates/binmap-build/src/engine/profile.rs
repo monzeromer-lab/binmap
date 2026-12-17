@@ -4,17 +4,17 @@
 //! and what is kept. The sampling and the attribution are `binmap-perf`'s.
 
 use super::Inner;
-use binmap_core::config::{DebugInfo, Strip};
+use binmap_core::config::{DebugInfo, ProjectConfig, Strip};
 use binmap_core::configuration::BuildConfiguration;
 use binmap_core::error::{Error, Result};
 use binmap_core::event::{Cancellation, EngineEvent, EventSink, RunId};
-use binmap_core::evidence::{EvidenceId, ToolInvocation};
+use binmap_core::evidence::{EvidenceId, PendingEvidence, ToolInvocation};
 use binmap_core::finding::{Confidence, Finding, FindingDraft, FindingKind, Impact, Provenance};
 use binmap_core::location::Location;
 use binmap_core::profile::ProfileReport;
 use binmap_core::traits::{BuildSystem, Target};
 use binmap_perf::report::{Context, assemble};
-use binmap_perf::sampler::{Plan, Workload, capture};
+use binmap_perf::sampler::{Capture, Plan, Workload, capture};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -140,6 +140,11 @@ impl Inner {
                 self.page_profile(run, target, &config, events, cancellation)?;
             return self.keep_profile(run, target, report, &evidence, events);
         }
+        if target.capabilities.is_read_as_built() {
+            let (report, evidence) =
+                self.published_profile(run, target, &config, plan, events, cancellation)?;
+            return self.keep_profile(run, target, report, &evidence, events);
+        }
 
         events.emit(EngineEvent::Progress {
             run: run.clone(),
@@ -171,17 +176,94 @@ impl Inner {
             environment: Vec::new(),
             directory: Some(config.root.clone()),
         };
+        let (sampled, pending) =
+            self.sample(run, target, &workload, events, cancellation, &|see| {
+                capture(&workload, plan, see)
+            })?;
+        let report = assemble(
+            &sampled,
+            plan,
+            &Context {
+                own_crates: self.own_crates(),
+                ..self.context(
+                    target,
+                    &arguments,
+                    format!("--profile {}, with line tables added", config.profile),
+                    &config,
+                )
+            },
+        );
+        let evidence = self.kept_if_seen(target, &report, pending)?;
+        self.keep_profile(run, target, report, &evidence, events)
+    }
+
+    /// What a report says about itself that the capture cannot know.
+    pub(super) fn context(
+        &self,
+        target: &Target,
+        arguments: &[String],
+        build: String,
+        config: &ProjectConfig,
+    ) -> Context {
+        let (commit, dirty) = self.provenance_of_the_tree();
+        let command = std::iter::once(&target.name).chain(arguments);
+        Context {
+            target: target.id.clone(),
+            command: command.map(String::as_str).collect::<Vec<_>>().join(" "),
+            build,
+            taken_unix: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|since| since.as_secs())
+                .unwrap_or_default(),
+            commit: commit.map(|commit| if dirty { format!("{commit}+") } else { commit }),
+            own_crates: Vec::new(),
+            root: config.root.clone(),
+        }
+    }
+
+    /// File what a profile shows, unless there is nothing in it.
+    pub(super) fn kept_if_seen(
+        &self,
+        target: &Target,
+        report: &ProfileReport,
+        pending: PendingEvidence,
+    ) -> Result<EvidenceId> {
+        let evidence = self.runner.store().complete(pending, transcript_of(report), 0);
+        if report.samples == 0 && report.waiting_samples == 0 {
+            return Err(Error::Other(format!(
+                "{} finished in {} ms, before a single sample could be taken. Give it a workload \
+                 with `[perf] arguments` in binmap.toml.",
+                target.name, report.duration_millis
+            )));
+        }
+        Ok(evidence)
+    }
+
+    /// Run a workload under the sampler, saying how it goes.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn sample(
+        &self,
+        run: &RunId,
+        target: &Target,
+        workload: &Workload,
+        events: &dyn EventSink,
+        cancellation: &Cancellation,
+        take: &dyn Fn(&mut dyn FnMut(Duration, u64) -> bool) -> Result<Capture>,
+    ) -> Result<(Capture, PendingEvidence)> {
         // Recorded as the sampler's own invocation rather than the program's:
         // what is being claimed is what the sampler saw.
-        let invocation = ToolInvocation::new(
+        let mut invocation = ToolInvocation::new(
             "binmap:sample",
-            std::iter::once(artifact.display().to_string()).chain(arguments.iter().cloned()),
-        )
-        .in_directory(config.root.display().to_string());
+            std::iter::once(workload.program.display().to_string())
+                .chain(workload.arguments.iter().cloned()),
+        );
+        if let Some(directory) = &workload.directory {
+            invocation = invocation.in_directory(directory.display().to_string());
+        }
         let pending = self.runner.store().begin(invocation);
 
         let mut cancelled = false;
-        let sampled = capture(&workload, plan, &mut |elapsed, samples| {
+        let sampled = take(&mut |elapsed, samples| {
             events.emit(EngineEvent::Progress {
                 run: run.clone(),
                 completed: elapsed.as_secs() as usize,
@@ -203,8 +285,10 @@ impl Inner {
         }
         if let Some(failure) = &sampled.failure {
             self.runner.store().complete(pending, failure.clone(), -1);
-            let command: Vec<&str> =
-                std::iter::once(&target.name).chain(&arguments).map(String::as_str).collect();
+            let command: Vec<&str> = std::iter::once(&target.name)
+                .chain(&workload.arguments)
+                .map(String::as_str)
+                .collect();
             return Err(Error::Other(format!(
                 "`{}` failed, so there is nothing to time. It stopped with {failure}. What it \
                  runs is `[perf] arguments` in binmap.toml.",
@@ -212,36 +296,7 @@ impl Inner {
             )));
         }
 
-        let (commit, dirty) = self.provenance_of_the_tree();
-        let report = assemble(
-            &sampled,
-            plan,
-            &Context {
-                target: target.id.clone(),
-                command: std::iter::once(target.name.clone())
-                    .chain(arguments)
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                build: format!("--profile {}, with line tables added", config.profile),
-                taken_unix: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|since| since.as_secs())
-                    .unwrap_or_default(),
-                commit: commit.map(|commit| if dirty { format!("{commit}+") } else { commit }),
-                own_crates: self.own_crates(),
-                root: config.root.clone(),
-            },
-        );
-        let evidence = self.runner.store().complete(pending, transcript_of(&report), 0);
-
-        if report.samples == 0 && report.waiting_samples == 0 {
-            return Err(Error::Other(format!(
-                "{} finished in {} ms, before a single sample could be taken. Give it a workload \
-                 with `[perf] arguments` in binmap.toml.",
-                target.name, report.duration_millis
-            )));
-        }
-        self.keep_profile(run, target, report, &evidence, events)
+        Ok((sampled, pending))
     }
 
     /// Compare a profile with the one before, keep it, and say what it shows.

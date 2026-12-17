@@ -165,3 +165,39 @@ fn a_program_that_refuses_to_run_is_a_failure_in_its_own_words() {
     let endless = compile(directory.path(), "endless", "fn main() { loop {} }");
     assert_eq!(run(endless, plan(200)).failure, None);
 }
+
+#[test]
+fn a_program_that_ends_while_it_starts_threads_does_not_keep_us_waiting() {
+    let directory = tempfile::tempdir().unwrap();
+    let program = compile(
+        directory.path(),
+        "births",
+        "fn main() {
+            let ends = std::env::args().len() > 1;
+            let start = std::time::Instant::now();
+            for _ in 0..4 {
+                std::thread::spawn(|| loop {
+                    let _ = std::thread::spawn(|| {}).join();
+                });
+            }
+            while !ends || start.elapsed().as_millis() < 60 {}
+        }",
+    );
+    let (sender, done) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for turn in 0..60 {
+            let arguments = if turn % 2 == 0 { Vec::new() } else { vec!["ends".into()] };
+            let workload = Workload { program: program.clone(), arguments, ..Workload::default() };
+            let millis = if turn % 2 == 0 { 40 } else { 5_000 };
+            let capture = capture(&workload, plan(millis), &mut |_, _| true).unwrap();
+            sender.send((turn, capture.exited)).unwrap();
+        }
+        drop(directory);
+    });
+    for turn in 0..60 {
+        let (which, exited) = done
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap_or_else(|error| panic!("turn {turn} never came back: {error}"));
+        assert_eq!(exited, which % 2 == 1, "turn {which}");
+    }
+}

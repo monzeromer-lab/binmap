@@ -11,6 +11,14 @@
 //! holes. Both answer the only question unwinding asks: what is at this
 //! address, and is it there at all.
 
+/// What the registers were in the caller of a frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Undone {
+    pub return_address: u64,
+    pub stack_pointer: u64,
+    pub frame_pointer: u64,
+}
+
 /// Somewhere a stack can be read from.
 pub trait Memory {
     /// Read `length` bytes at a runtime address.
@@ -28,6 +36,15 @@ pub trait Memory {
     /// those is entirely plausible. Rejecting it truncated every stack at the
     /// first library frame.
     fn is_mapped(&self, address: u64) -> bool;
+
+    /// Undo a frame of code that no mapped file describes, such as what a
+    /// runtime compiled while the program ran.
+    ///
+    /// Asked before the files are. `interrupted` is whether the frame was
+    /// stopped at an instruction and not in the middle of a call.
+    fn undo(&self, _registers: &crate::registers::Registers, _interrupted: bool) -> Option<Undone> {
+        None
+    }
 
     /// Read a little-endian `u64`, which is what a stack is made of.
     fn read_u64(&self, address: u64) -> Option<u64> {

@@ -169,7 +169,11 @@ fn csharp() -> Control {
         ("Prices", Owner::Yours, 4_608),
         ("stock.json", Owner::Yours, 29),
     ];
-    let can = [Capability::SizeAttribution, Capability::DeploymentSize];
+    let can = [
+        Capability::SizeAttribution,
+        Capability::DeploymentSize,
+        Capability::PerformanceAttribution,
+    ];
     let engine = ScriptedEngine::new()
         .with_target("Shop.csproj::Shop", "C# program", &can)
         .with_folder(&sizes, 13, debug)

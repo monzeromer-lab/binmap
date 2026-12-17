@@ -19,7 +19,7 @@ by the harness. Parts of the plan are not built, and
 | Phase 1.5 | JS/TS | Source maps, bundler metadata, three-number size, per-chunk initial load |
 | Phase 2 | Rust | Core dumps, CFI unwinding across modules, crash classification; an MCP server |
 | Phase 2.5 | C# | What a native program is made of, why an item is in it, and trim and AOT warnings. The last two from the harness only |
-| Phase 3.5 | C# | Partly: what a published program is made of, and what each other way to publish it would save and cost |
+| Phase 3.5 | C# | Partly: what a published program is made of, what each other way to publish it would save and cost, and where its time goes |
 | Phase 3 | all | Sampling, flamegraphs, differential profiling, V8 profiles |
 | Phase 4 | Rust | Records a crash in gdb and follows the bad value back to the line that set it |
 | Beyond the plan | any built page | How long it takes to load in Chrome, and what on |
@@ -37,7 +37,9 @@ TypeScript is tested against output from real toolchains — cargo, esbuild,
 gdb, node. So is what a published C# program is made of: .NET's own reader
 gives the same size for every type in the SDK's assemblies, and for every type
 in what the native compiler says it made. The size it gives each function fits
-the program's own symbols, for all 15,585 in two programs. It was all done with
+the program's own symbols, for all 15,585 in two programs. Where a C# program's
+time goes is held against its own clock: five kinds of work, each within five
+points of the share the program says it took. It was all done with
 SDK 10.0.405 on Linux, and no other version of the native compiler has been
 tried.
 
@@ -98,8 +100,11 @@ The plan asks for these and they are not here.
   one smaller, each alone and all together. Comparing does not run the program
   unless you [say how](#configuring-the-rest), and downloads nothing, so a way that needs a
   package you do not have is reported as that. Why something is in a native
-  program, and a build log's warnings, are read from the harness only. There is
-  no crash or speed analysis, and native programs for Windows and macOS are
+  program, and a build log's warnings, are read from the harness only. Where the
+  time goes is for a program that .NET runs, as you published it; a native one is
+  refused. Time that .NET spends on itself is one line, because its libraries
+  name nothing, and a method that was put inside its caller is counted there.
+  There is no crash analysis, and native programs for Windows and macOS are
   refused.
 - **Web builds by anything but esbuild, Vite and webpack.** Sizes are read from
   an esbuild metafile or from source maps, whoever wrote them. Trying other
